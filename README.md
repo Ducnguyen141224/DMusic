@@ -126,6 +126,7 @@ Bản xem trước web không thay thế ứng dụng native: SQLite, widget h�
 ## Tài liệu
 
 - [Cài đặt, Google Cloud và đóng gói](RELEASE.md) · [Phát triển và kiểm thử](docs/DEVELOPMENT.md)
+- [Widget: chức năng và hướng phát triển trong mã nguồn](docs/WIDGET_ROADMAP.md)
 - [Sản phẩm](PRODUCT.md) · [Kiến trúc mục tiêu](ARCHITECTURE.md) · [Thiết kế](DESIGN.md) · [Ghi chú UI](UI_DESIGN.md)
 - [Các phiên bản phát hành](https://github.com/Ducnguyen141224/DMusic/releases)
 

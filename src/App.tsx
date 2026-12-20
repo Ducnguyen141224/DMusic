@@ -46,6 +46,7 @@ import {
   RefreshCw,
   Repeat2,
   Search,
+  Settings,
   Settings2,
   Shuffle,
   SkipBack,
@@ -471,6 +472,7 @@ export default function App() {
     };
   });
   const [sleepMinutes, setSleepMinutesState] = useState<number | null>(null);
+  const [sleepRevision, setSleepRevision] = useState(0);
   const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(
     null,
   );
@@ -777,22 +779,20 @@ export default function App() {
       setSleepRemainingSec(null);
       return;
     }
+    const expiresAt = Date.now() + sleepMinutes * 60 * 1000;
     setSleepRemainingSec(sleepMinutes * 60);
     const id = window.setInterval(() => {
-      setSleepRemainingSec((prev) => {
-        if (prev === null) return null;
-        if (prev <= 1) {
-          audio.current?.pause();
-          setPlaying(false);
-          setSleepMinutesState(null);
-          showNotice("Đã tạm dừng phát nhạc theo hẹn giờ.");
-          return null;
-        }
-        return prev - 1;
-      });
+      const remaining = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+      setSleepRemainingSec(remaining || null);
+      if (remaining === 0) {
+        audio.current?.pause();
+        setPlaying(false);
+        setSleepMinutesState(null);
+        showNotice("Đã tạm dừng phát nhạc theo hẹn giờ.");
+      }
     }, 1000);
     return () => clearInterval(id);
-  }, [sleepMinutes]);
+  }, [sleepMinutes, sleepRevision]);
   useEffect(() => {
     if (!notice) return;
     const timeout = setTimeout(() => setNotice(""), 3800);
@@ -1459,6 +1459,7 @@ export default function App() {
 
   function setSleepMinutes(minutes: number | null) {
     setSleepMinutesState(minutes);
+    if (!android) setSleepRevision((revision) => revision + 1);
     if (android) {
       setSleepRemainingSec(minutes ? minutes * 60 : null);
       nativeSleepActive.current = Boolean(minutes);
@@ -1524,6 +1525,7 @@ export default function App() {
   );
 
   function updateQueue(next: Track[]) {
+    liveQueue.current = next;
     setQueue(next);
     if (android && nativeReady.current) {
       const id = nativeReady.current;
@@ -1797,7 +1799,16 @@ export default function App() {
     onSkip: skip,
     onSeek: seekTo,
     onToggleFavorite: toggleFavorite,
-    onChooseTrack: (t: Track) => choose(t, undefined, { radio: native && resolvedTrack(t) }),
+    onChooseTrack: (t: Track) => choose(t, liveQueue.current),
+    onRemoveQueuedTrack: (id: string, index: number) => {
+      const latest = liveQueue.current;
+      const activeId = android && nativeReady.current ? nativeReady.current : current.id;
+      const activeIndex = latest.findIndex((track) => track.id === activeId);
+      const target = index > activeIndex && latest[index]?.id === id
+        ? index
+        : latest.findIndex((track, at) => at > activeIndex && track.id === id);
+      if (target >= 0) updateQueue(latest.filter((_, at) => at !== target));
+    },
     onOpenCollection: openCollection,
     onSelectEqPreset: selectEqPreset,
     onSetSleepMinutes: setSleepMinutes,
@@ -2736,7 +2747,7 @@ export default function App() {
                 className="hero-stat-pill"
                 onClick={() => navigate("widgets")}
               >
-                <Sparkles size={13} /> <span className="hero-studio-label">Studio Widget</span>
+                <LayoutGrid size={13} /> <span className="hero-studio-label">Studio Widget</span>
               </button>
             </div>
           </div>
@@ -3232,7 +3243,7 @@ export default function App() {
               aria-label="Mở cài đặt"
               onClick={() => navigate("settings")}
             >
-              D
+              <Settings size={20} aria-hidden="true" />
             </button>
           </div>
         </header>

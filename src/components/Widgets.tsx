@@ -2,18 +2,19 @@ import { memo, useState, type ReactNode } from "react";
 import {
   Disc3,
   Heart,
+  LayoutGrid,
+  ListMusic,
   Maximize2,
   Moon,
   Pause,
   Pin,
-  PinOff,
   Play,
   RotateCcw,
   SkipBack,
   SkipForward,
   SlidersHorizontal,
-  Sparkles,
   Waves,
+  X,
 } from "lucide-react";
 import {
   DEFAULT_GLASS_TUNING,
@@ -65,6 +66,7 @@ export interface WidgetCommonProps {
   onSeek: (value: number) => void;
   onToggleFavorite: (id: string) => void;
   onChooseTrack: (track: Track) => void;
+  onRemoveQueuedTrack: (id: string, index: number) => void;
   onOpenCollection: (collection: Collection) => void;
   onSelectEqPreset: (preset: EqPresetId) => void;
   onSetSleepMinutes: (minutes: number | null) => void;
@@ -97,7 +99,10 @@ function DeckNowProgress({
   controls: ReactNode;
 }) {
   const { position } = usePlaybackTime();
-  const progressPct = Math.min(100, Math.max(0, (position / effectiveDuration) * 100));
+  const progressPct = Math.min(
+    100,
+    Math.max(0, (position / effectiveDuration) * 100),
+  );
   return (
     <>
       <div className="deck-progress-bar" aria-hidden="true">
@@ -152,7 +157,86 @@ function StudioSeekRow({
   );
 }
 
-export const HomeWidgetDeck = memo(function HomeWidgetDeck(props: WidgetCommonProps) {
+type SoundControlsProps = Pick<
+  WidgetCommonProps,
+  | "eqPreset"
+  | "eqBands"
+  | "sleepMinutes"
+  | "sleepRemainingSec"
+  | "onSelectEqPreset"
+  | "onSetSleepMinutes"
+>;
+
+function WidgetSoundControls({
+  eqPreset,
+  eqBands,
+  sleepMinutes,
+  sleepRemainingSec,
+  onSelectEqPreset,
+  onSetSleepMinutes,
+}: SoundControlsProps) {
+  const fmtDb = (v: number) => (v > 0 ? `+${v}` : `${v}`);
+  const eqSummary =
+    eqBands.bass === 0 && eqBands.mid === 0 && eqBands.treble === 0
+      ? "0 dB"
+      : `B ${fmtDb(eqBands.bass)} · M ${fmtDb(eqBands.mid)} · T ${fmtDb(eqBands.treble)} dB`;
+  return (
+    <>
+      <div className="deck-sound-header">
+        <SlidersHorizontal size={16} />
+        <strong>Âm thanh & Hẹn giờ</strong>
+        {sleepRemainingSec !== null && (
+          <span className="sleep-pill tabular-nums">
+            <Moon size={12} /> {formatCountdown(sleepRemainingSec)}
+          </span>
+        )}
+      </div>
+      <div className="deck-sound-block">
+        <div className="deck-label-row">
+          <span className="deck-mini-label">Preset EQ</span>
+          <span className="deck-eq-readout tabular-nums">{eqSummary}</span>
+        </div>
+        <div className="deck-chip-row">
+          {EQ_PRESETS.map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              className={`widget-chip ${eqPreset === preset.id ? "is-active" : ""}`}
+              onClick={() => onSelectEqPreset(preset.id)}
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="deck-sound-block">
+        <span className="deck-mini-label">Hẹn giờ tắt nhạc</span>
+        <div className="deck-chip-row">
+          {SLEEP_OPTIONS.map((opt) => {
+            const active =
+              opt.minutes === null
+                ? sleepMinutes === null
+                : sleepMinutes === opt.minutes;
+            return (
+              <button
+                key={opt.label}
+                type="button"
+                className={`widget-chip ${active ? "is-active" : ""}`}
+                onClick={() => onSetSleepMinutes(opt.minutes)}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </>
+  );
+}
+
+export const HomeWidgetDeck = memo(function HomeWidgetDeck(
+  props: WidgetCommonProps,
+) {
   const {
     current,
     queue,
@@ -161,17 +245,11 @@ export const HomeWidgetDeck = memo(function HomeWidgetDeck(props: WidgetCommonPr
     favoritesCount,
     analyser,
     reduced,
-    eqPreset,
-    eqBands,
-    sleepMinutes,
-    sleepRemainingSec,
     auraTheme,
     glassTuning,
     onTogglePlay,
     onSkip,
     onOpenCollection,
-    onSelectEqPreset,
-    onSetSleepMinutes,
     onOpenWidgetStudio,
   } = props;
 
@@ -184,12 +262,6 @@ export const HomeWidgetDeck = memo(function HomeWidgetDeck(props: WidgetCommonPr
   const circumference = 2 * Math.PI * radius;
   const dashOffset = circumference * (1 - ringRatio);
 
-  const fmtDb = (v: number) => (v > 0 ? `+${v}` : `${v}`);
-  const eqSummary =
-    eqBands.bass === 0 && eqBands.mid === 0 && eqBands.treble === 0
-      ? "0 dB"
-      : `B ${fmtDb(eqBands.bass)} · M ${fmtDb(eqBands.mid)} · T ${fmtDb(eqBands.treble)} dB`;
-
   return (
     <section className="widget-deck-section" aria-label="Điều khiển nhanh">
       <div className="section-heading">
@@ -199,7 +271,7 @@ export const HomeWidgetDeck = memo(function HomeWidgetDeck(props: WidgetCommonPr
         </div>
         {onOpenWidgetStudio && (
           <button className="section-link-btn" onClick={onOpenWidgetStudio}>
-            <Sparkles size={15} /> Studio Widget
+            <LayoutGrid size={15} /> Studio Widget
           </button>
         )}
       </div>
@@ -277,7 +349,9 @@ export const HomeWidgetDeck = memo(function HomeWidgetDeck(props: WidgetCommonPr
                     type="button"
                     className="widget-play-btn"
                     style={{ background: accent }}
-                    aria-label={playing ? "Tạm dừng từ widget" : "Phát từ widget"}
+                    aria-label={
+                      playing ? "Tạm dừng từ widget" : "Phát từ widget"
+                    }
                     onClick={onTogglePlay}
                   >
                     {playing ? (
@@ -302,7 +376,11 @@ export const HomeWidgetDeck = memo(function HomeWidgetDeck(props: WidgetCommonPr
           <GlassWidgetCard gpuCss blur={6} tint={0.34} className="deck-widget">
             <div className="deck-ring-row">
               <div className="mood-ring-wrap">
-                <svg viewBox="0 0 64 64" className="mood-ring-svg" aria-hidden="true">
+                <svg
+                  viewBox="0 0 64 64"
+                  className="mood-ring-svg"
+                  aria-hidden="true"
+                >
                   <circle
                     cx="32"
                     cy="32"
@@ -333,7 +411,9 @@ export const HomeWidgetDeck = memo(function HomeWidgetDeck(props: WidgetCommonPr
                 <small>
                   {favoritesCount} yêu thích · {queue.length} bài trong hàng đợi
                 </small>
-                <small className="deck-mood-tag">{current.mood ?? "Âm thanh chọn lọc"}</small>
+                <small className="deck-mood-tag">
+                  {current.mood ?? "Âm thanh chọn lọc"}
+                </small>
               </div>
             </div>
             <div className="deck-chip-row">
@@ -355,54 +435,7 @@ export const HomeWidgetDeck = memo(function HomeWidgetDeck(props: WidgetCommonPr
           </GlassWidgetCard>
 
           <GlassWidgetCard gpuCss blur={6} tint={0.34} className="deck-widget">
-            <div className="deck-sound-header">
-              <SlidersHorizontal size={16} />
-              <strong>Âm thanh & Hẹn giờ</strong>
-              {sleepRemainingSec !== null && (
-                <span className="sleep-pill tabular-nums">
-                  <Moon size={12} /> {formatCountdown(sleepRemainingSec)}
-                </span>
-              )}
-            </div>
-            <div className="deck-sound-block">
-              <div className="deck-label-row">
-                <span className="deck-mini-label">Preset EQ</span>
-                <span className="deck-eq-readout tabular-nums">{eqSummary}</span>
-              </div>
-              <div className="deck-chip-row">
-                {EQ_PRESETS.map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    className={`widget-chip ${eqPreset === preset.id ? "is-active" : ""}`}
-                    onClick={() => onSelectEqPreset(preset.id)}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="deck-sound-block">
-              <span className="deck-mini-label">Hẹn giờ tắt nhạc</span>
-              <div className="deck-chip-row">
-                {SLEEP_OPTIONS.map((opt) => {
-                  const active =
-                    opt.minutes === null
-                      ? sleepMinutes === null
-                      : sleepMinutes === opt.minutes;
-                  return (
-                    <button
-                      key={opt.label}
-                      type="button"
-                      className={`widget-chip ${active ? "is-active" : ""}`}
-                      onClick={() => onSetSleepMinutes(opt.minutes)}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+            <WidgetSoundControls {...props} />
           </GlassWidgetCard>
         </div>
       </div>
@@ -410,7 +443,9 @@ export const HomeWidgetDeck = memo(function HomeWidgetDeck(props: WidgetCommonPr
   );
 });
 
-export const WidgetStudioPage = memo(function WidgetStudioPage(props: WidgetCommonProps) {
+export const WidgetStudioPage = memo(function WidgetStudioPage(
+  props: WidgetCommonProps,
+) {
   const {
     current,
     queue,
@@ -428,23 +463,26 @@ export const WidgetStudioPage = memo(function WidgetStudioPage(props: WidgetComm
     onSeek,
     onToggleFavorite,
     onChooseTrack,
+    onRemoveQueuedTrack,
     onUpdateGlassTuning,
     onPinSystemWidget,
     onOpenFullPlayer,
   } = props;
 
-  const [wallpaperId, setWallpaperId] = useState<WidgetWallpaperId>("midnight-silk");
+  const [wallpaperId, setWallpaperId] =
+    useState<WidgetWallpaperId>("midnight-silk");
   const wallpaper =
     WIDGET_WALLPAPERS.find((w) => w.id === wallpaperId) ?? WIDGET_WALLPAPERS[0];
   const theme = AURA_THEMES[auraTheme];
   const accent = current.accent ?? theme.accent;
   const effectiveDuration = duration || current.duration || 1;
   const currentIndex = queue.findIndex((t) => t.id === current.id);
-  const upNext = queue.slice(Math.max(0, currentIndex + 1), Math.max(0, currentIndex + 1) + 3);
+  const nextIndex = Math.max(0, currentIndex + 1);
+  const upNext = queue.slice(nextIndex);
   const pinLabel = isAndroid
     ? "Ghim ra màn hình chính"
     : systemWidgetPinned
-      ? "Đang ghim trên Desktop"
+      ? "Hiện widget Desktop"
       : "Ghim ra Desktop";
 
   return (
@@ -453,8 +491,9 @@ export const WidgetStudioPage = memo(function WidgetStudioPage(props: WidgetComm
         <div>
           <h1>Widget Liquid Glass</h1>
           <p>
-            Xem trước bộ widget Desktop & Mobile khúc xạ thực qua WebGL2, tinh chỉnh quang học
-            và ghim thẳng ra {isAndroid ? "màn hình chính điện thoại" : "màn hình Desktop"}.
+            Điều khiển nhạc, quản lý hàng đợi, chỉnh EQ và hẹn giờ. Ghim trình
+            phát ra{" "}
+            {isAndroid ? "màn hình chính điện thoại" : "màn hình Desktop"}.
           </p>
         </div>
         <GlassButton
@@ -465,7 +504,13 @@ export const WidgetStudioPage = memo(function WidgetStudioPage(props: WidgetComm
               ? "bg-white/20 text-white"
               : "bg-[#d83943] text-white"
           }
-          icon={systemWidgetPinned && !isAndroid ? <PinOff size={16} /> : <Pin size={16} />}
+          icon={
+            systemWidgetPinned && !isAndroid ? (
+              <Maximize2 size={16} />
+            ) : (
+              <Pin size={16} />
+            )
+          }
           iconPosition="start"
           onClick={onPinSystemWidget}
         >
@@ -476,7 +521,7 @@ export const WidgetStudioPage = memo(function WidgetStudioPage(props: WidgetComm
       <div className="studio-toolbar">
         <div className="studio-tabs-scroll">
           <GlassTabs
-            aria-label="Chọn phông nền khúc xạ"
+            aria-label="Chọn phông nền Studio"
             size="sm"
             value={wallpaperId}
             onValueChange={(next) => setWallpaperId(next as WidgetWallpaperId)}
@@ -489,7 +534,7 @@ export const WidgetStudioPage = memo(function WidgetStudioPage(props: WidgetComm
           />
         </div>
         <span className="studio-hint">
-          <Waves size={15} /> Chạm kéo slider bên dưới để thấy độ bẻ cong & tán sắc viền kính
+          <Waves size={15} /> Các điều khiển dùng chung với trình phát DMusic
         </span>
       </div>
 
@@ -500,10 +545,7 @@ export const WidgetStudioPage = memo(function WidgetStudioPage(props: WidgetComm
         <div className="studio-wallpaper-shapes" aria-hidden="true">
           {wallpaper.useTrackArt && (
             <>
-              <Artwork
-                className="studio-wallpaper-art"
-                src={current.image}
-              />
+              <Artwork className="studio-wallpaper-art" src={current.image} />
               <span className="studio-wallpaper-veil" />
             </>
           )}
@@ -524,9 +566,13 @@ export const WidgetStudioPage = memo(function WidgetStudioPage(props: WidgetComm
 
         <div className="studio-widget-bento">
           {/* 2x2 Vinyl Widget */}
-          <GlassWidgetCard blur={5} tint={0.26} className="studio-card studio-vinyl-card">
+          <GlassWidgetCard
+            blur={5}
+            tint={0.26}
+            className="studio-card studio-vinyl-card"
+          >
             <div className="studio-card-label">
-              <Disc3 size={14} /> Widget 2×2 · Đĩa nhạc
+              <Disc3 size={14} /> Đĩa nhạc
             </div>
             <div className={`vinyl-disc ${playing ? "is-spinning" : ""}`}>
               <Artwork src={current.image} />
@@ -550,17 +596,20 @@ export const WidgetStudioPage = memo(function WidgetStudioPage(props: WidgetComm
           </GlassWidgetCard>
 
           {/* 4x2 Now Playing Spectrum Widget */}
-          <GlassWidgetCard blur={5} tint={0.28} className="studio-card studio-now-card">
+          <GlassWidgetCard
+            blur={5}
+            tint={0.28}
+            className="studio-card studio-now-card"
+          >
             <div className="studio-now-header">
-              <Artwork
-                src={current.image}
-                className="studio-now-art"
-              />
+              <Artwork src={current.image} className="studio-now-art" />
               <div className="studio-now-copy">
                 <div className="studio-now-badge-row">
-                  <span className="studio-card-label">Widget 4×2 · Trình phát</span>
+                  <span className="studio-card-label">
+                    Trình phát
+                  </span>
                   <span className="studio-status-pill">
-                    {playing ? "Đang phát" : "Hi-Res"}
+                    {playing ? "Đang phát" : "Tạm dừng"}
                   </span>
                 </div>
                 <h3>{current.title}</h3>
@@ -569,7 +618,9 @@ export const WidgetStudioPage = memo(function WidgetStudioPage(props: WidgetComm
               <button
                 type="button"
                 className={`widget-icon-btn ${liked ? "is-liked" : ""}`}
-                aria-label={liked ? "Bỏ yêu thích trên widget" : "Yêu thích trên widget"}
+                aria-label={
+                  liked ? "Bỏ yêu thích trên widget" : "Yêu thích trên widget"
+                }
                 onClick={() => onToggleFavorite(current.id)}
               >
                 <Heart size={18} fill={liked ? "currentColor" : "none"} />
@@ -634,225 +685,232 @@ export const WidgetStudioPage = memo(function WidgetStudioPage(props: WidgetComm
             </div>
           </GlassWidgetCard>
 
-          {/* 4x4 Lyrics & Queue Glass Widget */}
-          <GlassWidgetCard blur={6} tint={0.32} className="studio-card studio-lyrics-card">
+          <GlassWidgetCard
+            blur={6}
+            tint={0.32}
+            className="studio-card studio-lyrics-card"
+          >
             <div className="studio-card-label">
-              Widget 4×4 · Cảm hứng & Hàng đợi <span className="studio-sample-note">(minh họa)</span>
+              <ListMusic size={15} /> Hàng đợi · {upNext.length} bài tiếp theo
             </div>
-            <div className="studio-lyrics-lines">
-              {(current.lyricsHint ?? [
-                "Chạm vào nhịp điệu trong lớp kính trong suốt",
-                "Âm nhạc phản chiếu sắc màu của riêng bạn",
-              ]).map((line, i) => (
-                <p key={i} className={i === 0 ? "is-focus" : ""}>
-                  {line}
+            <p className="studio-queue-current">
+              Đang chọn: <strong>{current.title}</strong>
+            </p>
+            <div
+              className="studio-queue-list"
+              role="group"
+              aria-label="Hàng đợi trong Studio"
+            >
+              {upNext.length ? (
+                upNext.map((t, index) => (
+                  <div
+                    className="studio-queue-row"
+                    key={`${t.id}-${nextIndex + index}`}
+                  >
+                    <button
+                      type="button"
+                      className="studio-queue-item"
+                      aria-label={`Phát ${t.title} từ hàng đợi Studio`}
+                      onClick={() => onChooseTrack(t)}
+                    >
+                      <Artwork src={t.image} loading="lazy" />
+                      <span>
+                        <strong>{t.title}</strong>
+                        <small>{t.artist}</small>
+                      </span>
+                      <span className="tabular-nums">{time(t.duration)}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="widget-icon-btn"
+                      aria-label={`Xóa ${t.title} khỏi hàng đợi Studio`}
+                      onClick={() =>
+                        onRemoveQueuedTrack(t.id, nextIndex + index)
+                      }
+                    >
+                      <X size={16} />
+                    </button>
+                  </div>
+                ))
+              ) : (
+                <p className="studio-queue-empty">
+                  Chưa có bài tiếp theo. Chọn nhạc từ Trang chủ hoặc Thư viện để
+                  thêm vào hàng đợi.
                 </p>
-              ))}
-            </div>
-            <div className="studio-queue-list">
-              {upNext.map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  className="studio-queue-item"
-                  onClick={() => onChooseTrack(t)}
-                >
-                  <Artwork src={t.image} loading="lazy" />
-                  <span>
-                    <strong>{t.title}</strong>
-                    <small>{t.artist}</small>
-                  </span>
-                  <span className="tabular-nums">{time(t.duration)}</span>
-                </button>
-              ))}
+              )}
             </div>
           </GlassWidgetCard>
 
-          {/* Compact Floating Pill Preview */}
-          <GlassWidgetCard blur={5} tint={0.26} className="studio-card studio-pill-preview">
-            <div className="studio-card-label">
-              Taskbar / Lockscreen · Dạng viên thuốc
-            </div>
-            <div className="pill-preview-body">
-              <Artwork src={current.image} />
-              <div className="pill-preview-meta">
-                <strong>{current.title}</strong>
-                <small>{current.artist}</small>
-              </div>
-              <AudioSpectrum
-                analyser={analyser}
-                playing={playing}
-                accent={accent}
-                bars={6}
-                height={18}
-                reduced={reduced}
-                className="pill-preview-spectrum"
-              />
-              <button
-                type="button"
-                className="widget-play-btn"
-                style={{ background: accent }}
-                aria-label={playing ? "Tạm dừng xem trước" : "Phát xem trước"}
-                onClick={onTogglePlay}
-              >
-                {playing ? (
-                  <Pause size={15} fill="currentColor" />
-                ) : (
-                  <Play size={15} fill="currentColor" />
-                )}
-              </button>
-            </div>
-            <p className="pill-preview-caption">
-              Ghim Widget nổi để kéo thả trực tiếp trên màn hình DMusic, thu gọn thành viên thuốc hoặc mở thành thẻ đầy đủ.
-            </p>
+          <GlassWidgetCard
+            blur={5}
+            tint={0.26}
+            className="studio-card studio-pill-preview studio-sound-card"
+          >
+            <WidgetSoundControls {...props} />
           </GlassWidgetCard>
         </div>
       </div>
 
       {/* Optical Tuner Panel */}
-      <section className="optical-tuner" aria-label="Phòng tinh chỉnh quang học">
-        <div className="section-heading">
-          <div>
-            <h2>Phòng tinh chỉnh quang học</h2>
-            <p>
-              Điều chỉnh trực tiếp thông số thấu kính WebGL2 cho toàn bộ panel và widget (tự lưu trên trình duyệt).
-            </p>
-          </div>
-          <GlassActionButton
-            size="md"
-            material="clear"
-            pendingLabel="Đang đặt lại"
-            successLabel="Đã khôi phục"
-            resetAfter={1800}
-            icon={<RotateCcw size={15} />}
-            onAction={() => {
-              onUpdateGlassTuning(DEFAULT_GLASS_TUNING);
-              return Promise.resolve();
-            }}
-          >
-            Mặc định
-          </GlassActionButton>
-        </div>
-
-        <div className="tuner-grid">
-          <div className="tuner-control">
-            <GlassRangeSlider
-              label="Độ khúc xạ viền kính"
-              min={0.8}
-              max={2.6}
-              step={0.05}
-              value={glassTuning.refraction}
-              onChange={(refraction) =>
-                onUpdateGlassTuning({ ...glassTuning, refraction })
-              }
+      {!isAndroid && !reduced && (
+        <section
+          className="optical-tuner"
+          aria-label="Phòng tinh chỉnh quang học"
+        >
+          <div className="section-heading">
+            <div>
+              <h2>Phòng tinh chỉnh quang học</h2>
+              <p>
+                Tùy chỉnh hiệu ứng giao diện bên trong DMusic. Phông nền và hiệu
+                ứng Studio không thay đổi giao diện widget đã ghim ngoài màn
+                hình.
+              </p>
+            </div>
+            <GlassActionButton
               size="md"
-              color={theme.accent}
-              theme="dark"
-              restFrost={0.35}
-              lensScale={0.82}
-              dispersion={0.18}
-              rimIntensity={0.65}
-            />
-          </div>
-          <div className="tuner-control">
-            <GlassRangeSlider
-              label="Tán sắc lăng kính (RGB)"
-              min={0}
-              max={0.55}
-              step={0.01}
-              value={glassTuning.dispersion}
-              onChange={(dispersion) =>
-                onUpdateGlassTuning({ ...glassTuning, dispersion })
-              }
-              size="md"
-              color="#3cc8ff"
-              theme="dark"
-              restFrost={0.35}
-              lensScale={0.82}
-              dispersion={0.22}
-              rimIntensity={0.65}
-            />
-          </div>
-          <div className="tuner-control">
-            <GlassRangeSlider
-              label="Độ phủ màu nền kính"
-              min={0.18}
-              max={0.58}
-              step={0.02}
-              value={glassTuning.clarity}
-              onChange={(clarity) =>
-                onUpdateGlassTuning({ ...glassTuning, clarity })
-              }
-              size="md"
-              color="#a855f7"
-              theme="dark"
-              restFrost={0.35}
-              lensScale={0.82}
-              dispersion={0.18}
-              rimIntensity={0.65}
-            />
-          </div>
-        </div>
-
-        <div className="tuner-switches">
-          <div className="setting-row">
-            <span>
-              <strong>Kính động trực tiếp (Live Glass)</strong>
-              <small>Bật khúc xạ quang học thời gian thực cho các bề mặt kính.</small>
-            </span>
-            <GlassSwitch
-              label="Kính động trực tiếp"
-              checked={glassTuning.liveGlass}
-              onChange={(liveGlass) =>
-                onUpdateGlassTuning({ ...glassTuning, liveGlass })
-              }
-              color={theme.accent}
-              size="md"
-              theme="dark"
-            />
-          </div>
-          <div className="setting-row">
-            <span>
-              <strong>{isAndroid ? "Widget màn hình chính" : "Widget nền Desktop"}</strong>
-              <small>
-                {isAndroid
-                  ? "Đặt mini-player DMusic trực tiếp lên màn hình chính điện thoại."
-                  : "Ghim mini-player DMusic cố định trên màn hình Desktop của Windows."}
-              </small>
-            </span>
-            <GlassButton
-              size="sm"
               material="clear"
-              icon={systemWidgetPinned && !isAndroid ? <PinOff size={14} /> : <Pin size={14} />}
-              iconPosition="start"
-              onClick={onPinSystemWidget}
+              pendingLabel="Đang đặt lại"
+              successLabel="Đã khôi phục"
+              resetAfter={1800}
+              icon={<RotateCcw size={15} />}
+              onAction={() => {
+                onUpdateGlassTuning(DEFAULT_GLASS_TUNING);
+                return Promise.resolve();
+              }}
             >
-              {pinLabel}
+              Mặc định
+            </GlassActionButton>
+          </div>
+
+          <div className="tuner-grid">
+            <div className="tuner-control">
+              <GlassRangeSlider
+                label="Độ khúc xạ viền kính"
+                min={0.8}
+                max={2.6}
+                step={0.05}
+                value={glassTuning.refraction}
+                onChange={(refraction) =>
+                  onUpdateGlassTuning({ ...glassTuning, refraction })
+                }
+                size="md"
+                color={theme.accent}
+                theme="dark"
+                restFrost={0.35}
+                lensScale={0.82}
+                dispersion={0.18}
+                rimIntensity={0.65}
+              />
+            </div>
+            <div className="tuner-control">
+              <GlassRangeSlider
+                label="Tán sắc lăng kính (RGB)"
+                min={0}
+                max={0.55}
+                step={0.01}
+                value={glassTuning.dispersion}
+                onChange={(dispersion) =>
+                  onUpdateGlassTuning({ ...glassTuning, dispersion })
+                }
+                size="md"
+                color="#3cc8ff"
+                theme="dark"
+                restFrost={0.35}
+                lensScale={0.82}
+                dispersion={0.22}
+                rimIntensity={0.65}
+              />
+            </div>
+            <div className="tuner-control">
+              <GlassRangeSlider
+                label="Độ phủ màu nền kính"
+                min={0.18}
+                max={0.58}
+                step={0.02}
+                value={glassTuning.clarity}
+                onChange={(clarity) =>
+                  onUpdateGlassTuning({ ...glassTuning, clarity })
+                }
+                size="md"
+                color="#a855f7"
+                theme="dark"
+                restFrost={0.35}
+                lensScale={0.82}
+                dispersion={0.18}
+                rimIntensity={0.65}
+              />
+            </div>
+          </div>
+
+          <div className="tuner-switches">
+            <div className="setting-row">
+              <span>
+                <strong>Kính động trực tiếp (Live Glass)</strong>
+                <small>
+                  Bật khúc xạ quang học thời gian thực cho các bề mặt kính.
+                </small>
+              </span>
+              <GlassSwitch
+                label="Kính động trực tiếp"
+                checked={glassTuning.liveGlass}
+                onChange={(liveGlass) =>
+                  onUpdateGlassTuning({ ...glassTuning, liveGlass })
+                }
+                color={theme.accent}
+                size="md"
+                theme="dark"
+              />
+            </div>
+            <div className="setting-row">
+              <span>
+                <strong>
+                  {isAndroid ? "Widget màn hình chính" : "Widget nền Desktop"}
+                </strong>
+                <small>
+                  {isAndroid
+                    ? "Đặt mini-player DMusic trực tiếp lên màn hình chính điện thoại."
+                    : "Ghim mini-player DMusic cố định trên màn hình Desktop của Windows."}
+                </small>
+              </span>
+              <GlassButton
+                size="sm"
+                material="clear"
+                icon={
+                  systemWidgetPinned && !isAndroid ? (
+                    <Maximize2 size={14} />
+                  ) : (
+                    <Pin size={14} />
+                  )
+                }
+                iconPosition="start"
+                onClick={onPinSystemWidget}
+              >
+                {pinLabel}
+              </GlassButton>
+            </div>
+          </div>
+
+          <div className="tuner-wave-preview">
+            <GlassButton
+              size="md"
+              material="clear"
+              icon={<Waves size={16} />}
+              iconPosition="start"
+              onClick={(e) => {
+                triggerAuraSweep(
+                  e.currentTarget,
+                  "center",
+                  theme.sweepColors,
+                  () => {},
+                  reduced,
+                );
+              }}
+            >
+              Thử sóng ánh sáng Aura
             </GlassButton>
           </div>
-        </div>
-
-        <div className="tuner-wave-preview">
-          <GlassButton
-            size="md"
-            material="clear"
-            icon={<Sparkles size={16} />}
-            iconPosition="start"
-            onClick={(e) => {
-              triggerAuraSweep(
-                e.currentTarget,
-                "center",
-                theme.sweepColors,
-                () => {},
-                reduced,
-              );
-            }}
-          >
-            Thử sóng ánh sáng Aura
-          </GlassButton>
-        </div>
-      </section>
+        </section>
+      )}
     </div>
   );
 });
-
