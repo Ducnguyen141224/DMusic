@@ -209,13 +209,6 @@ pub async fn pin_system_widget(app: AppHandle) -> Result<bool> {
             // WebView2 windows sharing a profile must use identical environment options.
             #[cfg(target_os = "windows")]
             let builder = builder.additional_browser_args("--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows");
-            #[cfg(target_os = "windows")]
-            let builder = builder.effects(
-                tauri::window::EffectsBuilder::new()
-                    .effect(tauri::window::Effect::Acrylic)
-                    .color(tauri::window::Color(22, 14, 34, 170))
-                    .build(),
-            );
             #[cfg(all(debug_assertions, target_os = "windows"))]
             let builder = if let Some(dir) = std::env::var_os("DMUSIC_TEST_DATA_DIR") {
                 builder.data_directory(std::path::PathBuf::from(dir).join("webview"))
@@ -340,23 +333,18 @@ unsafe extern "system" fn widget_frame_proc(
 
 #[cfg(target_os = "windows")]
 fn shape_widget(window: &tauri::WebviewWindow) {
-    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION, WS_SYSMENU,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_BORDER, WS_CAPTION, WS_SYSMENU,
         WS_THICKFRAME,
     };
-    let (Ok(handle), Ok(size), Ok(scale)) = (
-        window.hwnd(),
-        window.inner_size(),
-        window.scale_factor(),
-    ) else {
+    let Ok(handle) = window.hwnd() else {
         return;
     };
-    let diameter = (56.0 * scale).round() as i32;
     unsafe {
         let style = GetWindowLongPtrW(handle.0, GWL_STYLE);
-        let frameless = style & !((WS_CAPTION | WS_SYSMENU | WS_THICKFRAME) as isize);
+        let frameless = style & !((WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_BORDER) as isize);
         if style != frameless {
             SetWindowLongPtrW(handle.0, GWL_STYLE, frameless);
             SetWindowPos(
@@ -369,17 +357,29 @@ fn shape_widget(window: &tauri::WebviewWindow) {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
         }
-        let region = CreateRoundRectRgn(
-            0,
-            0,
-            size.width as i32 + 1,
-            size.height as i32 + 1,
-            diameter,
-            diameter,
+        // Disable DWM non-client frame, rounding, and border so WebView2's alpha corners stay completely clean.
+        let ncrp_disabled: u32 = 1; // DWMNCRP_DISABLED
+        let corner_do_not_round: u32 = 1; // DWMWCP_DONOTROUND
+        let color_none: u32 = 0xFFFFFFFE; // DWMWA_COLOR_NONE
+        let sz = std::mem::size_of::<u32>() as u32;
+        let _ = DwmSetWindowAttribute(
+            handle.0,
+            2, // DWMWA_NCRENDERING_POLICY
+            &ncrp_disabled as *const u32 as *const core::ffi::c_void,
+            sz,
         );
-        if !region.is_null() && SetWindowRgn(handle.0, region, 1) == 0 {
-            DeleteObject(region);
-        }
+        let _ = DwmSetWindowAttribute(
+            handle.0,
+            33, // DWMWA_WINDOW_CORNER_PREFERENCE
+            &corner_do_not_round as *const u32 as *const core::ffi::c_void,
+            sz,
+        );
+        let _ = DwmSetWindowAttribute(
+            handle.0,
+            34, // DWMWA_BORDER_COLOR
+            &color_none as *const u32 as *const core::ffi::c_void,
+            sz,
+        );
     }
 }
 

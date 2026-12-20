@@ -30,8 +30,6 @@ import {
   Subtitles,
   ThumbsUp,
   Tv,
-  Upload,
-  UserPlus,
   Users,
   X,
 } from "lucide-react";
@@ -175,27 +173,6 @@ function formatSubsCount(count: number | null | undefined): string {
   return `${count} người đăng ký`;
 }
 
-function parsePreviewCsv(raw: string): Subscription[] {
-  const subs: Subscription[] = [];
-  const seen = new Set<string>();
-  for (const line of raw.replace(/^\uFEFF/, "").split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const cols = trimmed.split(",").map((c) => c.trim().replace(/^"|"$/g, ""));
-    const id = cols[0];
-    if (!id || !id.startsWith("UC") || id.length < 10 || seen.has(id)) continue;
-    seen.add(id);
-    subs.push({
-      channelId: id,
-      name: cols[2] || cols[1] || id,
-      avatar: "",
-      handle: "",
-      subscribedAt: Math.floor(Date.now() / 1000),
-    });
-  }
-  return subs;
-}
-
 function YtImage({
   src,
   alt = "",
@@ -299,9 +276,6 @@ export const YouTubeView = memo(function YouTubeView({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
-  const [addingChannel, setAddingChannel] = useState(false);
-  const [channelQuery, setChannelQuery] = useState("");
-
   const [oauthOpen, setOauthOpen] = useState(false);
   const [oauthSyncing, setOauthSyncing] = useState(false);
   const [googleStatus, setGoogleStatus] = useState<GoogleOAuthStatus | null>(null);
@@ -310,7 +284,6 @@ export const YouTubeView = memo(function YouTubeView({
     clientSecret: "",
   });
 
-  const csvInputRef = useRef<HTMLInputElement>(null);
   const feedReqRef = useRef(0);
   const watchReqRef = useRef(0);
   const watchHistoryRef = useRef<YtVideo[]>([]);
@@ -542,76 +515,6 @@ export const YouTubeView = memo(function YouTubeView({
       setError(backendMessage(e));
     } finally {
       setLoading(false);
-    }
-  }
-
-  async function handleAddChannelByInput(e: React.FormEvent) {
-    e.preventDefault();
-    const q = channelQuery.trim();
-    if (!q) return;
-    setLoading(true);
-    setError("");
-    if (!native) {
-      onNotify("Bản xem trước hỗ trợ đăng ký từ kết quả tìm kiếm.");
-      setAddingChannel(false);
-      setChannelQuery("");
-      setLoading(false);
-      return;
-    }
-    try {
-      const page = await backend.ytChannel(q, false);
-      const next = await backend.subscribe({
-        channelId: page.channel.id,
-        name: page.channel.name,
-        avatar: page.channel.avatar,
-        handle: page.channel.handle ?? "",
-        subscribedAt: 0,
-      });
-      setSubscriptions(next);
-      setAddingChannel(false);
-      setChannelQuery("");
-      onNotify(`Đã đăng ký ${page.channel.name}`);
-      if (tab === "subscriptions") {
-        void loadSubsFeed(true);
-      }
-    } catch (err) {
-      onNotify(backendMessage(err));
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function handleCsvUpload(file: File) {
-    if (file.size > 2_000_000) {
-      onNotify("File CSV vượt quá 2 MB.");
-      return;
-    }
-    try {
-      const text = await file.text();
-      if (!native) {
-        const parsed = parsePreviewCsv(text);
-        if (!parsed.length) {
-          onNotify("Không tìm thấy Channel Id hợp lệ.");
-          return;
-        }
-        const merged = [
-          ...parsed,
-          ...subscriptions.filter(
-            (s) => !parsed.some((p) => p.channelId === s.channelId),
-          ),
-        ];
-        syncDemoSubs(merged);
-        onNotify(`Đã nhập ${parsed.length} kênh.`);
-        void loadSubsFeed(true);
-        return;
-      }
-      const next = await backend.importSubscriptionsCsv(text);
-      setSubscriptions(next);
-      onNotify(`Đã đồng bộ ${next.length} kênh đăng ký.`);
-      setTab("subscriptions");
-      void loadSubsFeed(true);
-    } catch (e) {
-      onNotify(backendMessage(e));
     }
   }
 
@@ -1058,19 +961,6 @@ export const YouTubeView = memo(function YouTubeView({
   // 3. Main YouTube Feed (Trang chủ | Kênh đăng ký)
   return (
     <div className="yt-shell">
-      <input
-        ref={csvInputRef}
-        type="file"
-        accept=".csv,text/csv"
-        hidden
-        aria-label="Nhập file subscriptions.csv"
-        onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) void handleCsvUpload(f);
-          e.target.value = "";
-        }}
-      />
-
       <div className="yt-topbar">
         <div className="yt-tabs-wrap">
           <GlassTabs
@@ -1266,7 +1156,7 @@ export const YouTubeView = memo(function YouTubeView({
         </div>
       )}
 
-      {!searchQuery && tab === "subscriptions" && (
+      {!searchQuery && tab === "subscriptions" && subscriptions.length > 0 && (
         <div className="yt-subs-header">
           <div
             className="yt-subs-strip"
@@ -1303,8 +1193,8 @@ export const YouTubeView = memo(function YouTubeView({
             ))}
           </div>
 
-          <div className="yt-subs-actions">
-            {selectedChannelId && (
+          {selectedChannelId && (
+            <div className="yt-subs-actions">
               <button
                 type="button"
                 className="secondary-action"
@@ -1312,37 +1202,8 @@ export const YouTubeView = memo(function YouTubeView({
               >
                 Xem kênh
               </button>
-            )}
-            <button
-              type="button"
-              className="secondary-action"
-              disabled={oauthSyncing}
-              onClick={() => {
-                if (googleStatus?.configured || oauthConfig.clientId.trim()) {
-                  void handleGoogleOAuthSync();
-                } else {
-                  setOauthOpen((v) => !v);
-                }
-              }}
-            >
-              <RefreshCw size={14} />
-              {oauthSyncing ? "Đang đồng bộ…" : "Đồng bộ Google"}
-            </button>
-            <button
-              type="button"
-              className="secondary-action"
-              onClick={() => setAddingChannel((v) => !v)}
-            >
-              <UserPlus size={14} /> Thêm kênh
-            </button>
-            <button
-              type="button"
-              className="secondary-action"
-              onClick={() => csvInputRef.current?.click()}
-            >
-              <Upload size={14} /> Nhập CSV
-            </button>
-          </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1396,34 +1257,6 @@ export const YouTubeView = memo(function YouTubeView({
         </form>
       )}
 
-      {addingChannel && tab === "subscriptions" && (
-        <form className="yt-add-channel-form" onSubmit={handleAddChannelByInput}>
-          <input
-            aria-label="Nhập @handle, link kênh hoặc ID UC..."
-            placeholder="@handle hoặc URL kênh YouTube"
-            value={channelQuery}
-            onChange={(e) => setChannelQuery(e.target.value)}
-            autoFocus
-          />
-          <GlassButton
-            type="submit"
-            size="sm"
-            material="tinted"
-            className="bg-white text-[#121216]"
-          >
-            Đăng ký
-          </GlassButton>
-          <button
-            type="button"
-            className="secondary-action"
-            onClick={() => setAddingChannel(false)}
-          >
-            Hủy
-          </button>
-        </form>
-      )}
-
-      {tab === "home" && !searchQuery && <p className="muted my-4">{subscriptions.length ? "Video mới từ các kênh đăng ký của bạn" : "Thịnh hành YouTube · Đăng nhập để xem video từ các kênh bạn theo dõi"}</p>}
       {loading && (
         <p role="status" className="muted my-4">
           Đang tải…
@@ -1510,29 +1343,11 @@ export const YouTubeView = memo(function YouTubeView({
                 size="md"
                 material="tinted"
                 className="bg-white text-[#121216]"
-                icon={<RefreshCw size={15} />}
+                icon={<GoogleLogoSvg />}
                 iconPosition="start"
                 onClick={() => void handleGoogleOAuthSync()}
               >
-                Đồng bộ Google
-              </GlassButton>
-              <GlassButton
-                size="md"
-                material="clear"
-                icon={<Upload size={15} />}
-                iconPosition="start"
-                onClick={() => csvInputRef.current?.click()}
-              >
-                Nhập CSV
-              </GlassButton>
-              <GlassButton
-                size="md"
-                material="clear"
-                icon={<UserPlus size={15} />}
-                iconPosition="start"
-                onClick={() => setAddingChannel(true)}
-              >
-                Thêm kênh
+                Đăng nhập Google
               </GlassButton>
             </div>
           </div>

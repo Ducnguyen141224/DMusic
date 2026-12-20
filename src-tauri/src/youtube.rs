@@ -211,6 +211,171 @@ fn cached<T: DeserializeOwned>(store: &Store, key: &str) -> Result<Option<(T, bo
         .and_then(|(json, fresh)| serde_json::from_str(&json).ok().map(|value| (value, fresh))))
 }
 
+const VIDEOS_API_URL: &str = "https://www.googleapis.com/youtube/v3/videos";
+
+fn parse_iso8601_duration(raw: &str) -> u32 {
+    let Some(rest) = raw.trim().strip_prefix("PT") else {
+        return 0;
+    };
+    if rest.is_empty() {
+        return 0;
+    }
+    let mut total: u64 = 0;
+    let mut num: u64 = 0;
+    let mut has_digit = false;
+    let mut matched_unit = false;
+    for ch in rest.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            num = num.saturating_mul(10).saturating_add(d as u64);
+            has_digit = true;
+        } else if has_digit {
+            match ch {
+                'H' => total = total.saturating_add(num.saturating_mul(3600)),
+                'M' => total = total.saturating_add(num.saturating_mul(60)),
+                'S' => total = total.saturating_add(num),
+                _ => return 0,
+            }
+            num = 0;
+            has_digit = false;
+            matched_unit = true;
+        } else {
+            return 0;
+        }
+    }
+    if !matched_unit || has_digit {
+        return 0;
+    }
+    total.min(u32::MAX as u64) as u32
+}
+
+fn format_iso_date_vn(raw: Option<&str>) -> String {
+    let Some(date) = raw.and_then(|s| s.get(..10)) else {
+        return String::new();
+    };
+    let mut parts = date.split('-');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(y), Some(m), Some(d)) if y.len() == 4 && m.len() == 2 && d.len() == 2 => {
+            format!("{d}/{m}/{y}")
+        }
+        _ => String::new(),
+    }
+}
+
+fn home_cache_key(subs: &[Subscription]) -> String {
+    let mut ids: Vec<&str> = subs.iter().map(|s| s.channel_id.as_str()).collect();
+    ids.sort_unstable();
+    ids.truncate(16);
+    let mut hasher = DefaultHasher::new();
+    ids.hash(&mut hasher);
+    format!("yt:home:v2:vn:{:x}", hasher.finish())
+}
+
+fn merge_home_videos(
+    recommended: Vec<YtVideo>,
+    popular: Vec<YtVideo>,
+    excluded_ids: &HashSet<String>,
+) -> Vec<YtVideo> {
+    let mut rec_iter = recommended.into_iter().peekable();
+    let mut pop_iter = popular.into_iter().peekable();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut channel_counts: HashMap<String, usize> = HashMap::new();
+    let mut out = Vec::new();
+
+    let try_push = |video: YtVideo,
+                    out: &mut Vec<YtVideo>,
+                    seen: &mut HashSet<String>,
+                    channel_counts: &mut HashMap<String, usize>|
+     -> bool {
+        if out.len() >= 48 || excluded_ids.contains(&video.id) || seen.contains(&video.id) {
+            return false;
+        }
+        if !video.channel_id.is_empty() {
+            let count = channel_counts.entry(video.channel_id.clone()).or_insert(0);
+            if *count >= 2 {
+                return false;
+            }
+            *count += 1;
+        }
+        seen.insert(video.id.clone());
+        out.push(video);
+        true
+    };
+
+    while out.len() < 48 && (rec_iter.peek().is_some() || pop_iter.peek().is_some()) {
+        let mut added_rec = 0;
+        while added_rec < 2 && out.len() < 48 {
+            let Some(v) = rec_iter.next() else {
+                break;
+            };
+            if try_push(v, &mut out, &mut seen, &mut channel_counts) {
+                added_rec += 1;
+            }
+        }
+        let mut added_pop = 0;
+        while added_pop < 1 && out.len() < 48 {
+            let Some(v) = pop_iter.next() else {
+                break;
+            };
+            if try_push(v, &mut out, &mut seen, &mut channel_counts) {
+                added_pop += 1;
+            }
+        }
+    }
+
+    out
+}
+
+#[derive(Deserialize)]
+struct PopularVideosResponse {
+    #[serde(default)]
+    items: Vec<PopularVideoItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PopularVideoItem {
+    id: Option<String>,
+    snippet: Option<PopularSnippet>,
+    content_details: Option<PopularContentDetails>,
+    statistics: Option<PopularStatistics>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PopularSnippet {
+    title: Option<String>,
+    channel_id: Option<String>,
+    channel_title: Option<String>,
+    published_at: Option<String>,
+    live_broadcast_content: Option<String>,
+    thumbnails: Option<PopularThumbnails>,
+}
+
+#[derive(Deserialize)]
+struct PopularThumbnails {
+    maxres: Option<PopularThumb>,
+    standard: Option<PopularThumb>,
+    high: Option<PopularThumb>,
+    medium: Option<PopularThumb>,
+    default: Option<PopularThumb>,
+}
+
+#[derive(Deserialize)]
+struct PopularThumb {
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct PopularContentDetails {
+    duration: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PopularStatistics {
+    view_count: Option<String>,
+}
+
 fn subs_cache_key(subs: &[Subscription]) -> String {
     let mut ids: Vec<&str> = subs.iter().map(|s| s.channel_id.as_str()).collect();
     ids.sort_unstable();
@@ -252,6 +417,238 @@ impl YouTube {
                 Duration::from_millis(200)
             };
         result
+    }
+
+    async fn fetch_most_popular_vn(&self, access_token: &str) -> Vec<YtVideo> {
+        let resp = match self
+            .http
+            .get(VIDEOS_API_URL)
+            .timeout(Duration::from_secs(8))
+            .bearer_auth(access_token)
+            .query(&[
+                ("part", "snippet,contentDetails,statistics"),
+                ("chart", "mostPopular"),
+                ("regionCode", "VN"),
+                ("maxResults", "28"),
+            ])
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            _ => return Vec::new(),
+        };
+        let Ok(body) = resp.json::<PopularVideosResponse>().await else {
+            return Vec::new();
+        };
+        let mut videos = Vec::new();
+        let mut seen = HashSet::new();
+        for item in body.items {
+            let Some(id) = item.id.filter(|s| valid_video_id(s)) else {
+                continue;
+            };
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let Some(snippet) = item.snippet else {
+                continue;
+            };
+            let live_state = snippet.live_broadcast_content.as_deref().unwrap_or("");
+            if live_state == "upcoming" {
+                continue;
+            }
+            let duration = item
+                .content_details
+                .and_then(|c| c.duration)
+                .map(|d| parse_iso8601_duration(&d))
+                .unwrap_or(0);
+            if duration > 0 && duration <= 60 {
+                continue;
+            }
+            let title = snippet.title.unwrap_or_default().trim().to_owned();
+            if title.is_empty() {
+                continue;
+            }
+            let thumbnail = snippet
+                .thumbnails
+                .and_then(|t| t.maxres.or(t.standard).or(t.high).or(t.medium).or(t.default))
+                .map(|t| t.url)
+                .filter(|u| u.len() <= 2048 && safe_artwork(u))
+                .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
+            let view_count = item
+                .statistics
+                .and_then(|s| s.view_count)
+                .and_then(|v| v.parse::<u64>().ok());
+            let channel_id = snippet
+                .channel_id
+                .filter(|c| valid_channel_id(c))
+                .unwrap_or_default();
+            let channel_name = snippet
+                .channel_title
+                .filter(|c| !c.trim().is_empty())
+                .unwrap_or_else(|| "YouTube".to_owned());
+            let published_text = format_iso_date_vn(snippet.published_at.as_deref());
+            videos.push(YtVideo {
+                id,
+                title,
+                channel_id,
+                channel_name,
+                channel_avatar: String::new(),
+                channel_verified: false,
+                thumbnail,
+                duration,
+                view_count,
+                published_at: None,
+                published_text,
+                is_live: live_state == "live",
+            });
+        }
+        videos
+    }
+
+    pub async fn home_feed(
+        &self,
+        store: &Store,
+        access_token: Option<&str>,
+        refresh: bool,
+    ) -> Result<YtFeedResult> {
+        let subs = store.list_subscriptions()?;
+        let key = home_cache_key(&subs);
+        let cache = cached::<YtFeedResult>(store, &key)?;
+        if let Some((mut cached, true)) = cache
+            .as_ref()
+            .filter(|(c, _)| !refresh && !c.videos.is_empty())
+            .cloned()
+        {
+            cached.source = CacheSource::Cache;
+            return Ok(cached);
+        }
+
+        // Source A: Vietnam YouTube Most Popular (official API when token available) + Trending fallback.
+        let mut popular = if let Some(tok) = access_token {
+            self.fetch_most_popular_vn(tok).await
+        } else {
+            Vec::new()
+        };
+        if popular.len() < 12 {
+            if let Ok(trending_res) = self.trending(store, refresh).await {
+                let mut seen_pop: HashSet<String> = popular.iter().map(|v| v.id.clone()).collect();
+                for v in trending_res.videos {
+                    if seen_pop.insert(v.id.clone()) {
+                        popular.push(v);
+                    }
+                }
+            }
+        }
+
+        // Source B: Personalized YouTube recommendations from /next seeded by subscribed channels.
+        let mut excluded_ids: HashSet<String> = HashSet::new();
+        let mut recommended: Vec<YtVideo> = Vec::new();
+        if !subs.is_empty() {
+            let mut seed_ids: Vec<String> = Vec::new();
+            let mut seen_channels: HashSet<String> = HashSet::new();
+            if let Ok(Some((subs_cached, _))) = cached::<YtFeedResult>(store, &subs_cache_key(&subs))
+            {
+                for v in subs_cached.videos {
+                    excluded_ids.insert(v.id.clone());
+                    if seed_ids.len() < 3
+                        && !v.channel_id.is_empty()
+                        && seen_channels.insert(v.channel_id.clone())
+                    {
+                        seed_ids.push(v.id);
+                    }
+                }
+            }
+            if seed_ids.is_empty() {
+                let mut rss_set = tokio::task::JoinSet::new();
+                for sub in subs.iter().take(3) {
+                    let client = self.client.clone();
+                    let ch_id = sub.channel_id.clone();
+                    rss_set.spawn(async move {
+                        let q = client.query().lang(Language::Vi).country(Country::Vn);
+                        tokio::time::timeout(Duration::from_secs(6), q.channel_rss(&ch_id))
+                            .await
+                            .ok()
+                            .and_then(|res| res.ok())
+                    });
+                }
+                while let Some(joined) = rss_set.join_next().await {
+                    if let Ok(Some(feed)) = joined {
+                        let mut picked = false;
+                        for v in feed.videos {
+                            if valid_video_id(&v.id) {
+                                excluded_ids.insert(v.id.clone());
+                                if !picked && seed_ids.len() < 3 {
+                                    seed_ids.push(v.id);
+                                    picked = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !seed_ids.is_empty() {
+                let mut rec_set = tokio::task::JoinSet::new();
+                for seed_id in seed_ids {
+                    let client = self.client.clone();
+                    rec_set.spawn(async move {
+                        let q = client.query().lang(Language::Vi).country(Country::Vn);
+                        tokio::time::timeout(Duration::from_secs(8), q.video_details(&seed_id))
+                            .await
+                            .ok()
+                            .and_then(|res| res.ok())
+                            .map(|details| map_videos(details.recommended.items))
+                            .unwrap_or_default()
+                    });
+                }
+                let mut batches: Vec<Vec<YtVideo>> = Vec::new();
+                while let Some(joined) = rec_set.join_next().await {
+                    if let Ok(items) = joined {
+                        if !items.is_empty() {
+                            batches.push(items);
+                        }
+                    }
+                }
+                let max_len = batches.iter().map(Vec::len).max().unwrap_or(0);
+                for i in 0..max_len {
+                    for batch in &batches {
+                        if let Some(v) = batch.get(i) {
+                            recommended.push(v.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let videos = merge_home_videos(recommended, popular.clone(), &excluded_ids);
+        if videos.is_empty() {
+            if let Some((mut cached, _)) = cache.filter(|(c, _)| !c.videos.is_empty()) {
+                cached.source = CacheSource::StaleCache;
+                return Ok(cached);
+            }
+            if !popular.is_empty() {
+                let empty = HashSet::new();
+                let fallback = merge_home_videos(Vec::new(), popular, &empty);
+                let result = YtFeedResult {
+                    videos: fallback,
+                    channels: Vec::new(),
+                    source: CacheSource::Live,
+                };
+                return Ok(result);
+            }
+            return Err(AppError::ProviderUnavailable);
+        }
+
+        let result = YtFeedResult {
+            videos,
+            channels: Vec::new(),
+            source: CacheSource::Live,
+        };
+        store.cache_put_raw(
+            &key,
+            &serde_json::to_string(&result).map_err(|_| AppError::Storage)?,
+        )?;
+        Ok(result)
     }
 
     pub async fn trending(&self, store: &Store, refresh: bool) -> Result<YtFeedResult> {
@@ -764,5 +1161,60 @@ mod tests {
         assert_eq!(subs.len(), 2);
         assert_eq!(subs[0].channel_id, "UC_x5XG1OV2P6uZZ5FSM9Ttw");
         assert_eq!(subs[1].name, "Linus, Tech & Tips");
+    }
+
+    fn test_video(id: &str, channel_id: &str) -> YtVideo {
+        YtVideo {
+            id: id.to_owned(),
+            title: id.to_owned(),
+            channel_id: channel_id.to_owned(),
+            channel_name: channel_id.to_owned(),
+            channel_avatar: String::new(),
+            channel_verified: false,
+            thumbnail: String::new(),
+            duration: 180,
+            view_count: Some(1000),
+            published_at: None,
+            published_text: String::new(),
+            is_live: false,
+        }
+    }
+
+    #[test]
+    fn parses_iso8601_durations() {
+        assert_eq!(parse_iso8601_duration("PT1H2M3S"), 3723);
+        assert_eq!(parse_iso8601_duration("PT4M15S"), 255);
+        assert_eq!(parse_iso8601_duration("PT59S"), 59);
+        assert_eq!(parse_iso8601_duration("PT10M"), 600);
+        assert_eq!(parse_iso8601_duration(""), 0);
+        assert_eq!(parse_iso8601_duration("invalid"), 0);
+    }
+
+    #[test]
+    fn merges_home_feed_without_subscription_duplicates() {
+        let recommended = vec![
+            test_video("subvid00001", "UCsub"),
+            test_video("rec00000001", "UCa"),
+            test_video("rec00000002", "UCa"),
+            test_video("rec00000003", "UCa"), // capped out (>2 for UCa)
+            test_video("rec00000004", "UCb"),
+        ];
+        let popular = vec![
+            test_video("rec00000002", "UCa"), // duplicate
+            test_video("pop00000001", "UCp"),
+            test_video("subvid00002", "UCsub2"), // excluded
+            test_video("pop00000002", "UCq"),
+        ];
+        let excluded: HashSet<String> = ["subvid00001", "subvid00002"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        let merged = merge_home_videos(recommended, popular, &excluded);
+        let ids: Vec<&str> = merged.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["rec00000001", "rec00000002", "pop00000001", "rec00000004", "pop00000002"]
+        );
     }
 }

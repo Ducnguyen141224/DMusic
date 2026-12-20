@@ -306,8 +306,8 @@ async fn disconnect_google(app: AppHandle, store: State<'_, Store>, lock: State<
 
 #[tauri::command]
 async fn youtube_home(yt: State<'_, YouTube>, store: State<'_, Store>, refresh: Option<bool>) -> Result<YtFeedResult> {
-    if store.list_subscriptions()?.is_empty() { yt.trending(&store, refresh.unwrap_or(false)).await }
-    else { yt.subscriptions_feed(&store, refresh.unwrap_or(false)).await }
+    let token = oauth::current_access_token(&store).await;
+    yt.home_feed(&store, token.as_deref(), refresh.unwrap_or(false)).await
 }
 
 #[tauri::command]

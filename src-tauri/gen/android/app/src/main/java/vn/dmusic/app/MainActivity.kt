@@ -1,5 +1,6 @@
 package vn.dmusic.app
 
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.os.Build
@@ -70,6 +71,22 @@ class MainActivity : TauriActivity() {
       insets
     }
     ViewCompat.requestApplyInsets(window.decorView)
+    handleWidgetTrackIntent(intent)
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    handleWidgetTrackIntent(intent)
+  }
+
+  private fun handleWidgetTrackIntent(intent: Intent?) {
+    val trackId = intent?.getStringExtra("widget_play_track_id") ?: return
+    if (!trackId.matches(Regex("^[A-Za-z0-9:_-]{1,128}$"))) return
+    intent.removeExtra("widget_play_track_id")
+    val js = "window.__dmusicPendingWidgetTrackId = '$trackId'; window.dispatchEvent(new CustomEvent('dmusic-widget-play-track', { detail: '$trackId' }));"
+    window.decorView.postDelayed({ findWebView(window.decorView)?.evaluateJavascript(js, null) }, 300L)
+    window.decorView.postDelayed({ findWebView(window.decorView)?.evaluateJavascript(js, null) }, 1400L)
   }
 
   private fun applyCutoutMode() {

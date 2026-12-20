@@ -1,4 +1,4 @@
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::OnceLock, time::{Duration, Instant}};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -8,6 +8,7 @@ use tauri_plugin_opener::OpenerExt;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
+    sync::RwLock,
 };
 use url::Url;
 
@@ -22,7 +23,70 @@ const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const SUBS_API_URL: &str = "https://www.googleapis.com/youtube/v3/subscriptions";
 const CHANNELS_API_URL: &str = "https://www.googleapis.com/youtube/v3/channels";
 const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v3/userinfo";
+const ACCESS_TOKEN_TTL: Duration = Duration::from_secs(45 * 60);
 include!(concat!(env!("OUT_DIR"), "/oauth_config.rs"));
+
+static TOKEN_CACHE: OnceLock<RwLock<Option<(String, Instant)>>> = OnceLock::new();
+
+fn token_cache() -> &'static RwLock<Option<(String, Instant)>> {
+    TOKEN_CACHE.get_or_init(|| RwLock::new(None))
+}
+
+async fn cache_access_token(token: &str) {
+    if token.is_empty() {
+        return;
+    }
+    let mut guard = token_cache().write().await;
+    *guard = Some((token.to_owned(), Instant::now()));
+}
+
+async fn clear_cached_access_token() {
+    let mut guard = token_cache().write().await;
+    *guard = None;
+}
+
+pub async fn current_access_token(store: &Store) -> Option<String> {
+    {
+        let guard = token_cache().read().await;
+        if let Some((token, created)) = guard.as_ref() {
+            if created.elapsed() < ACCESS_TOKEN_TTL && !token.is_empty() {
+                return Some(token.clone());
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let cfg = load_config(store).ok().flatten()?;
+        let saved = saved_session().ok().flatten()?;
+        if saved.client_id != cfg.client_id {
+            return None;
+        }
+        let http = Client::builder().timeout(Duration::from_secs(8)).build().ok()?;
+        let mut form = vec![
+            ("client_id", cfg.client_id.as_str()),
+            ("refresh_token", saved.refresh_token.as_str()),
+            ("grant_type", "refresh_token"),
+        ];
+        if !cfg.client_secret.is_empty() {
+            form.push(("client_secret", cfg.client_secret.as_str()));
+        }
+        let res = http.post(TOKEN_URL).form(&form).send().await.ok()?;
+        if !res.status().is_success() {
+            return None;
+        }
+        let tok = res.json::<TokenResponse>().await.ok()?;
+        if tok.access_token.is_empty() {
+            return None;
+        }
+        cache_access_token(&tok.access_token).await;
+        return Some(tok.access_token);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = store;
+        None
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -157,6 +221,7 @@ pub async fn disconnect(app: &AppHandle, store: &Store) -> Result<()> {
         }
     }
     let _ = app;
+    clear_cached_access_token().await;
     store.set_setting("google_connected", &false.into())?;
     store.set_setting("google_profile", &serde_json::Value::Null)?;
     Ok(())
@@ -365,6 +430,7 @@ pub async fn sync_youtube_subscriptions(
         }
         (match token { Some(t) => t, None => authorize_desktop(app, &cfg, &http).await? }, None)
     };
+    cache_access_token(&access_token).await;
     let collected = fetch_subscriptions(&http, &access_token).await?;
     let result = store.replace_google_subscriptions(&collected)?;
     if let Some(profile) = fetch_google_profile(&http, &access_token, fallback_email.as_deref()).await {

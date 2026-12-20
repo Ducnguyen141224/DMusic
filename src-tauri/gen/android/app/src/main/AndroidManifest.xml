@@ -38,7 +38,7 @@
         <service android:name=".PlaybackService" android:foregroundServiceType="mediaPlayback" android:exported="true">
             <intent-filter><action android:name="androidx.media3.session.MediaSessionService" /></intent-filter>
         </service>
-        <receiver android:name=".DMusicWidget" android:exported="false" android:label="DMusic">
+        <receiver android:name=".DMusicWidget" android:exported="true" android:label="DMusic">
             <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/music_widget_info" />
         </receiver>

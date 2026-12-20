@@ -493,17 +493,24 @@
 .deck-sound-header {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 13.5px;
+  gap: 6px;
+  font-size: 13px;
+  min-width: 0;
+}
+.deck-sound-header strong {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .sleep-pill {
   margin-left: auto;
+  flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 700;
-  padding: 3px 8px;
+  padding: 2px 7px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.2);
 }
@@ -511,6 +518,22 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+.deck-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.deck-eq-readout {
+  font-size: 10px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.86);
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  padding: 2px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
 }
 .deck-mini-label {
   display: inline-flex;
@@ -1142,14 +1165,16 @@
     padding: 14px 14px 0;
   }
   .hero {
-    min-height: 246px;
-    padding: 24px 20px;
+    min-height: 0;
+    padding: 20px 18px;
     border-radius: 20px;
-    margin-bottom: 22px;
+    margin-bottom: 20px;
+    grid-template-columns: 1fr;
+    gap: 16px;
   }
   .hero h1 {
-    font-size: 29px;
-    line-height: 1.2;
+    font-size: 27px;
+    line-height: 1.18;
   }
   .hero p {
     font-size: 13px;

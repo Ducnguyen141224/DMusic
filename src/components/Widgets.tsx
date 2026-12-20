@@ -53,6 +53,8 @@ export interface WidgetCommonProps {
   analyser: AnalyserNode | null;
   reduced: boolean;
   eqPreset: EqPresetId;
+  eqBands: { bass: number; mid: number; treble: number };
+  sleepMinutes: number | null;
   sleepRemainingSec: number | null;
   auraTheme: AuraThemeId;
   glassTuning: GlassTuning;
@@ -160,6 +162,8 @@ export const HomeWidgetDeck = memo(function HomeWidgetDeck(props: WidgetCommonPr
     analyser,
     reduced,
     eqPreset,
+    eqBands,
+    sleepMinutes,
     sleepRemainingSec,
     auraTheme,
     glassTuning,
@@ -180,12 +184,18 @@ export const HomeWidgetDeck = memo(function HomeWidgetDeck(props: WidgetCommonPr
   const circumference = 2 * Math.PI * radius;
   const dashOffset = circumference * (1 - ringRatio);
 
+  const fmtDb = (v: number) => (v > 0 ? `+${v}` : `${v}`);
+  const eqSummary =
+    eqBands.bass === 0 && eqBands.mid === 0 && eqBands.treble === 0
+      ? "0 dB"
+      : `B ${fmtDb(eqBands.bass)} · M ${fmtDb(eqBands.mid)} · T ${fmtDb(eqBands.treble)} dB`;
+
   return (
-    <section className="widget-deck-section" aria-label="Widget Liquid Glass nhanh">
+    <section className="widget-deck-section" aria-label="Điều khiển nhanh">
       <div className="section-heading">
         <div>
-          <h2>Widget kính lỏng</h2>
-          <p>Khúc xạ kính lỏng đồng bộ theo bài hát và chủ đề Aura</p>
+          <h2>Điều khiển nhanh</h2>
+          <p>Phát nhanh, nhịp nghe và tinh chỉnh âm thanh tức thì</p>
         </div>
         {onOpenWidgetStudio && (
           <button className="section-link-btn" onClick={onOpenWidgetStudio}>
@@ -355,7 +365,10 @@ export const HomeWidgetDeck = memo(function HomeWidgetDeck(props: WidgetCommonPr
               )}
             </div>
             <div className="deck-sound-block">
-              <span className="deck-mini-label">Preset EQ</span>
+              <div className="deck-label-row">
+                <span className="deck-mini-label">Preset EQ</span>
+                <span className="deck-eq-readout tabular-nums">{eqSummary}</span>
+              </div>
               <div className="deck-chip-row">
                 {EQ_PRESETS.map((preset) => (
                   <button
@@ -374,10 +387,9 @@ export const HomeWidgetDeck = memo(function HomeWidgetDeck(props: WidgetCommonPr
               <div className="deck-chip-row">
                 {SLEEP_OPTIONS.map((opt) => {
                   const active =
-                    (opt.minutes === null && sleepRemainingSec === null) ||
-                    (opt.minutes !== null &&
-                      sleepRemainingSec !== null &&
-                      Math.ceil(sleepRemainingSec / 60) === opt.minutes);
+                    opt.minutes === null
+                      ? sleepMinutes === null
+                      : sleepMinutes === opt.minutes;
                   return (
                     <button
                       key={opt.label}

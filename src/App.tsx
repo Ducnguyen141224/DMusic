@@ -60,7 +60,6 @@ import {
 import {
   DEFAULT_GLASS_TUNING,
   GlassActionButton,
-  GlassBadge,
   GlassButton,
   GlassButtonGroup,
   GlassButtonGroupItem,
@@ -97,7 +96,7 @@ import { AudioSpectrum } from "./components/AudioSpectrum";
 import { Artwork } from "./components/Artwork";
 import { playbackTimeStore, usePlaybackTime } from "./playbackTime";
 import { AudiusCatalog } from "./components/AudiusCatalog";
-import { OnlineCatalog, YouTubeCharts } from "./components/OnlineCatalog";
+import { OnlineCatalog } from "./components/OnlineCatalog";
 import {
   backend,
   android,
@@ -154,6 +153,19 @@ function saved<T>(key: string, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+function clampEqBand(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.max(-8, Math.min(8, Math.round(value)))
+    : 0;
+}
+
+function timeOfDayGreeting(): string {
+  const hour = new Date().getHours();
+  if (hour < 12) return "Chào buổi sáng";
+  if (hour < 18) return "Chào buổi chiều";
+  return "Chào buổi tối";
 }
 
 function IconButton({
@@ -363,7 +375,6 @@ function SyncedLyricsView({
 
 export default function App() {
   const [page, setPage] = useState<Page>("home");
-  const [filter, setFilter] = useState("all");
   const [query, setQuery] = useState("");
   const [searchSource, setSearchSource] = useState<"audius" | "youtube">("youtube");
   const [favorites, setFavorites] = useState<string[]>(() =>
@@ -438,20 +449,32 @@ export default function App() {
   const [openTrackMenu, setOpenTrackMenu] = useState<string | null>(null);
   const [homeRec, setHomeRec] = useState<HomeRecommendations | null>(null);
   const [homeRecLoading, setHomeRecLoading] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.4.4");
+  const [appVersion, setAppVersion] = useState("0.4.5");
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateInstalling, setUpdateInstalling] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<AppUpdateProgress | null>(null);
-  const [eqPreset, setEqPreset] = useState<EqPresetId>("original");
-  const [eqBands, setEqBands] = useState({ bass: 0, mid: 0, treble: 0 });
+  const [eqPreset, setEqPreset] = useState<EqPresetId>(() => {
+    const stored = saved<EqPresetId>("dmusic-eq-preset", "original");
+    return EQ_PRESETS.some((p) => p.id === stored) ? stored : "original";
+  });
+  const [eqBands, setEqBands] = useState(() => {
+    const stored = saved<{ bass?: unknown; mid?: unknown; treble?: unknown }>(
+      "dmusic-eq-bands",
+      {},
+    );
+    return {
+      bass: clampEqBand(stored.bass),
+      mid: clampEqBand(stored.mid),
+      treble: clampEqBand(stored.treble),
+    };
+  });
   const [sleepMinutes, setSleepMinutesState] = useState<number | null>(null);
   const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(
     null,
   );
   const [analyser, setAnalyser] = useState<AnalyserNode | null>(null);
-  const [heroSavedKey, setHeroSavedKey] = useState(0);
 
   const audio = useRef<HTMLAudioElement>(null);
   const searchBoxRef = useRef<HTMLDivElement>(null);
@@ -558,6 +581,8 @@ export default function App() {
         auraTheme?: AuraThemeId;
         glassTuning?: GlassTuning;
         volume?: number;
+        eqPreset?: EqPresetId;
+        eqBands?: { bass?: unknown; mid?: unknown; treble?: unknown };
       }>()
       .then((prefs) => {
         if (!active) return;
@@ -571,6 +596,14 @@ export default function App() {
           prefs.volume <= 1
         )
           setVolume(prefs.volume);
+        if (prefs?.eqPreset && EQ_PRESETS.some((p) => p.id === prefs.eqPreset))
+          setEqPreset(prefs.eqPreset);
+        if (prefs?.eqBands && typeof prefs.eqBands === "object")
+          setEqBands({
+            bass: clampEqBand(prefs.eqBands.bass),
+            mid: clampEqBand(prefs.eqBands.mid),
+            treble: clampEqBand(prefs.eqBands.treble),
+          });
         setPreferencesReady(true);
       })
       .catch((error) => {
@@ -589,7 +622,16 @@ export default function App() {
     setHomeRecLoading(true);
     void backend
       .homeRecommendations(new Date().getHours(), false)
-      .then((rec) => { if (active) setHomeRec(rec); })
+      .then((rec) => {
+        if (!active) return;
+        setHomeRec(rec);
+        const initialPool = [
+          ...rec.shortcuts,
+          ...rec.discover,
+          ...rec.newReleases,
+        ].map(decorate);
+        if (initialPool.length) selectFirstPlayable(initialPool);
+      })
       .catch(() => {})
       .finally(() => { if (active) setHomeRecLoading(false); });
     const updateTimer = window.setTimeout(() => {
@@ -621,6 +663,8 @@ export default function App() {
           auraTheme,
           glassTuning,
           volume,
+          eqPreset,
+          eqBands,
         })
         .catch((error) => showNotice(backendMessage(error)));
     }, 250);
@@ -631,6 +675,8 @@ export default function App() {
     auraTheme,
     glassTuning,
     volume,
+    eqPreset,
+    eqBands,
   ]);
 
   function focusSearchInput() {
@@ -713,6 +759,12 @@ export default function App() {
     localStorage.setItem("dmusic-glass-tuning", JSON.stringify(glassTuning));
   }, [glassTuning]);
   useEffect(() => {
+    localStorage.setItem("dmusic-eq-preset", JSON.stringify(eqPreset));
+  }, [eqPreset]);
+  useEffect(() => {
+    localStorage.setItem("dmusic-eq-bands", JSON.stringify(eqBands));
+  }, [eqBands]);
+  useEffect(() => {
     const f = eqFiltersRef.current;
     if (!f) return;
     f.bass.gain.value = eqBands.bass;
@@ -732,7 +784,7 @@ export default function App() {
         if (prev <= 1) {
           audio.current?.pause();
           setPlaying(false);
-          setSleepMinutes(null);
+          setSleepMinutesState(null);
           showNotice("Đã tạm dừng phát nhạc theo hẹn giờ.");
           return null;
         }
@@ -1401,7 +1453,18 @@ export default function App() {
 
   function setSleepMinutes(minutes: number | null) {
     setSleepMinutesState(minutes);
-    if (android) void backend.player("sleep", { seconds: (minutes ?? 0) * 60 }).catch(e => showNotice(backendMessage(e)));
+    if (android) {
+      setSleepRemainingSec(minutes ? minutes * 60 : null);
+      nativeSleepActive.current = Boolean(minutes);
+      void backend
+        .player("sleep", { seconds: (minutes ?? 0) * 60 })
+        .catch((e) => showNotice(backendMessage(e)));
+    }
+    showNotice(
+      minutes
+        ? `Đã hẹn giờ tắt nhạc sau ${minutes} phút.`
+        : "Đã tắt hẹn giờ tắt nhạc.",
+    );
   }
 
   function selectEqPreset(presetId: EqPresetId) {
@@ -1409,11 +1472,9 @@ export default function App() {
     if (!found) return;
     setEqPreset(presetId);
     setEqBands({ bass: found.bass, mid: found.mid, treble: found.treble });
+    showNotice(`Đã chuyển EQ sang ${found.label}.`);
   }
 
-  const filteredCollections = collections.filter(
-    (c) => filter === "all" || c.type === filter,
-  );
   const activePlaylist = playlists.find((p) => p.id === selectedPlaylist);
   const matching = allTracks.filter((t) =>
     normalize(`${t.title} ${t.artist}`).includes(normalize(query)),
@@ -1482,6 +1543,31 @@ export default function App() {
       if (found) choose(decorate(found));
     },
   };
+  useEffect(() => {
+    if (!android) return;
+    const consumePending = (id?: string) => {
+      const win = window as unknown as { __dmusicPendingWidgetTrackId?: string };
+      const target = id || win.__dmusicPendingWidgetTrackId;
+      if (!target) return;
+      const pool = [
+        ...liveQueue.current,
+        ...(homeRec?.shortcuts ?? []),
+        ...(homeRec?.discover ?? []),
+        ...allTracks,
+      ];
+      if (pool.some((t) => t.id === target)) {
+        win.__dmusicPendingWidgetTrackId = undefined;
+        nativeActions.current.playTrackById(target);
+      }
+    };
+    const onWidgetPlay = (e: Event) => {
+      const detail = (e as CustomEvent<string>).detail;
+      if (typeof detail === "string" && detail) consumePending(detail);
+    };
+    consumePending();
+    window.addEventListener("dmusic-widget-play-track", onWidgetPlay);
+    return () => window.removeEventListener("dmusic-widget-play-track", onWidgetPlay);
+  }, [homeRec, allTracks]);
   useEffect(() => {
     if (!native || android) return;
     let disposed = false;
@@ -1626,16 +1712,16 @@ export default function App() {
       try {
         const state = await backend.player("state");
         if (disposed) return;
+        const nextSleep = state.sleepRemaining > 0 ? state.sleepRemaining : null;
+        setSleepRemainingSec(prev => prev === nextSleep ? prev : nextSleep);
+        if (state.sleepRemaining > 0) nativeSleepActive.current = true;
+        else if (nativeSleepActive.current) { nativeSleepActive.current = false; setSleepMinutesState(null); }
         if (state.id && !nativeStarting.current) {
           nativeReady.current = state.id;
           setCurrent(prev => prev.id === state.id ? (prev.url === "native:player" ? prev : { ...prev, url: "native:player" }) : { ...(liveQueue.current.find(t => t.id === state.id) ?? { id: state.id, title: state.title, artist: state.artist, image: "", duration: state.duration, album: "" }), url: "native:player" });
           setPlaying(prev => prev === state.playing ? prev : state.playing);
           playbackTimeStore.setTime(state.position, state.duration);
           setDuration(prev => Math.abs(prev - state.duration) < 0.5 ? prev : state.duration);
-          const nextSleep = state.sleepRemaining > 0 ? state.sleepRemaining : null;
-          setSleepRemainingSec(prev => prev === nextSleep ? prev : nextSleep);
-          if (state.sleepRemaining > 0) nativeSleepActive.current = true;
-          else if (nativeSleepActive.current) { nativeSleepActive.current = false; setSleepMinutesState(null); }
           if (state.position >= 5 && recordedTrack.current !== state.id) {
             recordedTrack.current = state.id;
             void backend.record(state.id).then(() => backend.history()).then(setHistory).catch(() => {});
@@ -1671,6 +1757,8 @@ export default function App() {
     analyser,
     reduced,
     eqPreset,
+    eqBands,
+    sleepMinutes,
     sleepRemainingSec,
     auraTheme,
     glassTuning,
@@ -2510,70 +2598,46 @@ export default function App() {
       );
     }
 
+    const greetingText =
+      native && homeRec?.greeting ? homeRec.greeting : timeOfDayGreeting();
+    const quickPickPool = native
+      ? [
+          ...(homeRec?.shortcuts ?? []),
+          ...(homeRec?.discover ?? []),
+        ]
+          .map(decorate)
+          .concat(libraryTracks)
+      : tracks;
+    const quickPickTracks = [
+      ...new Map(quickPickPool.map((t) => [t.id, t])).values(),
+    ].slice(0, 4);
+    const heroArt =
+      current.image && current.id !== "idle"
+        ? current.image
+        : quickPickTracks[0]?.image || art.city;
+
     return (
       <>
-        <div className="home-toolbar">
-          <GlassTabs
-            aria-label="Lọc nội dung"
-            size="md"
-            value={filter}
-            onValueChange={setFilter}
-            highlightClassName="bg-[#f2edf0]"
-            options={[
-              { value: "all", label: "Tất cả" },
-              { value: "music", label: "Âm nhạc" },
-              { value: "chill", label: "Chill" },
-            ]}
-            className="content-tabs"
-          />
-          <button
-            type="button"
-            className="home-studio-pill"
-            onClick={() => navigate("widgets")}
-          >
-            <Sparkles size={14} /> Studio Widget
-          </button>
-        </div>
-
-        <section className="hero">
+        <section className="hero home-hero-hub" aria-label="Bảng điều khiển trang chủ">
           <img
             className="hero-image"
-            src={art.city}
+            src={heroArt}
             crossOrigin="anonymous"
-            alt="Thành phố về đêm"
+            alt=""
+            aria-hidden="true"
           />
           <div
             className="hero-overlay"
             style={{
-              background: `linear-gradient(100deg, rgba(7,7,14,0.88) 0%, rgba(16,12,24,0.52) 48%, ${activeTheme.accent}2e 100%), linear-gradient(0deg, rgba(7,7,14,0.72) 0%, transparent 55%)`,
+              background: `linear-gradient(110deg, rgba(10,10,18,0.88) 0%, rgba(16,13,26,0.72) 56%, ${activeTheme.accent}2c 100%), linear-gradient(0deg, rgba(7,7,14,0.68) 0%, transparent 60%)`,
             }}
           />
           <div className="hero-copy">
-            <div className="hero-badge-row">
-              <GlassBadge
-                tint={0.62}
-                className="bg-white/20 text-white text-[10px] font-bold tracking-wider"
-                dotColor={activeTheme.accentSoft}
-              >
-                AURA
-              </GlassBadge>
-              <span className="hero-theme-chip">{activeTheme.name}</span>
-            </div>
-            <h1>
-              {native && homeRec?.greeting ? (
-                homeRec.greeting
-              ) : (
-                <>
-                  Để âm nhạc
-                  <br />
-                  dẫn lối đêm nay.
-                </>
-              )}
-            </h1>
+            <h1>{greetingText}</h1>
             <p>
               {native && homeRec?.subtitle
                 ? homeRec.subtitle
-                : "Bỏ lại ồn ào. Khám phá không gian âm thanh xuyên qua lớp kính lỏng."}
+                : "Chọn nhanh bài hát hoặc bật Mix cá nhân hóa ngay tức thì."}
             </p>
             <div className="hero-actions">
               <GlassButton
@@ -2583,62 +2647,95 @@ export default function App() {
                 icon={<Play size={17} fill="currentColor" />}
                 iconPosition="start"
                 onClick={() => {
-                  if (native)
-                    document.getElementById("nghe-truc-tiep")?.scrollIntoView();
-                  else openCollection(collections[0]);
+                  const seed =
+                    (native
+                      ? [
+                          ...(homeRec?.discover ?? []),
+                          ...(homeRec?.shortcuts ?? []),
+                        ].map(decorate)
+                      : tracks)[0] ?? current;
+                  if (seed && seed.id !== "idle") {
+                    choose(seed, native ? undefined : tracks, { radio: native });
+                  } else {
+                    openCollection(collections[0]);
+                  }
                 }}
               >
-                {native ? "Nghe trực tiếp" : "Khám phá ngay"}
+                Phát Mix của bạn
               </GlassButton>
-              <GlassActionButton
+              <GlassButton
                 size="lg"
                 material="clear"
-                resetKey={heroSavedKey}
-                resetAfter={2600}
-                pendingLabel="Đang lưu"
-                successLabel="Đã lưu"
-                icon={<Plus size={18} />}
-                onAction={() => {
-                  if (native) return getCollectionTracks(collections[0]).then(list => changeLibrary({ kind: "create", name: collections[0].title, tracks: list.map(t => t.id) }, () => setHeroSavedKey(key => key + 1)));
-                  setPlaylists((prev) =>
-                    prev.some((p) => p.name === collections[0].title)
-                      ? prev
-                      : [
-                          ...prev,
-                          {
-                            id: crypto.randomUUID(),
-                            name: collections[0].title,
-                            ids: tracks.map((t) => t.id),
-                          },
-                        ],
-                  );
-                  setHeroSavedKey((k) => k + 1);
-                  showNotice("Đã lưu Đêm thành phố vào thư viện.");
-                  return Promise.resolve();
+                disabled={homeRecLoading}
+                icon={
+                  <RefreshCw
+                    size={16}
+                    className={homeRecLoading ? "spin" : undefined}
+                  />
+                }
+                iconPosition="start"
+                onClick={() => {
+                  if (native) {
+                    refreshHomeRecommendations();
+                  } else {
+                    showNotice("Đã làm mới gợi ý nghe nhạc hôm nay.");
+                  }
                 }}
               >
-                Lưu mix
-              </GlassActionButton>
+                Làm mới đề xuất
+              </GlassButton>
+            </div>
+            <div className="hero-stat-pills" aria-label="Lối tắt thư viện">
+              <button
+                type="button"
+                className="hero-stat-pill"
+                onClick={() => navigate("favorites")}
+              >
+                <Heart size={13} /> Yêu thích ({favorites.length})
+              </button>
+              <button
+                type="button"
+                className="hero-stat-pill"
+                onClick={() => navigate("library")}
+              >
+                <ListMusic size={13} /> Playlist ({playlists.length})
+              </button>
+              <button
+                type="button"
+                className="hero-stat-pill"
+                onClick={() => navigate("widgets")}
+              >
+                <Sparkles size={13} /> Studio Widget
+              </button>
             </div>
           </div>
 
-          <div className="hero-float-preview" aria-hidden="true">
-            <div className="hero-float-card">
-              <Artwork src={current.image} />
-              <div className="hero-float-meta">
-                <span>Đang chọn</span>
-                <strong>{current.title}</strong>
-                <AudioSpectrum
-                  analyser={analyser}
-                  playing={playing}
-                  accent={trackAccent}
-                  bars={10}
-                  height={20}
-                  reduced={reduced}
-                />
-              </div>
+          {quickPickTracks.length > 0 && (
+            <div className="hero-quick-grid" aria-label="Phát nhanh">
+              {quickPickTracks.map((t) => {
+                const isActive = t.id === current.id;
+                return (
+                  <button
+                    type="button"
+                    key={`hero-pick-${t.id}`}
+                    className={`hero-pick-tile ${isActive ? "is-active" : ""}`}
+                    onClick={() =>
+                      choose(t, native ? undefined : tracks, { radio: native })
+                    }
+                  >
+                    <Artwork src={t.image} loading="lazy" />
+                    <span className="hero-pick-meta">
+                      <strong>{t.title}</strong>
+                      <small>{t.artist}</small>
+                    </span>
+                    <span className="hero-pick-play" aria-hidden="true">
+                      <Play size={14} fill="currentColor" />
+                    </span>
+                  </button>
+                );
+              })}
             </div>
-          </div>
+          )}
         </section>
 
         <HomeWidgetDeck {...widgetProps} />
@@ -2743,104 +2840,15 @@ export default function App() {
           </section>
         )}
 
-        <section className="recent-section">
-          <div className="section-heading">
-            <h2>Chạm lại giai điệu quen</h2>
-            <button
-              type="button"
-              className="section-link-btn"
-              onClick={() => navigate("library")}
-            >
-              Thư viện <ArrowRight size={15} />
-            </button>
-          </div>
-          <div className="recent-grid">
-            {[
-              collections[0],
-              collections[2],
-              collections[3],
-              collections[1],
-            ].map((c) => (
-              <button
-                type="button"
-                key={c.id}
-                className="recent-item"
-                onClick={() => openCollection(c)}
-              >
-                <Cover collection={c} small />
-                <strong>{c.title}</strong>
-                <span className="recent-play">
-                  <Play size={16} fill="currentColor" />
-                </span>
-              </button>
-            ))}
-          </div>
-        </section>
-
-        {native && (
-          <>
-            <YouTubeCharts enabled={providerEnabled} renderTracks={trackRows} />
-            <AudiusCatalog renderTracks={trackRows} onTracksLoaded={selectFirstPlayable} />
-          </>
+        {!native && (
+          <section className="songs-section" aria-label="Gợi ý hôm nay">
+            <div className="section-heading">
+              <h2>Gợi ý hôm nay</h2>
+              <span className="sample-label">Bản xem trước</span>
+            </div>
+            {trackRows(tracks)}
+          </section>
         )}
-
-        <section>
-          <div className="section-heading">
-            <div>
-              <h2>Dành cho khoảnh khắc này</h2>
-              <p>Một chút cảm hứng cho ngày của bạn.</p>
-            </div>
-            <div className="section-arrows">
-              <IconButton
-                label="Bộ sưu tập trước"
-                onClick={() =>
-                  document
-                    .getElementById("collection-shelf")
-                    ?.scrollBy({ left: -300, behavior: "smooth" })
-                }
-              >
-                <ChevronLeft size={18} />
-              </IconButton>
-              <IconButton
-                label="Bộ sưu tập tiếp theo"
-                onClick={() =>
-                  document
-                    .getElementById("collection-shelf")
-                    ?.scrollBy({ left: 300, behavior: "smooth" })
-                }
-              >
-                <ChevronRight size={18} />
-              </IconButton>
-            </div>
-          </div>
-          <div className="collection-shelf" id="collection-shelf">
-            {filteredCollections.map((c) => (
-              <button
-                type="button"
-                className="album-card"
-                key={c.id}
-                onClick={() => openCollection(c)}
-              >
-                <div className="album-art">
-                  <Cover collection={c} />
-                  <span className="album-play">
-                    <Play size={20} fill="currentColor" />
-                  </span>
-                </div>
-                <strong>{c.title}</strong>
-                <small>{c.subtitle}</small>
-              </button>
-            ))}
-          </div>
-        </section>
-
-        <section className="songs-section">
-          <div className="section-heading">
-            <h2>Giai điệu Việt</h2>
-            <span className="sample-label">{native ? "Trong thư viện" : "Bộ sưu tập mẫu"}</span>
-          </div>
-          {trackRows((native ? libraryTracks : tracks).slice(0, 4))}
-        </section>
       </>
     );
   }

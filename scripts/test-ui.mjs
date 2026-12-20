@@ -12,11 +12,32 @@ try {
   await expect(page.locator(".glass-panel")).toHaveCount(4);
   await expect(page.locator(".glass-panel[data-glass-ready]")).toHaveCount(4);
   await expect(
-    page.getByRole("heading", { name: "Để âm nhạc dẫn lối đêm nay." }),
+    page.getByRole("heading", { name: /Chào buổi (sáng|chiều|tối)/ }),
   ).toBeVisible();
   await expect(
-    page.getByRole("heading", { name: "Widget kính lỏng" }),
+    page.getByRole("heading", { name: "Điều khiển nhanh" }),
   ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Chạm lại giai điệu quen" }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("heading", { name: "Thịnh hành YouTube Music" }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("heading", { name: "Giai điệu Việt" }),
+  ).toHaveCount(0);
+
+  // EQ preset readout + persistence & sleep timer active pill / countdown
+  const deckSection = page.locator(".widget-deck-section");
+  await deckSection.getByRole("button", { name: "Bass sâu", exact: true }).click();
+  await expect(deckSection.getByRole("button", { name: "Bass sâu", exact: true })).toHaveClass(/is-active/);
+  await expect(deckSection.locator(".deck-eq-readout")).toHaveText("B +7 · M -1 · T +2 dB");
+  await deckSection.getByRole("button", { name: "30p", exact: true }).click();
+  await expect(deckSection.getByRole("button", { name: "30p", exact: true })).toHaveClass(/is-active/);
+  await expect(deckSection.locator(".sleep-pill")).toBeVisible();
+  await expect(deckSection.locator(".sleep-pill")).toContainText(/(29|30):/);
+  await deckSection.getByRole("button", { name: "Tắt", exact: true }).click();
+  await expect(deckSection.locator(".sleep-pill")).toHaveCount(0);
 
   // Switch aura theme
   await page.getByRole("button", { name: "Chủ đề Prism Aurora" }).click();
@@ -68,13 +89,17 @@ try {
     page.getByRole("region", { name: "Widget phát nhạc nổi" }),
   ).toHaveCount(0);
 
-  // YouTube tab Google icon button (no raw text button)
+  // YouTube tab Google icon button & clean Subscriptions bar (no redundant sync/add/CSV row)
   await page
     .locator(".main-nav")
     .getByRole("button", { name: /YouTube/ })
     .click();
   await expect(page.getByRole("button", { name: "Đăng nhập Google", exact: true })).toBeVisible();
   await expect(page.locator(".yt-google-actions")).toHaveCount(0);
+  await page.getByRole("radio", { name: /Kênh đăng ký/ }).click();
+  await expect(page.locator(".yt-subs-actions")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Nhập CSV" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Thêm kênh" })).toHaveCount(0);
 
   // Favorites persistence
   await page.getByRole("button", { name: "DMusic — Trang chủ" }).click();
@@ -86,6 +111,9 @@ try {
     })
     .click();
   await page.reload({ waitUntil: "networkidle" });
+  await expect(
+    page.locator(".widget-deck-section .deck-eq-readout"),
+  ).toHaveText("B +7 · M -1 · T +2 dB");
   await expect(
     page
       .locator("main")
@@ -309,17 +337,14 @@ try {
   });
   await fallback.goto(base, { waitUntil: "networkidle" });
   await expect(
-    fallback.getByRole("heading", { name: "Để âm nhạc dẫn lối đêm nay." }),
+    fallback.getByRole("heading", { name: /Chào buổi (sáng|chiều|tối)/ }),
   ).toBeVisible();
   await fallback
-    .getByRole("button", { name: "Khám phá ngay", exact: true })
+    .getByRole("button", { name: "Phát Mix của bạn", exact: true })
     .click();
-  await expect(
-    fallback.getByRole("heading", { name: "Đêm thành phố", exact: true }),
-  ).toBeVisible();
   await fallback.emulateMedia({ reducedMotion: "reduce" });
   await expect(
-    fallback.locator(".collection-actions .css-glass-button"),
+    fallback.locator(".hero-actions .css-glass-button").first(),
   ).toBeVisible();
   await fallback.close();
 

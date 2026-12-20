@@ -117,7 +117,9 @@
                             android:layout_width="28dp"
                             android:layout_height="28dp"
                             android:background="@drawable/widget_btn_bg"
+                            android:clickable="true"
                             android:contentDescription="Bài trước"
+                            android:focusable="true"
                             android:padding="6dp"
                             android:scaleType="fitCenter"
                             android:src="@drawable/ic_widget_prev" />
@@ -129,7 +131,9 @@
                             android:layout_marginStart="10dp"
                             android:layout_marginEnd="10dp"
                             android:background="@drawable/widget_play_bg"
+                            android:clickable="true"
                             android:contentDescription="Phát hoặc tạm dừng"
+                            android:focusable="true"
                             android:padding="8dp"
                             android:scaleType="fitCenter"
                             android:src="@drawable/ic_widget_play" />
@@ -139,7 +143,9 @@
                             android:layout_width="28dp"
                             android:layout_height="28dp"
                             android:background="@drawable/widget_btn_bg"
+                            android:clickable="true"
                             android:contentDescription="Bài tiếp theo"
+                            android:focusable="true"
                             android:padding="6dp"
                             android:scaleType="fitCenter"
                             android:src="@drawable/ic_widget_next" />
@@ -154,7 +160,9 @@
                             android:layout_width="26dp"
                             android:layout_height="26dp"
                             android:background="@drawable/widget_btn_bg"
+                            android:clickable="true"
                             android:contentDescription="Mở DMusic"
+                            android:focusable="true"
                             android:padding="6dp"
                             android:scaleType="fitCenter"
                             android:src="@drawable/ic_widget_open" />
@@ -222,7 +230,9 @@
                 android:layout_marginStart="3dp"
                 android:layout_marginEnd="3dp"
                 android:layout_weight="1"
+                android:clickable="true"
                 android:contentDescription="Chọn nhanh 1"
+                android:focusable="true"
                 android:scaleType="fitCenter"
                 android:src="@drawable/ic_dmusic_logo" />
 
@@ -233,7 +243,9 @@
                 android:layout_marginStart="3dp"
                 android:layout_marginEnd="3dp"
                 android:layout_weight="1"
+                android:clickable="true"
                 android:contentDescription="Chọn nhanh 2"
+                android:focusable="true"
                 android:scaleType="fitCenter"
                 android:src="@drawable/ic_dmusic_logo" />
 
@@ -244,7 +256,9 @@
                 android:layout_marginStart="3dp"
                 android:layout_marginEnd="3dp"
                 android:layout_weight="1"
+                android:clickable="true"
                 android:contentDescription="Chọn nhanh 3"
+                android:focusable="true"
                 android:scaleType="fitCenter"
                 android:src="@drawable/ic_dmusic_logo" />
 
@@ -255,7 +269,9 @@
                 android:layout_marginStart="3dp"
                 android:layout_marginEnd="3dp"
                 android:layout_weight="1"
+                android:clickable="true"
                 android:contentDescription="Chọn nhanh 4"
+                android:focusable="true"
                 android:scaleType="fitCenter"
                 android:src="@drawable/ic_dmusic_logo" />
 
@@ -266,7 +282,9 @@
                 android:layout_marginStart="3dp"
                 android:layout_marginEnd="3dp"
                 android:layout_weight="1"
+                android:clickable="true"
                 android:contentDescription="Chọn nhanh 5"
+                android:focusable="true"
                 android:scaleType="fitCenter"
                 android:src="@drawable/ic_dmusic_logo" />
         </LinearLayout>

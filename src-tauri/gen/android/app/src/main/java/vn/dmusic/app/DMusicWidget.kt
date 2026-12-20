@@ -17,7 +17,10 @@ import android.graphics.RadialGradient
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
+import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.widget.RemoteViews
 import androidx.core.content.ContextCompat
@@ -35,7 +38,7 @@ import java.util.concurrent.Executors
 
 class DMusicWidget : AppWidgetProvider() {
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
-        updateAll(context, null)
+        updateAll(context, PlaybackService.instance?.currentPlayer())
     }
 
     override fun onAppWidgetOptionsChanged(
@@ -45,16 +48,28 @@ class DMusicWidget : AppWidgetProvider() {
         newOptions: Bundle
     ) {
         super.onAppWidgetOptionsChanged(context, appWidgetManager, appWidgetId, newOptions)
-        updateWidget(context, appWidgetManager, appWidgetId, null)
+        updateWidget(context, appWidgetManager, appWidgetId, PlaybackService.instance?.currentPlayer())
     }
 
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         val action = intent.action ?: return
         if (!action.startsWith("vn.dmusic.widget.")) return
-        val pending = goAsync()
+        val cmd = action.removePrefix("vn.dmusic.widget.")
+        val normalizedCmd = if (cmd.startsWith("play_pick") || cmd == "play_index") "play_pick" else cmd
+        val pickIndex = intent.getIntExtra("index", cmd.substringAfter("play_pick.", "").toIntOrNull() ?: -1)
+        val trackId = intent.getStringExtra("trackId").orEmpty()
         val appContext = context.applicationContext
-        val pickIndex = intent.getIntExtra("index", -1)
+
+        // Fast path: execute directly on the live PlaybackService player without dropping async IPC.
+        val service = PlaybackService.instance
+        if (service != null) {
+            service.handleWidgetCommand(normalizedCmd, pickIndex, trackId)
+            return
+        }
+
+        val pending = goAsync()
+        val mainHandler = Handler(Looper.getMainLooper())
         val future = try {
             MediaController.Builder(
                 appContext,
@@ -68,35 +83,50 @@ class DMusicWidget : AppWidgetProvider() {
         future.addListener({
             try {
                 val player = future.get()
-                when (action.substringAfterLast('.')) {
+                when (normalizedCmd) {
                     "toggle" -> {
                         if (player.isPlaying) player.pause()
                         else {
+                            if (player.playbackState == Player.STATE_IDLE) player.prepare()
                             if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
                             player.play()
                         }
                     }
-                    "next" -> if (player.hasNextMediaItem()) player.seekToNextMediaItem()
-                    "previous" -> player.seekToPrevious()
-                    "play_index" -> {
+                    "next" -> if (player.hasNextMediaItem()) {
+                        player.seekToNextMediaItem()
+                        if (player.playbackState == Player.STATE_IDLE) player.prepare()
+                        player.play()
+                    }
+                    "previous" -> {
+                        player.seekToPrevious()
+                        if (player.playbackState == Player.STATE_IDLE) player.prepare()
+                        player.play()
+                    }
+                    "play_pick" -> {
                         val picks = loadPicks(appContext)
-                        val targetId = picks.getOrNull(pickIndex)?.id.orEmpty()
-                        if (targetId.isNotEmpty() && player.mediaItemCount > 0) {
+                        val targetId = trackId.ifEmpty { picks.getOrNull(pickIndex)?.id.orEmpty() }
+                        val count = player.mediaItemCount
+                        if (count > 0) {
                             var match = -1
-                            for (i in 0 until player.mediaItemCount) {
-                                if (player.getMediaItemAt(i).mediaId == targetId) {
-                                    match = i
-                                    break
+                            if (targetId.isNotEmpty()) {
+                                for (i in 0 until count) {
+                                    if (player.getMediaItemAt(i).mediaId == targetId) {
+                                        match = i
+                                        break
+                                    }
                                 }
                             }
-                            if (match >= 0) {
-                                player.seekTo(match, 0L)
-                                player.play()
-                            } else {
-                                openApp(appContext)
+                            if (match < 0 && pickIndex >= 0 && count > 1) {
+                                match = (player.currentMediaItemIndex.coerceAtLeast(0) + 1 + pickIndex) % count
                             }
-                        } else {
-                            openApp(appContext)
+                            if (match >= 0) {
+                                player.seekToDefaultPosition(match)
+                                if (player.playbackState == Player.STATE_IDLE || player.playbackState == Player.STATE_ENDED) {
+                                    player.prepare()
+                                }
+                                player.playWhenReady = true
+                                player.play()
+                            }
                         }
                     }
                 }
@@ -104,19 +134,24 @@ class DMusicWidget : AppWidgetProvider() {
             } catch (_: Exception) {
                 updateAll(appContext, null)
             } finally {
-                MediaController.releaseFuture(future)
-                pending.finish()
+                // Delay releasing MediaController so ExoPlayer IPC commands flush completely.
+                mainHandler.postDelayed({
+                    MediaController.releaseFuture(future)
+                    pending.finish()
+                }, 800L)
             }
         }, ContextCompat.getMainExecutor(appContext))
     }
 
     companion object {
-        private data class PickItem(
+        internal data class PickItem(
             val id: String,
             val title: String,
             val artist: String,
             val image: String
         )
+
+        internal fun loadPicksPublic(context: Context): List<PickItem> = loadPicks(context)
 
         private val artExecutor = Executors.newSingleThreadExecutor()
         private val inFlight = Collections.synchronizedSet(mutableSetOf<String>())
@@ -243,7 +278,7 @@ class DMusicWidget : AppWidgetProvider() {
                     }
                 }
                 if (downloadedAny) {
-                    updateAll(appCtx, PlaybackService.instance?.let { null })
+                    updateAll(appCtx, PlaybackService.instance?.currentPlayer())
                 }
             }
         }
@@ -576,16 +611,29 @@ class DMusicWidget : AppWidgetProvider() {
                         views.setImageViewResource(slot, R.drawable.ic_dmusic_logo)
                         if (item.image.startsWith("https://")) missingUrls.add(item.image)
                     }
-                    val pickIntent = Intent(context, DMusicWidget::class.java)
-                        .setAction("vn.dmusic.widget.play_index")
-                        .putExtra("index", i)
-                    views.setOnClickPendingIntent(
-                        slot,
+                    val serviceAlive = player != null || PlaybackService.instance != null
+                    val pendingPick = if (serviceAlive) {
+                        val pickIntent = Intent(context, DMusicWidget::class.java)
+                            .setAction("vn.dmusic.widget.play_pick.$i")
+                            .setData(Uri.parse("dmusic://widget/pick/$i/${Uri.encode(item.id)}"))
+                            .putExtra("index", i)
+                            .putExtra("trackId", item.id)
                         PendingIntent.getBroadcast(
                             context, 200 + i, pickIntent,
                             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                         )
-                    )
+                    } else {
+                        val openPickIntent = Intent(context, MainActivity::class.java)
+                            .setAction("vn.dmusic.widget.open_pick.$i")
+                            .setData(Uri.parse("dmusic://widget/open_pick/$i"))
+                            .putExtra("widget_play_track_id", item.id)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                        PendingIntent.getActivity(
+                            context, 300 + i, openPickIntent,
+                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                        )
+                    }
+                    views.setOnClickPendingIntent(slot, pendingPick)
                 }
             }
 
