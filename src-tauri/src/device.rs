@@ -90,6 +90,20 @@ pub async fn system_insets(app: AppHandle) -> Result<serde_json::Value> {
 }
 
 #[tauri::command]
+pub async fn set_video_fullscreen(app: AppHandle, enabled: bool) -> Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        call(&app, "setVideoFullscreen", serde_json::json!({ "enabled": enabled })).await?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, enabled);
+        Ok(())
+    }
+}
+
+#[tauri::command]
 pub fn widget_pinned(app: AppHandle) -> bool {
     #[cfg(desktop)]
     {

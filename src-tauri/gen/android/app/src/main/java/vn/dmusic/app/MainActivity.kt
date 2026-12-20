@@ -1,25 +1,43 @@
 package vn.dmusic.app
 
+import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 
 class MainActivity : TauriActivity() {
   companion object {
+    @Volatile var instance: MainActivity? = null
     @Volatile var insetTopDp: Float = 0f
     @Volatile var insetBottomDp: Float = 0f
+    @Volatile var videoFullscreen: Boolean = false
+  }
+
+  private val videoBackCallback = object : OnBackPressedCallback(false) {
+    override fun handleOnBackPressed() {
+      setVideoFullscreen(false)
+      dispatchFullscreenExitToWebView()
+    }
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {
+    instance = this
     enableEdgeToEdge(
       statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
       navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
     )
     super.onCreate(savedInstanceState)
+    applyCutoutMode()
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       window.isNavigationBarContrastEnforced = false
       window.isStatusBarContrastEnforced = false
@@ -40,6 +58,7 @@ class MainActivity : TauriActivity() {
         }
       }
     }
+    onBackPressedDispatcher.addCallback(this, videoBackCallback)
     val density = resources.displayMetrics.density.coerceAtLeast(1f)
     ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { _, insets ->
       val topBars = insets.getInsets(
@@ -51,5 +70,70 @@ class MainActivity : TauriActivity() {
       insets
     }
     ViewCompat.requestApplyInsets(window.decorView)
+  }
+
+  private fun applyCutoutMode() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      window.attributes = window.attributes.apply {
+        layoutInDisplayCutoutMode =
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+          else
+            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+      }
+    }
+  }
+
+  fun setVideoFullscreen(enabled: Boolean) {
+    runOnUiThread {
+      videoFullscreen = enabled
+      videoBackCallback.isEnabled = enabled
+      applyCutoutMode()
+      val controller = WindowInsetsControllerCompat(window, window.decorView)
+      if (enabled) {
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+      } else {
+        controller.show(WindowInsetsCompat.Type.systemBars())
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+      }
+    }
+  }
+
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    if (hasFocus && videoFullscreen) {
+      val controller = WindowInsetsControllerCompat(window, window.decorView)
+      controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+      controller.hide(WindowInsetsCompat.Type.systemBars())
+    }
+  }
+
+  private fun findWebView(view: View): WebView? {
+    if (view is WebView) return view
+    if (view is ViewGroup) {
+      for (i in 0 until view.childCount) {
+        findWebView(view.getChildAt(i))?.let { return it }
+      }
+    }
+    return null
+  }
+
+  private fun dispatchFullscreenExitToWebView() {
+    window.decorView.post {
+      findWebView(window.decorView)?.evaluateJavascript(
+        "window.dispatchEvent(new CustomEvent('dmusic-exit-video-fullscreen'))",
+        null
+      )
+    }
+  }
+
+  override fun onDestroy() {
+    if (instance === this) instance = null
+    videoFullscreen = false
+    super.onDestroy()
   }
 }

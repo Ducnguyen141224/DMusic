@@ -655,6 +655,7 @@ pub fn run() {
             disconnect_google,
             youtube_home,
             device::system_insets,
+            device::set_video_fullscreen,
             device::pin_system_widget,
             device::widget_pinned,
             device::publish_widget_state,

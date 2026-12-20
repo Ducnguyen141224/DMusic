@@ -438,7 +438,7 @@ export default function App() {
   const [openTrackMenu, setOpenTrackMenu] = useState<string | null>(null);
   const [homeRec, setHomeRec] = useState<HomeRecommendations | null>(null);
   const [homeRecLoading, setHomeRecLoading] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.4.3");
+  const [appVersion, setAppVersion] = useState("0.4.4");
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [updateChecking, setUpdateChecking] = useState(false);

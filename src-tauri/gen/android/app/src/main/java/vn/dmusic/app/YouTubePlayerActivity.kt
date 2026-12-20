@@ -1,10 +1,13 @@
 package vn.dmusic.app
 
 import android.annotation.SuppressLint
+import android.content.pm.ActivityInfo
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -18,6 +21,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 
 /** The visible official player owns YouTube playback, independently of Media3. */
 class YouTubePlayerActivity : ComponentActivity() {
@@ -72,6 +76,20 @@ class YouTubePlayerActivity : ComponentActivity() {
                     fullscreenView = view; fullscreenCallback = callback
                     content.visibility = View.GONE
                     (window.decorView as ViewGroup).addView(view, ViewGroup.LayoutParams(-1, -1))
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        window.attributes = window.attributes.apply {
+                            layoutInDisplayCutoutMode =
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+                                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                                else
+                                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                        }
+                    }
+                    val controller = WindowInsetsControllerCompat(window, window.decorView)
+                    controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    controller.hide(WindowInsetsCompat.Type.systemBars())
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 }
                 override fun onHideCustomView() { exitFullscreen() }
             }
@@ -111,6 +129,9 @@ class YouTubePlayerActivity : ComponentActivity() {
         fullscreenView?.let { (it.parent as? ViewGroup)?.removeView(it) }
         fullscreenView = null
         fullscreenCallback?.onCustomViewHidden(); fullscreenCallback = null
+        WindowInsetsControllerCompat(window, window.decorView).show(WindowInsetsCompat.Type.systemBars())
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         if (::content.isInitialized) content.visibility = View.VISIBLE
     }
 

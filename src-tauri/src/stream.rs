@@ -419,6 +419,338 @@ async fn probe_audio_range(http: &Client, url: &str, headers: &[(String, String)
     resp.status().is_success() || resp.status() == StatusCode::PARTIAL_CONTENT
 }
 
+fn visionos_headers() -> Vec<(String, String)> {
+    vec![
+        ("User-Agent".to_owned(), VISIONOS_UA.to_owned()),
+        ("Origin".to_owned(), "https://www.youtube.com".to_owned()),
+        ("Referer".to_owned(), "https://www.youtube.com/".to_owned()),
+    ]
+}
+
+fn json_u64(v: &Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+}
+
+fn parse_visionos_captions(json: &Value) -> Vec<(String, String, String)> {
+    let Some(tracks) = json
+        .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut ranked: Vec<(u8, usize, String, String, String)> = tracks
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, c)| {
+            let url = c.get("baseUrl").and_then(Value::as_str)?.trim();
+            if url.is_empty() || !url.starts_with("https://") {
+                return None;
+            }
+            let lang = c
+                .get("languageCode")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let label = c
+                .pointer("/name/simpleText")
+                .and_then(Value::as_str)
+                .or_else(|| c.pointer("/name/runs/0/text").and_then(Value::as_str))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(if lang.is_empty() { "Subtitles" } else { &lang })
+                .trim()
+                .to_owned();
+            let lower = lang.to_ascii_lowercase();
+            let prio = if lower == "vi" {
+                0
+            } else if lower.starts_with("vi") {
+                1
+            } else if lower == "en" {
+                2
+            } else if lower.starts_with("en") {
+                3
+            } else {
+                4
+            };
+            Some((prio, idx, url.to_owned(), lang, label))
+        })
+        .collect();
+    ranked.sort_by_key(|(prio, idx, _, _, _)| (*prio, *idx));
+    ranked
+        .into_iter()
+        .take(6)
+        .map(|(_, _, url, lang, label)| (url, lang, label))
+        .collect()
+}
+
+fn build_visionos_dash_mpd(
+    port: u16,
+    vid: &str,
+    duration_s: u32,
+    adaptive_formats: &[Value],
+    headers: &[(String, String)],
+) -> Option<(String, HashMap<u32, CachedStream>, String)> {
+    struct DashFmt {
+        itag: u32,
+        url: String,
+        codecs: String,
+        bitrate: u64,
+        width: u64,
+        height: u64,
+        fps: u64,
+        init_start: u64,
+        init_end: u64,
+        idx_start: u64,
+        idx_end: u64,
+    }
+
+    let mut mp4_videos = Vec::new();
+    let mut webm_videos = Vec::new();
+    let mut mp4_audios = Vec::new();
+    let mut webm_audios = Vec::new();
+
+    for fmt in adaptive_formats {
+        let Some(url) = fmt.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(itag) = fmt.get("itag").and_then(Value::as_u64).map(|v| v as u32) else {
+            continue;
+        };
+        let Some(mime_raw) = fmt.get("mimeType").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(init_start) = fmt.pointer("/initRange/start").and_then(json_u64) else {
+            continue;
+        };
+        let Some(init_end) = fmt.pointer("/initRange/end").and_then(json_u64) else {
+            continue;
+        };
+        let Some(idx_start) = fmt.pointer("/indexRange/start").and_then(json_u64) else {
+            continue;
+        };
+        let Some(idx_end) = fmt.pointer("/indexRange/end").and_then(json_u64) else {
+            continue;
+        };
+        let lower = mime_raw.to_ascii_lowercase();
+        let bitrate = fmt.get("bitrate").and_then(json_u64).unwrap_or(0);
+
+        if lower.starts_with("video/") {
+            let height = fmt.get("height").and_then(json_u64).unwrap_or(0);
+            if height == 0 || height > 1440 {
+                continue;
+            }
+            let transfer = fmt
+                .pointer("/colorInfo/transferCharacteristics")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if transfer.contains("SMPTEST2084") || transfer.contains("ARIB_STD_B67") {
+                continue;
+            }
+            let item = DashFmt {
+                itag,
+                url: url.to_owned(),
+                codecs: extract_codecs(
+                    mime_raw,
+                    if lower.starts_with("video/mp4") {
+                        "avc1.4d401f"
+                    } else {
+                        "vp9"
+                    },
+                ),
+                bitrate: bitrate.max(100_000),
+                width: fmt.get("width").and_then(json_u64).unwrap_or(0),
+                height,
+                fps: fmt.get("fps").and_then(json_u64).unwrap_or(30).max(24),
+                init_start,
+                init_end,
+                idx_start,
+                idx_end,
+            };
+            if lower.starts_with("video/mp4") {
+                mp4_videos.push(item);
+            } else if lower.starts_with("video/webm") {
+                webm_videos.push(item);
+            }
+        } else if lower.starts_with("audio/") {
+            let item = DashFmt {
+                itag,
+                url: url.to_owned(),
+                codecs: extract_codecs(
+                    mime_raw,
+                    if lower.starts_with("audio/mp4") {
+                        "mp4a.40.2"
+                    } else {
+                        "opus"
+                    },
+                ),
+                bitrate: bitrate.max(48_000),
+                width: 0,
+                height: 0,
+                fps: 0,
+                init_start,
+                init_end,
+                idx_start,
+                idx_end,
+            };
+            if lower.starts_with("audio/mp4") {
+                mp4_audios.push(item);
+            } else if lower.starts_with("audio/webm") {
+                webm_audios.push(item);
+            }
+        }
+    }
+
+    if mp4_videos.is_empty() && webm_videos.is_empty() {
+        return None;
+    }
+    let (a_mime, a_list) = if !mp4_audios.is_empty() {
+        ("audio/mp4", mp4_audios)
+    } else if !webm_audios.is_empty() {
+        ("audio/webm", webm_audios)
+    } else {
+        return None;
+    };
+    let probe_audio_url = a_list.first()?.url.clone();
+
+    let dur = duration_s.max(1);
+    let mut tracks = HashMap::new();
+    let mut xml = String::new();
+    let _ = writeln!(
+        xml,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT{dur}S" minBufferTime="PT1.5S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">
+  <Period id="0" duration="PT{dur}S">"#
+    );
+
+    for (set_id, mime_type, list) in [
+        ("v-mp4", "video/mp4", mp4_videos),
+        ("v-webm", "video/webm", webm_videos),
+    ] {
+        if list.is_empty() {
+            continue;
+        }
+        let _ = writeln!(
+            xml,
+            r#"    <AdaptationSet id="{set_id}" contentType="video" mimeType="{mime_type}" subsegmentAlignment="true">"#
+        );
+        for v in list {
+            let codecs = xml_escape(&v.codecs);
+            let base = format!("http://127.0.0.1:{port}/video-media/{vid}/{}", v.itag);
+            let _ = writeln!(
+                xml,
+                r#"      <Representation id="{}" bandwidth="{}" width="{}" height="{}" frameRate="{}" codecs="{}">
+        <BaseURL>{}</BaseURL>
+        <SegmentBase indexRange="{}-{}">
+          <Initialization range="{}-{}"/>
+        </SegmentBase>
+      </Representation>"#,
+                v.itag, v.bitrate, v.width, v.height, v.fps, codecs, base,
+                v.idx_start, v.idx_end, v.init_start, v.init_end
+            );
+            tracks.insert(
+                v.itag,
+                CachedStream {
+                    url: v.url,
+                    headers: headers.to_vec(),
+                    mime_type: mime_type.to_owned(),
+                    expires_at: Instant::now() + VIDEO_TTL,
+                },
+            );
+        }
+        xml.push_str("    </AdaptationSet>\n");
+    }
+
+    let _ = writeln!(
+        xml,
+        r#"    <AdaptationSet id="a-0" contentType="audio" mimeType="{a_mime}" subsegmentAlignment="true">"#
+    );
+    for a in a_list {
+        let codecs = xml_escape(&a.codecs);
+        let base = format!("http://127.0.0.1:{port}/video-media/{vid}/{}", a.itag);
+        let _ = writeln!(
+            xml,
+            r#"      <Representation id="{}" bandwidth="{}" codecs="{}">
+        <BaseURL>{}</BaseURL>
+        <SegmentBase indexRange="{}-{}">
+          <Initialization range="{}-{}"/>
+        </SegmentBase>
+      </Representation>"#,
+            a.itag, a.bitrate, codecs, base, a.idx_start, a.idx_end, a.init_start, a.init_end
+        );
+        tracks.insert(
+            a.itag,
+            CachedStream {
+                url: a.url,
+                headers: headers.to_vec(),
+                mime_type: a_mime.to_owned(),
+                expires_at: Instant::now() + VIDEO_TTL,
+            },
+        );
+    }
+    xml.push_str("    </AdaptationSet>\n  </Period>\n</MPD>\n");
+    Some((xml, tracks, probe_audio_url))
+}
+
+async fn fetch_visionos_player(
+    state: &ProxyState,
+    vid: &str,
+    force_refresh_visitor: bool,
+) -> Option<(Value, Vec<(String, String)>)> {
+    let visitor_data = get_visitor_data(state, vid, force_refresh_visitor).await;
+    let body = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "VISIONOS",
+                "clientVersion": VISIONOS_CLIENT_VERSION,
+                "deviceMake": "Apple",
+                "deviceModel": "RealityDevice17,1",
+                "osName": "visionOS",
+                "osVersion": "26.5.23O471",
+                "hl": "vi",
+                "gl": "VN"
+            }
+        },
+        "videoId": vid,
+        "contentCheckOk": true,
+        "racyCheckOk": true
+    });
+
+    let mut req = state
+        .http
+        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .header("Content-Type", "application/json")
+        .header("User-Agent", VISIONOS_UA)
+        .header("Origin", "https://www.youtube.com")
+        .header("Referer", "https://www.youtube.com/")
+        .header("X-YouTube-Client-Name", "101")
+        .header("X-YouTube-Client-Version", VISIONOS_CLIENT_VERSION);
+    if let Some(ref vd) = visitor_data {
+        req = req.header("X-Goog-Visitor-Id", vd);
+    }
+
+    let resp = tokio::time::timeout(Duration::from_secs(10), req.json(&body).send())
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json = tokio::time::timeout(Duration::from_secs(10), resp.json::<Value>())
+        .await
+        .ok()?
+        .ok()?;
+    let status = json
+        .pointer("/playabilityStatus/status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if status != "OK" {
+        *state.visitor_data.lock().await = None;
+        return None;
+    }
+    Some((json, visionos_headers()))
+}
+
 async fn resolve_via_visionos(
     state: &ProxyState,
     vid: &str,
@@ -426,62 +758,9 @@ async fn resolve_via_visionos(
 ) -> Option<CachedStream> {
     for attempt in 0..2 {
         let refresh = force_refresh_visitor || attempt > 0;
-        let visitor_data = get_visitor_data(state, vid, refresh).await;
-
-        let body = serde_json::json!({
-            "context": {
-                "client": {
-                    "clientName": "VISIONOS",
-                    "clientVersion": VISIONOS_CLIENT_VERSION,
-                    "deviceMake": "Apple",
-                    "deviceModel": "RealityDevice17,1",
-                    "osName": "visionOS",
-                    "osVersion": "26.5.23O471",
-                    "hl": "en",
-                    "gl": "US"
-                }
-            },
-            "videoId": vid,
-            "contentCheckOk": true,
-            "racyCheckOk": true
-        });
-
-        let mut req = state
-            .http
-            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-            .header("Content-Type", "application/json")
-            .header("User-Agent", VISIONOS_UA)
-            .header("Origin", "https://www.youtube.com")
-            .header("Referer", "https://www.youtube.com/")
-            .header("X-YouTube-Client-Name", "101")
-            .header("X-YouTube-Client-Version", VISIONOS_CLIENT_VERSION);
-        if let Some(ref vd) = visitor_data {
-            req = req.header("X-Goog-Visitor-Id", vd);
-        }
-
-        let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(10), req.json(&body).send()).await
-        else {
+        let Some((json, headers)) = fetch_visionos_player(state, vid, refresh).await else {
             continue;
         };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let Ok(Ok(json)) = tokio::time::timeout(Duration::from_secs(10), resp.json::<Value>()).await
-        else {
-            continue;
-        };
-
-        let status = json
-            .pointer("/playabilityStatus/status")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if status != "OK" {
-            if attempt == 0 {
-                *state.visitor_data.lock().await = None;
-                continue;
-            }
-            return None;
-        }
 
         let Some(formats) = json
             .pointer("/streamingData/adaptiveFormats")
@@ -525,11 +804,6 @@ async fn resolve_via_visionos(
         let Some((_, url, mime_type)) = best else {
             return None;
         };
-        let headers = vec![
-            ("User-Agent".to_owned(), VISIONOS_UA.to_owned()),
-            ("Origin".to_owned(), "https://www.youtube.com".to_owned()),
-            ("Referer".to_owned(), "https://www.youtube.com/".to_owned()),
-        ];
         if probe_audio_range(&state.http, &url, &headers).await {
             return Some(CachedStream {
                 url,
@@ -538,6 +812,67 @@ async fn resolve_via_visionos(
                 expires_at: Instant::now() + STREAM_TTL,
             });
         }
+        if attempt == 0 {
+            *state.visitor_data.lock().await = None;
+        }
+    }
+    None
+}
+
+async fn resolve_video_via_visionos(
+    state: &ProxyState,
+    vid: &str,
+    force_refresh_visitor: bool,
+) -> Option<CachedVideo> {
+    for attempt in 0..2 {
+        let refresh = force_refresh_visitor || attempt > 0;
+        let Some((json, headers)) = fetch_visionos_player(state, vid, refresh).await else {
+            continue;
+        };
+
+        let mut subtitles = Vec::new();
+        for (url, lang, label) in parse_visionos_captions(&json) {
+            subtitles.push(register_subtitle(state, vid, url, lang, label, headers.clone()).await);
+        }
+
+        if let Some(hls_url) = json
+            .pointer("/streamingData/hlsManifestUrl")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if probe_ok(&state.http, hls_url, &headers, false).await {
+                return Some(CachedVideo {
+                    source: VideoSource::Hls {
+                        master_url: hls_url.to_owned(),
+                        headers,
+                    },
+                    subtitles,
+                    expires_at: Instant::now() + VIDEO_TTL,
+                });
+            }
+        }
+
+        if let Some(adaptive) = json
+            .pointer("/streamingData/adaptiveFormats")
+            .and_then(Value::as_array)
+        {
+            let duration_s = json
+                .pointer("/videoDetails/lengthSeconds")
+                .and_then(json_u64)
+                .unwrap_or(0) as u32;
+            if let Some((mpd_xml, tracks, probe_audio_url)) =
+                build_visionos_dash_mpd(state.port, vid, duration_s, adaptive, &headers)
+            {
+                if probe_ok(&state.http, &probe_audio_url, &headers, true).await {
+                    return Some(CachedVideo {
+                        source: VideoSource::Dash { mpd_xml, tracks },
+                        subtitles,
+                        expires_at: Instant::now() + VIDEO_TTL,
+                    });
+                }
+            }
+        }
+
         if attempt == 0 {
             *state.visitor_data.lock().await = None;
         }
@@ -995,11 +1330,15 @@ async fn resolve_video(
         }
     }
 
-    let resolved = match resolve_video_via_ytdlp(state, vid).await {
-        Some(v) => Some(v),
-        None => resolve_video_via_rustypipe(state, vid).await,
+    let mut resolved = resolve_video_via_visionos(state, vid, force_refresh).await;
+    #[cfg(not(target_os = "android"))]
+    if resolved.is_none() {
+        resolved = resolve_video_via_ytdlp(state, vid).await;
     }
-    .ok_or(AppError::StreamUnavailable)?;
+    if resolved.is_none() {
+        resolved = resolve_video_via_rustypipe(state, vid).await;
+    }
+    let resolved = resolved.ok_or(AppError::StreamUnavailable)?;
 
     let mut guard = state.video_cache.lock().await;
     if guard.len() > 48 {
@@ -1273,10 +1612,30 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
                     .await;
             };
             let hdrs = build_header_map(&headers, None);
-            let Ok(resp) = state.http.get(&master_url).headers(hdrs).send().await else {
+            let Ok(mut resp) = state.http.get(&master_url).headers(hdrs).send().await else {
                 return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
                     .await;
             };
+            let mut active_url = master_url;
+            let mut active_headers = headers;
+            if matches!(resp.status(), StatusCode::FORBIDDEN | StatusCode::GONE) {
+                state.video_cache.lock().await.remove(vid);
+                *state.visitor_data.lock().await = None;
+                if let Ok(fresh) = resolve_video(&state, vid, true).await {
+                    if let VideoSource::Hls {
+                        master_url: fresh_url,
+                        headers: fresh_headers,
+                    } = fresh.source
+                    {
+                        let retry_hdrs = build_header_map(&fresh_headers, None);
+                        if let Ok(retried) = state.http.get(&fresh_url).headers(retry_hdrs).send().await {
+                            resp = retried;
+                            active_url = fresh_url;
+                            active_headers = fresh_headers;
+                        }
+                    }
+                }
+            }
             if !resp.status().is_success() {
                 return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
                     .await;
@@ -1285,7 +1644,7 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
                 return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
                     .await;
             };
-            let rewritten = rewrite_m3u8(&text, &master_url, vid, &state, &headers).await;
+            let rewritten = rewrite_m3u8(&text, &active_url, vid, &state, &active_headers).await;
             return write_body_response(
                 socket,
                 "200 OK",
@@ -1557,5 +1916,73 @@ mod tests {
         assert_eq!(extract_visitor_data(fallback).as_deref(), Some("Cgtabc987"));
         assert_eq!(extract_visitor_data(r#"{"VISITOR_DATA":""}"#), None);
         assert_eq!(extract_visitor_data("no visitor data here"), None);
+    }
+
+    #[test]
+    fn parses_visionos_captions_prioritizing_vi_and_en() {
+        let json = serde_json::json!({
+            "captions": {
+                "playerCaptionsTracklistRenderer": {
+                    "captionTracks": [
+                        { "baseUrl": "https://www.youtube.com/api/timedtext?lang=ja", "languageCode": "ja", "name": { "simpleText": "日本語" } },
+                        { "baseUrl": "https://www.youtube.com/api/timedtext?lang=en", "languageCode": "en", "name": { "runs": [{ "text": "English" }] } },
+                        { "baseUrl": "https://www.youtube.com/api/timedtext?lang=vi", "languageCode": "vi", "name": { "simpleText": "Tiếng Việt" } },
+                        { "baseUrl": "http://insecure.example/sub", "languageCode": "fr" }
+                    ]
+                }
+            }
+        });
+        let caps = parse_visionos_captions(&json);
+        assert_eq!(caps.len(), 3);
+        assert_eq!(caps[0].1, "vi");
+        assert_eq!(caps[0].2, "Tiếng Việt");
+        assert_eq!(caps[1].1, "en");
+        assert_eq!(caps[1].2, "English");
+        assert_eq!(caps[2].1, "ja");
+    }
+
+    #[test]
+    fn builds_visionos_dash_mpd_xml() {
+        let adaptive = vec![
+            serde_json::json!({
+                "itag": 137,
+                "url": "https://rr1.googlevideo.com/v1080",
+                "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                "bitrate": 2_400_000,
+                "width": 1920,
+                "height": 1080,
+                "fps": 30,
+                "initRange": { "start": "0", "end": "740" },
+                "indexRange": { "start": "741", "end": "1400" }
+            }),
+            serde_json::json!({
+                "itag": 337,
+                "url": "https://rr1.googlevideo.com/hdr",
+                "mimeType": "video/webm; codecs=\"vp9.2\"",
+                "bitrate": 9_000_000,
+                "width": 3840,
+                "height": 2160,
+                "colorInfo": { "transferCharacteristics": "COLOR_TRANSFER_CHARACTERISTICS_SMPTEST2084" },
+                "initRange": { "start": "0", "end": "200" },
+                "indexRange": { "start": "201", "end": "500" }
+            }),
+            serde_json::json!({
+                "itag": 140,
+                "url": "https://rr1.googlevideo.com/a140",
+                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                "bitrate": 128_000,
+                "initRange": { "start": "0", "end": "630" },
+                "indexRange": { "start": "631", "end": "980" }
+            })
+        ];
+        let (xml, tracks, probe) =
+            build_visionos_dash_mpd(49152, "7u4g483WTzw", 302, &adaptive, &visionos_headers())
+                .expect("should build mpd");
+        assert!(xml.contains("mediaPresentationDuration=\"PT302S\""));
+        assert!(xml.contains("http://127.0.0.1:49152/video-media/7u4g483WTzw/137"));
+        assert!(xml.contains("http://127.0.0.1:49152/video-media/7u4g483WTzw/140"));
+        assert!(!xml.contains("337"));
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(probe, "https://rr1.googlevideo.com/a140");
     }
 }

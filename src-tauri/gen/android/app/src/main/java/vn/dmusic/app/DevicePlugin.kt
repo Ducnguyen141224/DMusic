@@ -60,6 +60,13 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(JSObject().put("top", top.toDouble()).put("bottom", bottom.toDouble()))
     }
     @Command
+    fun setVideoFullscreen(invoke: Invoke) {
+        val enabled = invoke.getArgs().optBoolean("enabled", false)
+        val main = MainActivity.instance ?: (activity as? MainActivity)
+        main?.setVideoFullscreen(enabled)
+        invoke.resolve()
+    }
+    @Command
     fun pinWidget(invoke: Invoke) {
         val manager = AppWidgetManager.getInstance(activity)
         val supported = Build.VERSION.SDK_INT >= 26 && manager.isRequestPinAppWidgetSupported

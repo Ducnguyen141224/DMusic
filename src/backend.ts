@@ -256,6 +256,7 @@ export const backend = {
   disconnectGoogle: () => invoke<void>("disconnect_google"),
   pinWidget: () => invoke<boolean>("pin_system_widget"),
   systemInsets: () => invoke<{ top: number; bottom: number }>("system_insets"),
+  setVideoFullscreen: (enabled: boolean) => invoke<void>("set_video_fullscreen", { enabled }),
   openYouTube: (id: string, title: string, artist: string) => invoke<void>("open_youtube_player", { id, title, artist }),
   player: (action: string, payload?: object) => invoke<NativePlayerState>("native_player", { action, payload }),
   startPlayer: (tracks: Track[], id: string, update = false) => invoke<void>("start_native_playback", { tracks, id, update }),
