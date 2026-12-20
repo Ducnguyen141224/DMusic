@@ -30,10 +30,21 @@ class MainActivity : TauriActivity() {
     @Volatile var videoFullscreen: Boolean = false
   }
 
-  private val videoBackCallback = object : OnBackPressedCallback(false) {
+  // Android dispatches Back from either screen edge through this callback.
+  // Keep it enabled so the single WebView activity is not finished by default.
+  private val appBackCallback = object : OnBackPressedCallback(true) {
     override fun handleOnBackPressed() {
-      setVideoFullscreen(false)
-      dispatchFullscreenExitToWebView()
+      window.decorView.post {
+        if (isFinishing || isDestroyed) return@post
+        findWebView(window.decorView)?.evaluateJavascript(
+          "window.dispatchEvent(new CustomEvent('dmusic-back', { cancelable: true }))"
+        ) { handled ->
+          if (handled != "false" && videoFullscreen) {
+            setVideoFullscreen(false)
+            dispatchFullscreenExitToWebView()
+          }
+        }
+      }
     }
   }
 
@@ -65,7 +76,7 @@ class MainActivity : TauriActivity() {
         }
       }
     }
-    onBackPressedDispatcher.addCallback(this, videoBackCallback)
+    onBackPressedDispatcher.addCallback(this, appBackCallback)
     val density = resources.displayMetrics.density.coerceAtLeast(1f)
     ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { _, insets ->
       val topBars = insets.getInsets(
@@ -139,7 +150,6 @@ class MainActivity : TauriActivity() {
   fun setVideoFullscreen(enabled: Boolean) {
     runOnUiThread {
       videoFullscreen = enabled
-      videoBackCallback.isEnabled = enabled
       applyCutoutMode()
       val controller = WindowInsetsControllerCompat(window, window.decorView)
       if (enabled) {

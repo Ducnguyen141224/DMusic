@@ -26,7 +26,7 @@
 <p align="center">
   <a href="https://github.com/Ducnguyen141224/DMusic/releases/latest">Trang phát hành</a> ·
   <a href="#tính-năng">Tính năng</a> ·
-  <a href="#rust-mang-lại-điều-gì-cho-dmusic">Vì sao dùng Rust?</a> ·
+  <a href="#nhanh-gọn-với-rust">Nhanh, gọn với Rust</a> ·
   <a href="#khởi-động-nhanh">Khởi động nhanh</a> ·
   <a href="#tài-liệu">Tài liệu</a>
 </p>
@@ -59,6 +59,8 @@
 | **Google & sao lưu** | Đăng nhập Google để nhập kênh đăng ký YouTube. Xuất/nhập thư viện JSON để chuyển dữ liệu; các tệp nhạc cục bộ được chuyển riêng. |
 | **Cập nhật trong ứng dụng** | Kiểm tra phiên bản từ GitHub Releases; tải APK trên Android hoặc cập nhật và khởi động lại trên Windows. |
 
+**Điều hướng Android trong mã nguồn mới:** vuốt Back từ mép trái hoặc phải để đóng menu, màn hình phát hoặc quay lại trang trước. Ở Trang chủ, Back giữ ứng dụng mở. Thay đổi này chưa được đóng gói vào APK 0.4.8 đang phát hành.
+
 Nội dung trực tuyến phụ thuộc nhà cung cấp, kết nối mạng, vùng và yêu cầu đăng nhập. Không phải mọi bài hát hoặc video đều có nguồn phát khả dụng. Thư viện lưu cục bộ không đồng nghĩa với việc tự tải nhạc/video để nghe offline.
 
 <details>
@@ -70,19 +72,19 @@ Nội dung trực tuyến phụ thuộc nhà cung cấp, kết nối mạng, vù
 
 </details>
 
-## Rust mang lại điều gì cho DMusic?
+## Nhanh, gọn với Rust
 
-Rust đảm nhiệm phần xử lý phía sau giao diện, còn React và TypeScript tổ chức trải nghiệm người dùng. Tauri 2 kết nối hai phần bằng lệnh native; Android bổ sung Kotlin và Media3 cho các chức năng hệ thống và phát nhạc.
+<table>
+  <tr>
+    <td width="33%" align="center"><img src="docs/assets/icons/speed.svg" width="36" height="36" alt="Tốc độ"><br><strong>Xử lý native</strong><br><sub>Lõi Rust biên dịch thành mã máy. Tác vụ mạng chạy bất đồng bộ; cache tái sử dụng kết quả thay vì tải lại mỗi lần.</sub></td>
+    <td width="33%" align="center"><img src="docs/assets/icons/memory.svg" width="36" height="36" alt="Bộ nhớ"><br><strong>Chủ động bộ nhớ</strong><br><sub>Ownership quản lý vòng đời dữ liệu trong mã Rust, giải phóng khi hết phạm vi sử dụng và hỗ trợ ngăn lỗi truy cập bộ nhớ ngay khi biên dịch.</sub></td>
+    <td width="33%" align="center"><img src="docs/assets/icons/package.svg" width="36" height="36" alt="Dung lượng"><br><strong>Bộ cài Windows ~9,4 MB</strong><br><sub>Tauri dùng WebView của hệ điều hành. Bản Windows x64 0.4.8 có bộ cài nhỏ gọn; APK universal Android ~78,4 MB gồm ARM64 và x86_64.</sub></td>
+  </tr>
+</table>
 
-| Điểm nổi bật | Cách DMusic sử dụng |
-| --- | --- |
-| **Biên dịch thành mã native** | Backend Rust chạy trực tiếp trên Windows và Android. [Tauri dùng WebView của hệ điều hành](https://v2.tauri.app/concept/architecture/) để hiển thị giao diện và kết nối với phần xử lý native. |
-| **An toàn bộ nhớ và kiểu dữ liệu** | Cơ chế [ownership](https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html), borrowing và hệ thống kiểu của Rust hỗ trợ kiểm soát vòng đời dữ liệu; `Result` giúp biểu diễn và xử lý lỗi ở các lớp lưu trữ, nguồn nội dung và cập nhật. |
-| **Xử lý mạng bất đồng bộ** | Tokio và Reqwest thực hiện yêu cầu mạng, truy vấn danh mục và truyền dữ liệu theo luồng. Bộ nhớ đệm metadata giúp tái sử dụng kết quả đã lấy. |
-| **Thư viện ngay trên thiết bị** | Rust làm việc với SQLite qua `rusqlite` để lưu playlist, yêu thích, lịch sử và tùy chọn; không cần vận hành máy chủ cơ sở dữ liệu riêng. |
-| **Một lõi xử lý dùng chung** | Các module danh mục, dữ liệu thư viện, nguồn phát và cập nhật được chia sẻ giữa hai nền tảng; phần giao tiếp hệ điều hành nằm ở các module/plugin riêng. |
+Rust đảm nhiệm xử lý dữ liệu, cache và thư viện SQLite; React hiển thị giao diện, Android dùng thêm Kotlin và Media3 để phát nhạc native. Tìm hiểu [kiến trúc Tauri](https://v2.tauri.app/concept/architecture/), [ownership của Rust](https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html) hoặc xem [phần cache trong DMusic](src-tauri/src/catalog.rs).
 
-Có thể xem trực tiếp phần [lưu trữ SQLite](src-tauri/src/store.rs), [danh mục và cache](src-tauri/src/catalog.rs), [xử lý luồng phát](src-tauri/src/stream.rs) và [cập nhật ứng dụng](src-tauri/src/updater.rs).
+<sub>Dung lượng tính theo bộ cài phát hành 0.4.8 (MB thập phân), không phải lượng RAM sử dụng. RAM và tốc độ thực tế còn phụ thuộc WebView, hiệu ứng kính, nội dung phát và thiết bị; dự án chưa công bố benchmark so sánh RAM/CPU.</sub>
 
 ## Khởi động nhanh
 

@@ -20,6 +20,7 @@ import {
 import type { Track } from "../data";
 import { Artwork } from "./Artwork";
 import { GlassTabs } from "./GlassControls";
+import { useBackHandler } from "../backNavigation";
 
 const options: { value: CatalogKind; label: string }[] = [
   { value: "tracks", label: "Bài hát" },
@@ -72,6 +73,20 @@ export const OnlineCatalog = memo(function OnlineCatalog({
   const [moreLoading, setMoreLoading] = useState(false);
   const generation = useRef(0);
   const text = query.trim();
+
+  function closeDetail() {
+    generation.current++;
+    setDetail(undefined);
+    setDetailLoading(false);
+    setMoreLoading(false);
+    setError(undefined);
+  }
+
+  useBackHandler(() => {
+    if (!detail && !detailLoading) return false;
+    closeDetail();
+    return true;
+  }, 50);
 
   const search = useCallback(
     async function runSearch(epoch: number, refresh: boolean) {
@@ -161,10 +176,7 @@ export const OnlineCatalog = memo(function OnlineCatalog({
           type="button"
           className="back-link"
           disabled={detailLoading}
-          onClick={() => {
-            setDetail(undefined);
-            setError(undefined);
-          }}
+          onClick={closeDetail}
         >
           <ArrowLeft size={16} /> Kết quả tìm kiếm
         </button>

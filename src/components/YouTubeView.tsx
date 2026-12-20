@@ -1,3 +1,4 @@
+import { useBackHandler } from "../backNavigation";
 import {
   memo,
   useCallback,
@@ -272,6 +273,7 @@ export const YouTubeView = memo(function YouTubeView({
   );
 
   const [channelPage, setChannelPage] = useState<YtChannelPage | null>(null);
+  const [openingChannel, setOpeningChannel] = useState(false);
   const [watching, setWatching] = useState<YtVideo | null>(null);
   const [watchDetail, setWatchDetail] = useState<YtWatchDetail | null>(null);
   const [descExpanded, setDescExpanded] = useState(false);
@@ -289,6 +291,7 @@ export const YouTubeView = memo(function YouTubeView({
 
   const feedReqRef = useRef(0);
   const watchReqRef = useRef(0);
+  const channelReqRef = useRef(0);
   const watchHistoryRef = useRef<YtVideo[]>([]);
   const [hasPrevVideo, setHasPrevVideo] = useState(false);
 
@@ -485,6 +488,9 @@ export const YouTubeView = memo(function YouTubeView({
 
   async function openChannel(channelIdOrUrl: string) {
     if (!channelIdOrUrl) return;
+    const request = ++channelReqRef.current;
+    watchReqRef.current++;
+    setOpeningChannel(true);
     setWatching(null);
     setWatchDetail(null);
     setError("");
@@ -508,17 +514,28 @@ export const YouTubeView = memo(function YouTubeView({
         videos: DEMO_VIDEOS.filter((v) => v.channelId === match.channelId),
         source: "live",
       });
+      setOpeningChannel(false);
       setLoading(false);
       return;
     }
     try {
       const page = await backend.ytChannel(channelIdOrUrl, false);
-      setChannelPage(page);
+      if (request === channelReqRef.current) setChannelPage(page);
     } catch (e) {
-      setError(backendMessage(e));
+      if (request === channelReqRef.current) setError(backendMessage(e));
     } finally {
-      setLoading(false);
+      if (request === channelReqRef.current) {
+        setOpeningChannel(false);
+        setLoading(false);
+      }
     }
+  }
+
+  function closeChannel() {
+    channelReqRef.current++;
+    setOpeningChannel(false);
+    setLoading(false);
+    setChannelPage(null);
   }
 
   async function handleGoogleOAuthSync(e?: React.FormEvent, switchAccount = false) {
@@ -600,6 +617,7 @@ export const YouTubeView = memo(function YouTubeView({
   }
 
   function closeWatch() {
+    watchReqRef.current++;
     setWatching(null);
     setWatchDetail(null);
     watchHistoryRef.current = [];
@@ -607,6 +625,24 @@ export const YouTubeView = memo(function YouTubeView({
     document.documentElement.classList.remove("yt-is-fullscreen");
     if (android) void backend.setVideoFullscreen(false).catch(() => {});
   }
+
+  useBackHandler(() => {
+    if (oauthOpen) { setOauthOpen(false); return true; }
+    if (watching) {
+      if (watchHistoryRef.current.length) playPreviousVideo();
+      else closeWatch();
+      return true;
+    }
+    if (channelPage || openingChannel) { closeChannel(); return true; }
+    if (selectedChannelId) { setSelectedChannelId(null); return true; }
+    if (tab !== "home") {
+      setTab("home");
+      setSearchQuery("");
+      setSearchInput("");
+      return true;
+    }
+    return false;
+  }, 50);
 
   function renderVideoCard(v: YtVideo) {
     return (
@@ -897,7 +933,7 @@ export const YouTubeView = memo(function YouTubeView({
         <button
           type="button"
           className="back-link"
-          onClick={() => setChannelPage(null)}
+          onClick={closeChannel}
         >
           <ArrowLeft size={16} /> Quay lại
         </button>
@@ -1631,6 +1667,13 @@ function ShakaVideoPlayer({
     },
     [],
   );
+
+  useBackHandler(() => {
+    if (moreOpen) { setMoreOpen(false); return true; }
+    if (menuOpen) { setMenuOpen(false); return true; }
+    if (isFullscreen) { applyFullscreen(false, true); return true; }
+    return false;
+  }, 80);
 
   // Restore saved zoom-to-fill preference when entering fullscreen
   useEffect(() => {

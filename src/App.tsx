@@ -96,6 +96,7 @@ import { AuroraBackdrop } from "./components/AuroraBackdrop";
 import { AudioSpectrum } from "./components/AudioSpectrum";
 import { Artwork } from "./components/Artwork";
 import { playbackTimeStore, usePlaybackTime } from "./playbackTime";
+import { useBackHandler } from "./backNavigation";
 import { AudiusCatalog } from "./components/AudiusCatalog";
 import { OnlineCatalog } from "./components/OnlineCatalog";
 import {
@@ -145,6 +146,17 @@ type Page =
   | "history"
   | "local"
   | "settings";
+
+type NavigationEntry = {
+  page: Page;
+  query: string;
+  collection: Collection | null;
+  selectedPlaylist: string | null;
+};
+
+function navigationKey(entry: NavigationEntry) {
+  return JSON.stringify([entry.page, !!entry.query.trim(), entry.collection?.id, entry.selectedPlaylist]);
+}
 
 function saved<T>(key: string, fallback: T): T {
   try {
@@ -417,6 +429,9 @@ export default function App() {
   );
   const [playlistName, setPlaylistName] = useState("");
   const [newName, setNewName] = useState("");
+  const navigationHistory = useRef<NavigationEntry[]>([]);
+  const currentNavigation = useRef<NavigationEntry | null>(null);
+  const restoringNavigation = useRef(false);
   const [notice, setNotice] = useState("");
   const [reduced, setReduced] = useState(() =>
     saved("dmusic-reduced-effects", false),
@@ -807,7 +822,7 @@ export default function App() {
   }, [page, collection, selectedPlaylist]);
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !e.defaultPrevented) {
         setFullPlayer(false);
       }
       if (
@@ -879,6 +894,51 @@ export default function App() {
       requestAnimationFrame(() => focusSearchInput());
     }
   }
+
+  // Record view changes, not individual keystrokes or playback updates.
+  useEffect(() => {
+    const next = { page, query, collection, selectedPlaylist };
+    const previous = currentNavigation.current;
+    if (!restoringNavigation.current && previous && navigationKey(previous) !== navigationKey(next)) {
+      navigationHistory.current = [...navigationHistory.current.slice(-29), previous];
+    }
+    restoringNavigation.current = false;
+    currentNavigation.current = next;
+  }, [page, query, collection, selectedPlaylist]);
+
+  useBackHandler(() => {
+    if (fullPlayer) { setFullPlayer(false); return true; }
+    if (playlistEdit) { setPlaylistEdit(null); return true; }
+    if (creating) { setCreating(false); return true; }
+    if (openTrackMenu) { setOpenTrackMenu(null); return true; }
+    if (rightOpen && rightTab === "queue" && window.matchMedia("(max-width: 1100px)").matches) {
+      setRightOpen(false);
+      return true;
+    }
+    return false;
+  }, 100);
+
+  function goBack() {
+    const previous = navigationHistory.current.pop();
+    if (previous) {
+      restoringNavigation.current = true;
+      // Invalidate an in-flight collection request before restoring another view.
+      collectionRequest.current++;
+      if (previous.collection) openCollection(previous.collection);
+      else {
+        setPage(previous.page);
+        setQuery(previous.query);
+        setCollection(null);
+        setSelectedPlaylist(playlists.some((item) => item.id === previous.selectedPlaylist) ? previous.selectedPlaylist : null);
+      }
+    } else if (page !== "home" || query || collection || selectedPlaylist) {
+      navigate("home");
+    } else {
+      showNotice("Bạn đang ở Trang chủ.");
+    }
+    return true;
+  }
+  useBackHandler(goBack);
 
   function changeAura(next: AuraThemeId, control?: Element | null) {
     if (next === auraTheme) return;
@@ -3498,10 +3558,7 @@ export default function App() {
               <button
                 type="button"
                 className="back-link"
-                onClick={() => {
-                  setCollection(null);
-                  setSelectedPlaylist(null);
-                }}
+                onClick={goBack}
               >
                 <ArrowLeft size={16} /> Quay lại
               </button>

@@ -40,9 +40,12 @@ Giữ dev server ở cổng 1420 khi chạy các bài kiểm tra giao diện:
 ```powershell
 npm run test:ui
 node scripts/test-home-mobile.mjs
+node scripts/test-back-navigation.mjs
 ```
 
 `test-home-mobile.mjs` kiểm tra khung chào và độ rộng thẻ Điều khiển nhanh ở 320, 360, 393 và 430 px. Kiểm tra native, khả năng kéo/chạm và chất lượng giải mã vẫn cần ứng dụng thật hoặc máy ảo.
+
+`test-back-navigation.mjs` gửi cùng sự kiện `dmusic-back` mà Android gọi qua `OnBackPressedCallback`, kiểm tra lịch sử trang, bộ sưu tập, playlist, tìm kiếm, hàng đợi, menu, trình phát và video toàn màn hình. Back từ hai mép dùng cùng callback hệ thống, không bắt vuốt ngang toàn màn hình để tránh ảnh hưởng thanh tua và carousel. Bài thử web không thay thế kiểm tra cử chỉ hệ thống trên APK; cần dựng và cài APK khi được phép phát hành bản mới.
 
 Các script `test-catalog.mjs`, `test-audius.mjs`, `test-native-features.mjs` và `test-widget-sync.mjs` dùng CDP của một bản debug. Chuẩn bị thư viện dữ liệu thử riêng theo phần đầu từng script; không chạy trên dữ liệu cá nhân. Có thể đặt `DMUSIC_TEST_DATA_DIR`, `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9228` và `DMUSIC_CDP_URL=http://127.0.0.1:9228` khi chạy thử. Không bật cổng debug khi phân phối ứng dụng.
 
