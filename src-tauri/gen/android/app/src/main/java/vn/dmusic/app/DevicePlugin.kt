@@ -162,6 +162,12 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
             PlaybackService.lastError = ""
             val update = args.optBoolean("update", false)
             val target = if (update) player.currentMediaItem?.mediaId ?: id else id
+            // A radio response can arrive after a widget has selected another
+            // track. Never replace that newer selection with the old seed.
+            if (update && items.none { it.mediaId == target }) {
+                invoke.resolve()
+                return@withPlayer
+            }
             val position = if (update) player.currentPosition else 0L
             val playing = !update || player.playWhenReady
             val startIndex = items.indexOfFirst { it.mediaId == target }.coerceAtLeast(0)

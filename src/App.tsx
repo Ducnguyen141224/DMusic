@@ -983,6 +983,7 @@ export default function App() {
     if (!native || !resolvedTrack(seed)) return;
     if (radioFetchingFor.current === seed.id && !replaceAfterSeed) return;
     radioFetchingFor.current = seed.id;
+    const requestGeneration = pendingPlayback.current;
     void backend
       .radio(seed.id, {
         title: seed.title,
@@ -990,6 +991,7 @@ export default function App() {
         excludeIds,
       })
       .then((related) => {
+        if (android && (requestGeneration !== pendingPlayback.current || (nativeReady.current && nativeReady.current !== seed.id))) return;
         if (!related.length) return;
         setQueue((prev) => {
           const base = replaceAfterSeed ? [seed] : prev;
@@ -1000,7 +1002,10 @@ export default function App() {
           if (android && nativeReady.current) {
             nativeWrites.current = nativeWrites.current
               .catch(() => {})
-              .then(() => backend.startPlayer(next, seed.id, true))
+              .then(() => {
+                if (requestGeneration !== pendingPlayback.current || nativeReady.current !== seed.id) return;
+                return backend.startPlayer(next, seed.id, true);
+              })
               .catch(() => {});
           }
           return next;
@@ -1107,6 +1112,7 @@ export default function App() {
     const shouldStartRadio = Boolean(
       native &&
         resolvedTrack(track) &&
+        (!android || !persistentLocal(track)) &&
         (options?.radio || (list && list.length === 1)),
     );
     if (shouldStartRadio) {
@@ -1539,14 +1545,28 @@ export default function App() {
         ...(homeRec?.discover ?? []),
         ...allTracks,
       ];
-      const found = pool.find((t) => t.id === target);
-      if (found) choose(decorate(found));
+      const pending = android
+        ? (window as unknown as { __dmusicPendingWidgetTrack?: Track }).__dmusicPendingWidgetTrack
+        : undefined;
+      const found = pool.find((t) => t.id === target)
+        ?? (pending?.id === target && resolvedTrack(pending) ? pending : undefined);
+      if (found) {
+        const savedQueue = android && !pool.some((t) => t.id === target)
+          ? (window as unknown as { __dmusicPendingWidgetTracks?: Track[] }).__dmusicPendingWidgetTracks?.filter(resolvedTrack)
+          : undefined;
+        choose(decorate(found), savedQueue?.some((t) => t.id === target) ? savedQueue.map(decorate) : undefined);
+      }
     },
   };
   useEffect(() => {
     if (!android) return;
     const consumePending = (id?: string) => {
-      const win = window as unknown as { __dmusicPendingWidgetTrackId?: string };
+      const win = window as unknown as {
+        __dmusicPendingWidgetTrackId?: string;
+        __dmusicPendingWidgetTrack?: Track;
+        __dmusicPendingWidgetTracks?: Track[];
+        __dmusicWidgetPlayReady?: boolean;
+      };
       const target = id || win.__dmusicPendingWidgetTrackId;
       if (!target) return;
       const pool = [
@@ -1555,18 +1575,25 @@ export default function App() {
         ...(homeRec?.discover ?? []),
         ...allTracks,
       ];
-      if (pool.some((t) => t.id === target)) {
-        win.__dmusicPendingWidgetTrackId = undefined;
+      if (pool.some((t) => t.id === target) || (win.__dmusicPendingWidgetTrack?.id === target && resolvedTrack(win.__dmusicPendingWidgetTrack))) {
         nativeActions.current.playTrackById(target);
+        win.__dmusicPendingWidgetTrackId = undefined;
+        win.__dmusicPendingWidgetTrack = undefined;
+        win.__dmusicPendingWidgetTracks = undefined;
       }
     };
     const onWidgetPlay = (e: Event) => {
       const detail = (e as CustomEvent<string>).detail;
       if (typeof detail === "string" && detail) consumePending(detail);
     };
-    consumePending();
     window.addEventListener("dmusic-widget-play-track", onWidgetPlay);
-    return () => window.removeEventListener("dmusic-widget-play-track", onWidgetPlay);
+    const bridge = window as unknown as { __dmusicWidgetPlayReady?: boolean };
+    bridge.__dmusicWidgetPlayReady = true;
+    consumePending();
+    return () => {
+      bridge.__dmusicWidgetPlayReady = false;
+      window.removeEventListener("dmusic-widget-play-track", onWidgetPlay);
+    };
   }, [homeRec, allTracks]);
   useEffect(() => {
     if (!native || android) return;
@@ -1618,7 +1645,9 @@ export default function App() {
     return out;
   }, [queue, homeRec, allTracks, current.id]);
   useEffect(() => {
-    if (!native || android || !systemWidgetPinned) return;
+    // Keep the snapshot current even before the widget window is opened.
+    // Pin notifications may arrive while the main WebView is starting or suspended.
+    if (!native || android) return;
     let lastSentAt = 0;
     let disposed = false;
     const push = (pos: number, dur: number) => {
@@ -2666,6 +2695,8 @@ export default function App() {
               <GlassButton
                 size="lg"
                 material="clear"
+                className="hero-refresh"
+                aria-label="Làm mới đề xuất"
                 disabled={homeRecLoading}
                 icon={
                   <RefreshCw
@@ -2682,7 +2713,7 @@ export default function App() {
                   }
                 }}
               >
-                Làm mới đề xuất
+                <span className="hero-refresh-label">Làm mới đề xuất</span>
               </GlassButton>
             </div>
             <div className="hero-stat-pills" aria-label="Lối tắt thư viện">
@@ -2705,7 +2736,7 @@ export default function App() {
                 className="hero-stat-pill"
                 onClick={() => navigate("widgets")}
               >
-                <Sparkles size={13} /> Studio Widget
+                <Sparkles size={13} /> <span className="hero-studio-label">Studio Widget</span>
               </button>
             </div>
           </div>

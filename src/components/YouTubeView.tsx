@@ -1879,6 +1879,12 @@ function ShakaVideoPlayer({
             maxMaxBufferLength: 48,
             backBufferLength: 30,
             capLevelToPlayerSize: true,
+            ...(android ? {
+              // Some Android decoders reject the HE-AAC rendition that appears
+              // first in YouTube live masters. Prefer the compatible AAC-LC group.
+              audioPreference: { audioCodec: "mp4a.40.2" },
+              videoPreference: { videoCodec: "avc1", preferHDR: false },
+            } : {}),
           };
           const hls = new Hls({
             maxBufferLength: 30,
@@ -1999,6 +2005,14 @@ function ShakaVideoPlayer({
           hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, syncHlsAudioTracks);
           hls.on(Hls.Events.MANIFEST_PARSED, (_ev, data) => {
             if (cancelled) return;
+            if (android && liveRef.current) {
+              const compatible = data.levels
+                .map((level, id) => ({ level, id }))
+                .filter(({ level }) => level.audioCodec === "mp4a.40.2"
+                  && level.videoCodec?.startsWith("avc1") && level.height <= 480)
+                .sort((a, b) => b.level.height - a.level.height);
+              if (compatible.length) hls.startLevel = compatible[0].id;
+            }
             const byHeight = new Map<
               number,
               { id: number; height: number; bandwidth: number }

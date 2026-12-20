@@ -72,18 +72,31 @@ export function DesktopWidget() {
 
   useEffect(() => {
     let disposed = false;
-    const off = listen<PlayerState>("player-state", (event) => {
-      if (!disposed) setState(event.payload);
-    });
-    void invoke<PlayerState | null>("widget_state")
-      .then((value) => {
-        if (value && !disposed) setState(value);
-      })
-      .catch(() => {
+    let receivedEvent = false;
+    const refresh = async () => {
+      try {
+        const value = await invoke<PlayerState | null>("widget_state");
+        if (value && !disposed && !receivedEvent) setState(value);
+      } catch {
         if (!disposed) setError("Mở DMusic để kết nối trình phát.");
-      });
+      }
+    };
+    const off = listen<PlayerState>("player-state", (event) => {
+      receivedEvent = true;
+      if (!disposed) { setState(event.payload); setError(""); }
+    });
+    // Subscribe before reading so a late snapshot cannot overwrite a newer event.
+    void off.then(refresh);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") {
+        receivedEvent = false;
+        void refresh();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       disposed = true;
+      document.removeEventListener("visibilitychange", onVisible);
       void off.then((unlisten) => unlisten());
     };
   }, []);

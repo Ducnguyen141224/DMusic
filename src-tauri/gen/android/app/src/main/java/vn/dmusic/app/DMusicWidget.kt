@@ -22,6 +22,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.View
+import android.util.LruCache
 import android.widget.RemoteViews
 import androidx.core.content.ContextCompat
 import androidx.media3.common.C
@@ -63,6 +64,16 @@ class DMusicWidget : AppWidgetProvider() {
 
         // Fast path: execute directly on the live PlaybackService player without dropping async IPC.
         val service = PlaybackService.instance
+        if (normalizedCmd == "play_pick") {
+            val targetId = trackId.ifEmpty { loadPicks(appContext).getOrNull(pickIndex)?.id.orEmpty() }
+            if (targetId.isBlank()) return
+            val player = service?.currentPlayer()
+            val inQueue = player != null && (0 until player.mediaItemCount).any { player.getMediaItemAt(it).mediaId == targetId }
+            if (!inQueue) {
+                openApp(appContext, targetId)
+                return
+            }
+        }
         if (service != null) {
             service.handleWidgetCommand(normalizedCmd, pickIndex, trackId)
             return
@@ -85,7 +96,7 @@ class DMusicWidget : AppWidgetProvider() {
                 val player = future.get()
                 when (normalizedCmd) {
                     "toggle" -> {
-                        if (player.isPlaying) player.pause()
+                        if (player.playWhenReady && player.playbackState in intArrayOf(Player.STATE_BUFFERING, Player.STATE_READY)) player.pause()
                         else {
                             if (player.playbackState == Player.STATE_IDLE) player.prepare()
                             if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
@@ -116,7 +127,7 @@ class DMusicWidget : AppWidgetProvider() {
                                     }
                                 }
                             }
-                            if (match < 0 && pickIndex >= 0 && count > 1) {
+                            if (match < 0 && targetId.isEmpty() && pickIndex >= 0 && count > 1) {
                                 match = (player.currentMediaItemIndex.coerceAtLeast(0) + 1 + pickIndex) % count
                             }
                             if (match >= 0) {
@@ -165,12 +176,22 @@ class DMusicWidget : AppWidgetProvider() {
             R.id.widget_pick_4
         )
         private const val MAX_CACHE_FILES = 30
+        private val widgetHandler = Handler(Looper.getMainLooper())
+        private var pendingWidgetPlayer: Player? = null
+        private var widgetUpdatePosted = false
+        private val bitmapCache = object : LruCache<String, Bitmap>(4 * 1024 * 1024) {
+            override fun sizeOf(key: String, value: Bitmap) = value.byteCount
+        }
 
-        private fun openApp(context: Context) {
+        private fun cachedBitmap(key: String, create: () -> Bitmap): Bitmap =
+            bitmapCache.get(key) ?: create().also { bitmapCache.put(key, it) }
+
+        private fun openApp(context: Context, trackId: String? = null) {
             runCatching {
                 context.startActivity(
                     Intent(context, MainActivity::class.java)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                        .apply { if (trackId != null) putExtra("widget_play_track_id", trackId) }
                 )
             }
         }
@@ -228,7 +249,8 @@ class DMusicWidget : AppWidgetProvider() {
             if (!url.startsWith("https://")) return null
             val f = cacheFile(context, url)
             if (!f.exists() || f.length() == 0L) return null
-            return decodeSampled(f, maxPx)
+            val key = "decoded:$url:$maxPx:${f.lastModified()}"
+            return bitmapCache.get(key) ?: decodeSampled(f, maxPx)?.also { bitmapCache.put(key, it) }
         }
 
         private fun scheduleFetch(context: Context, urls: List<String>) {
@@ -472,6 +494,23 @@ class DMusicWidget : AppWidgetProvider() {
         }
 
         fun updateAll(context: Context, player: Player?) {
+            val appContext = context.applicationContext
+            if (Looper.myLooper() != Looper.getMainLooper()) {
+                widgetHandler.post { updateAll(appContext, player) }
+                return
+            }
+            pendingWidgetPlayer = player
+            if (widgetUpdatePosted) return
+            widgetUpdatePosted = true
+            widgetHandler.postDelayed({
+                widgetUpdatePosted = false
+                val latest = pendingWidgetPlayer
+                pendingWidgetPlayer = null
+                updateAllNow(appContext, latest)
+            }, 100L)
+        }
+
+        private fun updateAllNow(context: Context, player: Player?) {
             val prefs = context.getSharedPreferences("widget", Context.MODE_PRIVATE)
             val durMs = if (player != null && player.duration != C.TIME_UNSET && player.duration > 0) player.duration else prefs.getLong("durMs", 0L)
             val posMs = if (player != null) player.currentPosition.coerceAtLeast(0L) else prefs.getLong("posMs", 0L)
@@ -483,7 +522,7 @@ class DMusicWidget : AppWidgetProvider() {
                     .putString("artist", player.mediaMetadata.artist?.toString() ?: "Chọn nhạc trong DMusic")
                     .putLong("durMs", durMs)
                     .putLong("posMs", posMs)
-                    .putBoolean("playing", player.isPlaying)
+                    .putBoolean("playing", player.playWhenReady && player.playbackState in intArrayOf(Player.STATE_BUFFERING, Player.STATE_READY))
                 if (metaArtUrl.startsWith("https://")) edit.putString("image", metaArtUrl)
                 edit.apply()
             }
@@ -518,7 +557,8 @@ class DMusicWidget : AppWidgetProvider() {
             val cornerPx = (24f * bgW / minW).coerceIn(18f, 34f)
 
             val picks = loadPicks(context)
-            val isPlaying = player?.isPlaying ?: (PlaybackService.instance != null && prefs.getBoolean("playing", false))
+            val isPlaying = player?.let { it.playWhenReady && it.playbackState in intArrayOf(Player.STATE_BUFFERING, Player.STATE_READY) }
+                ?: (PlaybackService.instance != null && prefs.getBoolean("playing", false))
             val views = RemoteViews(context.packageName, R.layout.music_widget)
 
             views.setTextViewText(R.id.widget_title, prefs.getString("title", "DMusic"))
@@ -536,7 +576,9 @@ class DMusicWidget : AppWidgetProvider() {
             // Artwork + aspect-matched Liquid Glass backdrop (compact sizes safely under 1MB Binder IPC)
             val rawMainArt = loadCachedBitmap(context, curImageUrl, 144)
             val tintColor = extractDominantTint(rawMainArt)
-            val bgBmp = renderLiquidGlassBackground(bgW, bgH, tintColor, rawMainArt, cornerPx)
+            val bgBmp = cachedBitmap("bg:$bgW:$bgH:$cornerPx:$tintColor:${rawMainArt?.generationId ?: 0}") {
+                renderLiquidGlassBackground(bgW, bgH, tintColor, rawMainArt, cornerPx)
+            }
             views.setImageViewBitmap(R.id.widget_glass_bg, bgBmp)
 
             val brandBmp = getRoundedBrandLogo(context)
@@ -547,7 +589,7 @@ class DMusicWidget : AppWidgetProvider() {
             }
 
             if (rawMainArt != null) {
-                views.setImageViewBitmap(R.id.widget_art, renderRoundedCover(rawMainArt, 128, 24f, true))
+                views.setImageViewBitmap(R.id.widget_art, cachedBitmap("main:${rawMainArt.generationId}") { renderRoundedCover(rawMainArt, 128, 24f, true) })
             } else {
                 views.setImageViewResource(R.id.widget_art, R.drawable.ic_dmusic_logo)
             }
@@ -604,14 +646,18 @@ class DMusicWidget : AppWidgetProvider() {
                         continue
                     }
                     views.setViewVisibility(slot, View.VISIBLE)
+                    views.setContentDescription(slot, "Phát ${item.title}")
                     val pickBmp = loadCachedBitmap(context, item.image, 96)
                     if (pickBmp != null) {
-                        views.setImageViewBitmap(slot, renderRoundedCover(pickBmp, 88, 18f, true))
+                        views.setImageViewBitmap(slot, cachedBitmap("pick:${pickBmp.generationId}") { renderRoundedCover(pickBmp, 88, 18f, true) })
                     } else {
                         views.setImageViewResource(slot, R.drawable.ic_dmusic_logo)
                         if (item.image.startsWith("https://")) missingUrls.add(item.image)
                     }
-                    val serviceAlive = player != null || PlaybackService.instance != null
+                    val activePlayer = player ?: PlaybackService.instance?.currentPlayer()
+                    val serviceAlive = activePlayer != null && (0 until activePlayer.mediaItemCount).any {
+                        activePlayer.getMediaItemAt(it).mediaId == item.id
+                    }
                     val pendingPick = if (serviceAlive) {
                         val pickIntent = Intent(context, DMusicWidget::class.java)
                             .setAction("vn.dmusic.widget.play_pick.$i")

@@ -1193,13 +1193,16 @@
     gap: 12px;
     scrollbar-width: none;
     scroll-snap-type: x mandatory;
-    padding-bottom: 2px;
+    padding: 2px;
+    min-width: 0;
   }
   .widget-deck-grid::-webkit-scrollbar {
     display: none;
   }
   .deck-widget {
-    flex: 0 0 min(290px, calc(100vw - 68px));
+    flex: 0 0 100%;
+    min-width: 0;
+    box-sizing: border-box;
     scroll-snap-align: start;
     min-height: 164px;
     padding: 14px;
@@ -3171,4 +3174,58 @@ html.yt-is-fullscreen .yt-watch-sidebar {
 }
 .spin {
   animation: dmusic-spin 0.9s linear infinite;
+}
+
+/* Fit the home controls to their container, including narrow Android WebViews. */
+@media (max-width: 760px) {
+  .home-hero-hub {
+    padding: 18px 16px;
+    gap: 14px;
+  }
+  .home-hero-hub .hero-copy { gap: 6px; }
+  .home-hero-hub h1 { font-size: 26px; }
+  .home-hero-hub p { font-size: 13px; line-height: 1.45; }
+  .home-hero-hub .hero-actions { flex-wrap: nowrap; gap: 8px; }
+  .home-hero-hub .hero-actions > :first-child {
+    flex: 1;
+    min-width: 0;
+    min-height: 44px;
+    padding: 10px 12px;
+    font-size: 14px;
+  }
+  .home-hero-hub .hero-refresh {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    padding: 0;
+  }
+  .hero-refresh-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .home-hero-hub .hero-stat-pills { flex-wrap: nowrap; gap: 6px; margin-top: 2px; }
+  .home-hero-hub .hero-stat-pill {
+    min-height: 44px;
+    padding: 0 9px;
+    font-size: 11px;
+    gap: 4px;
+  }
+  .home-hero-hub .hero-stat-pill:last-child { width: 44px; justify-content: center; flex-shrink: 0; }
+  .hero-studio-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .home-hero-hub .hero-quick-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .home-hero-hub .hero-pick-tile { padding: 6px; gap: 7px; min-height: 56px; }
+  .home-hero-hub .hero-pick-tile img { width: 36px; height: 36px; border-radius: 8px; }
+  .home-hero-hub .hero-pick-meta strong { font-size: 12px; }
+  .home-hero-hub .hero-pick-meta small { font-size: 11px; }
+  .home-hero-hub .hero-pick-play { display: none; }
+  .widget-deck-section .deck-widget { flex-basis: 100%; min-width: 0; }
+  .widget-deck-section .section-heading { flex-wrap: wrap; align-items: flex-start; }
+  .widget-deck-section .section-heading > div { min-width: 0; }
 }

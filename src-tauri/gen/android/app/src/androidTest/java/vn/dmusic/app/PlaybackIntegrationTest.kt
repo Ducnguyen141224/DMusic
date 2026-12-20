@@ -148,6 +148,68 @@ class PlaybackIntegrationTest {
         }
     }
 
+    @Test fun realLivestreamPlayback() {
+        scenario = ActivityScenario.launch(Intent().setComponent(ComponentName(context.packageName, "vn.dmusic.app.MainActivity")))
+        try {
+            until("Tauri WebView did not load") {
+                scenario.onActivity { activity -> findWeb(activity.window.decorView)?.let { webView = it } }
+                ::webView.isInitialized && js("!!document.querySelector('.main-nav')") == "true"
+            }
+            instrumentation.runOnMainSync { android.util.Log.i("DMusicLiveTest", "GESTURE_REQUIRED=" + webView.settings.mediaPlaybackRequiresUserGesture) }
+            // Only seed navigation. Playback resolution, proxy and media decoding remain real.
+            js("""
+                (() => {
+                    const original = window.ipc;
+                    window.__realLiveOriginal = original;
+                    const video = {id:'ST_LSeXgCmg',title:'Live regression',channelId:'live',channelName:'Live',
+                        channelAvatar:'',channelVerified:false,thumbnail:'',duration:0,viewCount:1,
+                        publishedAt:null,publishedText:'',isLive:true};
+                    window.ipc = { postMessage(raw) {
+                        const m = typeof raw === 'string' ? JSON.parse(raw) : raw;
+                        let value;
+                        if(m.cmd==='youtube_home') value={videos:[video],channels:[],source:'live'};
+                        else return original.postMessage(raw);
+                        queueMicrotask(()=>window.__TAURI_INTERNALS__.runCallback(m.callback,value));
+                    }};
+                    [...document.querySelectorAll('.main-nav button')].find(b=>b.textContent.trim()==='YouTube').click();
+                })()
+            """.trimIndent())
+            until("Live video did not appear") { js("!!document.querySelector('.yt-thumb-btn')") == "true" }
+            js("document.querySelector('.yt-thumb-btn').click()")
+            val deadline = System.currentTimeMillis() + 90000
+            var started = false
+            while (System.currentTimeMillis() < deadline) {
+                started = js("!!document.querySelector('video.yt-video-el') && document.querySelector('video.yt-video-el').readyState>=3 && !document.querySelector('video.yt-video-el').paused && document.querySelector('video.yt-video-el').videoWidth>0") == "true"
+                if (started) break
+                Thread.sleep(500)
+            }
+            assertTrue("Real live failed: " + js("JSON.stringify({error:document.querySelector('.yt-player-error')?.textContent,video:[...document.querySelectorAll('video')].map(v=>({ready:v.readyState,time:v.currentTime,error:v.error?.message,src:v.currentSrc}))})"), started)
+            val before = js("document.querySelector('video').currentTime").toDouble()
+            Thread.sleep(60000)
+            assertTrue("Real live stalled", js("document.querySelector('video').currentTime").toDouble() > before + 50)
+            js("[...document.querySelectorAll('.yt-ov-center button')].find(b=>b.getAttribute('aria-label')==='Tạm dừng').click()")
+            until("Real live did not pause") { js("document.querySelector('video').paused") == "true" }
+            Thread.sleep(1000)
+            js("[...document.querySelectorAll('.yt-ov-center button')].find(b=>b.getAttribute('aria-label')==='Phát').click()")
+            until("Real live did not resume") { js("!document.querySelector('video').paused && document.querySelector('video').readyState>=3") == "true" }
+            js("document.querySelector('[aria-label=\"Về thời điểm trực tiếp\"]').click()")
+            until("Real live did not return to live edge") {
+                js("(()=>{const v=document.querySelector('video');return v.seekable.length>0&&!v.seeking&&v.seekable.end(v.seekable.length-1)-v.currentTime<30})()") == "true"
+            }
+            android.os.ParcelFileDescriptor.AutoCloseInputStream(
+                instrumentation.uiAutomation.executeShellCommand("screencap -p /sdcard/Download/DMusic-phone-real-livestream.png")
+            ).use { it.readBytes() }
+            android.util.Log.i("DMusicLiveTest", "REAL_LIVESTREAM_ANDROID_OK")
+        } finally {
+            if (::webView.isInitialized) runCatching {
+                js("document.querySelector('video')?.pause();document.querySelector('.yt-player-stage [aria-label=\"Quay lại\"]')?.click()")
+                until("Live player did not unmount") { js("!document.querySelector('video.yt-video-el')") == "true" }
+                Thread.sleep(1500)
+            }
+            scenario.moveToState(Lifecycle.State.CREATED)
+        }
+    }
+
     @Test fun youtubeOnlinePlayback() {
         scenario = ActivityScenario.launch(Intent().setComponent(ComponentName(context.packageName, "vn.dmusic.app.MainActivity")))
         var youtube: Activity? = null

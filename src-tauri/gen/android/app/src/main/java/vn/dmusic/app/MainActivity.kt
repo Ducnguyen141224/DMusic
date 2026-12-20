@@ -5,6 +5,8 @@ import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -15,8 +17,12 @@ import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import org.json.JSONObject
+import org.json.JSONArray
 
 class MainActivity : TauriActivity() {
+  private val widgetIntentHandler = Handler(Looper.getMainLooper())
+  private var widgetIntentGeneration = 0L
   companion object {
     @Volatile var instance: MainActivity? = null
     @Volatile var insetTopDp: Float = 0f
@@ -84,9 +90,38 @@ class MainActivity : TauriActivity() {
     val trackId = intent?.getStringExtra("widget_play_track_id") ?: return
     if (!trackId.matches(Regex("^[A-Za-z0-9:_-]{1,128}$"))) return
     intent.removeExtra("widget_play_track_id")
-    val js = "window.__dmusicPendingWidgetTrackId = '$trackId'; window.dispatchEvent(new CustomEvent('dmusic-widget-play-track', { detail: '$trackId' }));"
-    window.decorView.postDelayed({ findWebView(window.decorView)?.evaluateJavascript(js, null) }, 300L)
-    window.decorView.postDelayed({ findWebView(window.decorView)?.evaluateJavascript(js, null) }, 1400L)
+    val generation = ++widgetIntentGeneration
+    widgetIntentHandler.removeCallbacksAndMessages(null)
+    val picks = DMusicWidget.loadPicksPublic(this)
+    fun metadataFor(it: DMusicWidget.Companion.PickItem) =
+      JSONObject().put("id", it.id).put("title", it.title).put("artist", it.artist)
+        .put("image", it.image).put("duration", 0).put("album", "")
+    val metadata = picks.firstOrNull { it.id == trackId }?.let { metadataFor(it).toString() } ?: "null"
+    val queue = JSONArray().apply { picks.forEach { put(metadataFor(it)) } }
+    val js = """
+      (() => {
+        window.__dmusicPendingWidgetTrackId = '$trackId';
+        window.__dmusicPendingWidgetTrack = $metadata;
+        window.__dmusicPendingWidgetTracks = $queue;
+        if (!window.__dmusicWidgetPlayReady) return false;
+        window.dispatchEvent(new CustomEvent('dmusic-widget-play-track', { detail: '$trackId' }));
+        return true;
+      })()
+    """.trimIndent()
+    fun deliver(attempt: Int) {
+      if (generation != widgetIntentGeneration || isFinishing || isDestroyed) return
+      val web = findWebView(window.decorView)
+      if (web == null) {
+        if (attempt < 100) widgetIntentHandler.postDelayed({ deliver(attempt + 1) }, 100L)
+        return
+      }
+      web.evaluateJavascript(js) { delivered ->
+        if (generation == widgetIntentGeneration && delivered != "true" && attempt < 100) {
+          widgetIntentHandler.postDelayed({ deliver(attempt + 1) }, 100L)
+        }
+      }
+    }
+    widgetIntentHandler.post { deliver(0) }
   }
 
   private fun applyCutoutMode() {
@@ -149,6 +184,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    widgetIntentHandler.removeCallbacksAndMessages(null)
     if (instance === this) instance = null
     videoFullscreen = false
     super.onDestroy()

@@ -23,6 +23,7 @@ class PlaybackService : MediaSessionService() {
     private var session: MediaSession? = null
     private var equalizer: Equalizer? = null
     private val handler = Handler(Looper.getMainLooper())
+    private var pendingWidgetPick: Runnable? = null
     private val sleep = Runnable { session?.player?.pause(); sleepUntil = 0 }
     private val widgetTicker = object : Runnable {
         override fun run() {
@@ -96,10 +97,26 @@ class PlaybackService : MediaSessionService() {
 
     fun handleWidgetCommand(command: String, pickIndex: Int, trackId: String) {
         handler.post {
-            val player = session?.player ?: return@post
+            if (command == "play_pick") {
+                pendingWidgetPick?.let { handler.removeCallbacks(it) }
+                val pick = Runnable {
+                    pendingWidgetPick = null
+                    applyWidgetCommand(command, pickIndex, trackId)
+                }
+                pendingWidgetPick = pick
+                handler.postDelayed(pick, 80L)
+            } else {
+                pendingWidgetPick?.let { handler.removeCallbacks(it); pendingWidgetPick = null; it.run() }
+                applyWidgetCommand(command, pickIndex, trackId)
+            }
+        }
+    }
+
+    private fun applyWidgetCommand(command: String, pickIndex: Int, trackId: String) {
+            val player = session?.player ?: return
             when (command) {
                 "toggle" -> {
-                    if (player.isPlaying) {
+                    if (player.playWhenReady && player.playbackState in intArrayOf(Player.STATE_BUFFERING, Player.STATE_READY)) {
                         player.pause()
                     } else {
                         if (player.playbackState == Player.STATE_IDLE) player.prepare()
@@ -121,7 +138,7 @@ class PlaybackService : MediaSessionService() {
                 }
                 "play_pick" -> {
                     val count = player.mediaItemCount
-                    if (count <= 0) return@post
+                    if (count <= 0) return
                     val targetId = trackId.ifEmpty {
                         DMusicWidget.loadPicksPublic(this).getOrNull(pickIndex)?.id.orEmpty()
                     }
@@ -134,7 +151,7 @@ class PlaybackService : MediaSessionService() {
                             }
                         }
                     }
-                    if (match < 0 && pickIndex >= 0 && count > 1) {
+                    if (match < 0 && targetId.isEmpty() && pickIndex >= 0 && count > 1) {
                         match = (player.currentMediaItemIndex.coerceAtLeast(0) + 1 + pickIndex) % count
                     }
                     if (match >= 0) {
@@ -149,7 +166,6 @@ class PlaybackService : MediaSessionService() {
                 }
             }
             DMusicWidget.updateAll(this, player)
-        }
     }
 
     fun setSleep(seconds: Long) {
