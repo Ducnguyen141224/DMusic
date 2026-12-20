@@ -9,10 +9,10 @@ use crate::model::{AppError, Result};
 
 #[cfg(target_os = "android")]
 const ANDROID_UPDATE_MANIFEST_URL: &str =
-    "https://github.com/Ducnguyen141224/dmusic-releases/releases/latest/download/android-latest.json";
+    "https://github.com/Ducnguyen141224/DMusic/releases/latest/download/android-latest.json";
 #[cfg(target_os = "android")]
 const ALLOWED_RELEASE_PREFIX: &str =
-    "https://github.com/Ducnguyen141224/dmusic-releases/releases/download/";
+    "https://github.com/Ducnguyen141224/DMusic/releases/download/";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Repo = 'Ducnguyen141224/dmusic-releases',
+    [string]$Repo = 'Ducnguyen141224/DMusic',
     [string]$Notes = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -8,7 +8,7 @@ Set-Location (Split-Path -Parent $PSScriptRoot)
 $version = (Get-Content 'src-tauri\tauri.conf.json' -Raw | ConvertFrom-Json).version
 $tag = "v${version}"
 if (-not $Notes) {
-    $Notes = "DMusic v${version} — Cá nhân hóa Trang chủ & Radio liên quan, giao diện đăng nhập Google mới, ghim Widget Desktop/Màn hình chính, sửa giao diện mobile Android, đổi icon DMusic và tích hợp tự động cập nhật."
+    $Notes = "DMusic v${version} — Bản cài Windows và Android."
 }
 
 $assets = @(

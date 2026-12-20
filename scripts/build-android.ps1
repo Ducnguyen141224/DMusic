@@ -37,7 +37,7 @@ $manifest = [ordered]@{
     version = $version
     notes = $notes
     pub_date = $pubDate
-    url = "https://github.com/Ducnguyen141224/dmusic-releases/releases/download/v${version}/${apkName}"
+    url = "https://github.com/Ducnguyen141224/DMusic/releases/download/v${version}/${apkName}"
     sha256 = $sha256
 }
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)

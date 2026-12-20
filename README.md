@@ -1,54 +1,138 @@
-# DMusic
+<p align="center">
+  <img src="public/dmusic-icon.png" width="112" height="112" alt="Biểu tượng DMusic">
+</p>
 
-Mã nguồn 0.3.1 đang được kiểm tra, chưa đóng gói theo yêu cầu người dùng: widget kính Acrylic thu gọn trên Windows và trình phát YouTube chính thức riêng cho Android. Cách phát nhạc trên máy tính giữ nguyên. Android phát nền nhạc trên máy/Audius; YouTube dừng khi rời màn hình trình phát. Chưa xác nhận phát video thật trên Android bằng trình phát mới. Có đăng nhập Google lưu phiên theo thiết bị, nhập kênh đăng ký và trang chủ từ kênh theo dõi. Xem [cài đặt, cấu hình Google Cloud và dựng EXE/APK](./RELEASE.md). Các file phát hành hiện có trong `releases/` vẫn là 0.3.0.
+<h1 align="center">DMusic</h1>
 
-DMusic ghép giao diện React với backend Rust trong Tauri 2. SQLite lưu thư viện và tùy chọn trên từng thiết bị. Giao diện dùng các component của Liquid Glass UI.
+<p align="center">
+  <strong>Không gian nghe nhạc và xem video trên Windows &amp; Android</strong><br>
+  Tìm bài hát, tạo playlist, xem YouTube và điều khiển nhạc từ widget trong giao diện Liquid Glass.
+</p>
+
+<p align="center">
+  <img src="docs/assets/badges/rust.svg" alt="Backend Rust">
+  <img src="docs/assets/badges/tauri.svg" alt="Tauri 2">
+  <img src="docs/assets/badges/react.svg" alt="React 19 và TypeScript">
+  <img src="docs/assets/badges/sqlite.svg" alt="SQLite cục bộ">
+</p>
+
+<p align="center">
+  <a href="https://github.com/Ducnguyen141224/DMusic/releases/download/v0.4.8/DMusic_0.4.8_x64-setup.exe"><img src="docs/assets/badges/download-windows.svg" alt="Tải DMusic 0.4.8 cho Windows x64"></a>
+  <a href="https://github.com/Ducnguyen141224/DMusic/releases/download/v0.4.8/DMusic_0.4.8_universal.apk"><img src="docs/assets/badges/download-android.svg" alt="Tải APK DMusic 0.4.8 cho Android"></a>
+</p>
+
+<p align="center">Windows x64 · Android 7.0 trở lên · APK universal ARM64 / x86_64</p>
+
+<p align="center">
+  <a href="https://github.com/Ducnguyen141224/DMusic/releases/latest">Trang phát hành</a> ·
+  <a href="#tính-năng">Tính năng</a> ·
+  <a href="#rust-mang-lại-điều-gì-cho-dmusic">Vì sao dùng Rust?</a> ·
+  <a href="#khởi-động-nhanh">Khởi động nhanh</a> ·
+  <a href="#tài-liệu">Tài liệu</a>
+</p>
+
+<p align="center">
+  <img src="docs/assets/screenshots/windows-home.png" width="100%" alt="Trang chủ DMusic trên Windows với đề xuất nhạc, hàng đợi và điều khiển nhanh">
+</p>
+<p align="center"><sub>Giao diện Windows: thư viện, trình phát và hàng đợi trong cùng một cửa sổ.</sub></p>
+
+<table>
+  <tr>
+    <td width="33%" align="center"><img src="docs/assets/screenshots/android-home.png" width="100%" alt="Trang chủ DMusic trên Android"><br><strong>Trang chủ Android</strong></td>
+    <td width="33%" align="center"><img src="docs/assets/screenshots/android-player.png" width="100%" alt="Trình phát toàn màn hình trên Android"><br><strong>Trình phát nhạc</strong></td>
+    <td width="33%" align="center"><img src="docs/assets/screenshots/android-widgets.png" width="100%" alt="Trang Widget Liquid Glass trên Android"><br><strong>Widget Studio</strong></td>
+  </tr>
+</table>
+<p align="center"><sub>Ảnh chụp ứng dụng Windows và máy ảo Android Pixel 7. Bìa nhạc, tên bài và danh mục đến từ các nguồn nội dung tương ứng.</sub></p>
+
+## Tính năng
+
+| | Bạn có thể làm gì? |
+| --- | --- |
+| **Nghe nhạc trong DMusic** | Mở tệp âm thanh trên thiết bị; tìm và phát nguồn trực tuyến được hỗ trợ từ Audius, YouTube Music. DMusic không chèn quảng cáo của ứng dụng. |
+| **Trang chủ dành cho bạn** | Chọn nhanh bài hát, bật Mix, nghe lại gần đây và khám phá đề xuất theo lịch sử nghe. Radio bổ sung các bài liên quan vào hàng đợi. |
+| **YouTube & livestream** | Tìm video, xem trong app, chọn chất lượng, phụ đề khi có, xem toàn màn hình; tua trong phạm vi livestream cho phép và quay về thời điểm trực tiếp. |
+| **Thư viện cá nhân** | Lưu yêu thích, tạo và sắp xếp playlist, quản lý hàng đợi, phát ngẫu nhiên hoặc lặp lại. Dữ liệu thư viện được lưu bằng SQLite trên từng thiết bị. |
+| **Widget Windows & Android** | Ghim widget ra desktop hoặc màn hình chính, xem bài đang chọn, phát/tạm dừng, chuyển bài và chọn nhanh bài hát. Trang Widget Studio cho phép xem trước và tùy chỉnh giao diện. |
+| **Âm thanh & hẹn giờ** | Điều chỉnh bass, mid, treble bằng EQ và preset; hẹn giờ dừng nhạc. Android dùng Media3 cho phát nhạc native, thông báo điều khiển và phát nền với nguồn hỗ trợ. |
+| **Lời bài hát & giao diện** | Hiển thị lời bài hát khi tìm được nguồn; đổi màu không gian nghe nhạc, hiệu ứng kính và chế độ giảm hiệu ứng. |
+| **Google & sao lưu** | Đăng nhập Google để nhập kênh đăng ký YouTube. Xuất/nhập thư viện JSON để chuyển dữ liệu; các tệp nhạc cục bộ được chuyển riêng. |
+| **Cập nhật trong ứng dụng** | Kiểm tra phiên bản từ GitHub Releases; tải APK trên Android hoặc cập nhật và khởi động lại trên Windows. |
+
+Nội dung trực tuyến phụ thuộc nhà cung cấp, kết nối mạng, vùng và yêu cầu đăng nhập. Không phải mọi bài hát hoặc video đều có nguồn phát khả dụng. Thư viện lưu cục bộ không đồng nghĩa với việc tự tải nhạc/video để nghe offline.
+
+<details>
+<summary><strong>Xem thêm Widget Studio và widget desktop</strong></summary>
+
+<p align="center"><img src="docs/assets/screenshots/windows-widget-studio.png" width="100%" alt="Widget Studio trên Windows với các kiểu đĩa nhạc và trình phát"></p>
+<p align="center"><img src="docs/assets/screenshots/windows-desktop-widget.png" width="436" alt="Cửa sổ widget Windows độc lập với ảnh bìa, tiến độ và các bài chọn nhanh"></p>
+<p align="center"><sub>Widget Windows là cửa sổ riêng, tiếp tục điều khiển nhạc khi cửa sổ chính được ẩn xuống khay hệ thống.</sub></p>
+
+</details>
+
+## Rust mang lại điều gì cho DMusic?
+
+Rust đảm nhiệm phần xử lý phía sau giao diện, còn React và TypeScript tổ chức trải nghiệm người dùng. Tauri 2 kết nối hai phần bằng lệnh native; Android bổ sung Kotlin và Media3 cho các chức năng hệ thống và phát nhạc.
+
+| Điểm nổi bật | Cách DMusic sử dụng |
+| --- | --- |
+| **Biên dịch thành mã native** | Backend Rust chạy trực tiếp trên Windows và Android. [Tauri dùng WebView của hệ điều hành](https://v2.tauri.app/concept/architecture/) để hiển thị giao diện và kết nối với phần xử lý native. |
+| **An toàn bộ nhớ và kiểu dữ liệu** | Cơ chế [ownership](https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html), borrowing và hệ thống kiểu của Rust hỗ trợ kiểm soát vòng đời dữ liệu; `Result` giúp biểu diễn và xử lý lỗi ở các lớp lưu trữ, nguồn nội dung và cập nhật. |
+| **Xử lý mạng bất đồng bộ** | Tokio và Reqwest thực hiện yêu cầu mạng, truy vấn danh mục và truyền dữ liệu theo luồng. Bộ nhớ đệm metadata giúp tái sử dụng kết quả đã lấy. |
+| **Thư viện ngay trên thiết bị** | Rust làm việc với SQLite qua `rusqlite` để lưu playlist, yêu thích, lịch sử và tùy chọn; không cần vận hành máy chủ cơ sở dữ liệu riêng. |
+| **Một lõi xử lý dùng chung** | Các module danh mục, dữ liệu thư viện, nguồn phát và cập nhật được chia sẻ giữa hai nền tảng; phần giao tiếp hệ điều hành nằm ở các module/plugin riêng. |
+
+Có thể xem trực tiếp phần [lưu trữ SQLite](src-tauri/src/store.rs), [danh mục và cache](src-tauri/src/catalog.rs), [xử lý luồng phát](src-tauri/src/stream.rs) và [cập nhật ứng dụng](src-tauri/src/updater.rs).
+
+## Khởi động nhanh
+
+### Cài ứng dụng
+
+1. Mở [DMusic Releases](https://github.com/Ducnguyen141224/DMusic/releases/latest).
+2. **Windows:** tải `DMusic_0.4.8_x64-setup.exe`, chạy bộ cài rồi mở DMusic.
+3. **Android:** tải `DMusic_0.4.8_universal.apk`, mở trên điện thoại và xác nhận cài đặt. Hệ thống có thể yêu cầu cho phép ứng dụng đang mở APK cài từ nguồn này.
+
+Từ **0.4.8**, nguồn tự cập nhật nằm ngay trong repo này. Nếu đang dùng bản cũ còn trỏ tới kho `dmusic-releases` đã không còn truy cập được, hãy cài bản mới từ trang Releases một lần. Bộ cài tiếp tục dùng khóa ký hiện có; không cần gỡ ứng dụng để cập nhật.
+
+### Chạy từ mã nguồn
+
+Cần **Node.js, Rust** và [các thành phần phát triển Tauri](https://v2.tauri.app/start/prerequisites/). Để dựng APK cần thêm Android Studio, Android SDK/NDK và JDK.
 
 ```powershell
-npm install
-npm run dev -- --port 1420 --strictPort
-```
-
-Mở [frontend DMusic](http://127.0.0.1:1420) để xem chế độ web có dữ liệu mẫu. Để chạy ứng dụng local có Rust và SQLite, đóng dev server nếu đang chiếm cổng 1420 rồi chạy:
-
-```powershell
+git clone https://github.com/Ducnguyen141224/DMusic.git
+cd DMusic
+npm ci
 npm run tauri -- dev
 ```
 
-Máy Windows có thể dùng Rust MSVC cùng Visual Studio C++ Build Tools theo [hướng dẫn Tauri](https://v2.tauri.app/start/prerequisites/). Nếu dùng LLVM MinGW với target `x86_64-pc-windows-gnullvm` như máy phát triển hiện tại, RustyPipe cần `libclang` để tạo binding. Trỏ `LIBCLANG_PATH` tới thư mục libclang và thêm `--target=x86_64-w64-windows-gnu -isystem <LLVM-MinGW>/include` vào `BINDGEN_EXTRA_CLANG_ARGS`. Chạy kiểm thử SQLite bằng `cargo test --manifest-path src-tauri/Cargo.toml --lib`.
-
-Để chỉ kiểm tra bundle frontend:
+Chỉ xem thử giao diện web với dữ liệu minh họa:
 
 ```powershell
-npm run build
-npm run preview -- --port 1420 --strictPort
+npm run dev
 ```
 
-Chạy kiểm tra UI tự động bằng Chrome đã cài:
+Bản xem trước web không thay thế ứng dụng native: SQLite, widget hệ thống, trình chọn tệp và cập nhật cần chạy qua Tauri. Xem [hướng dẫn phát triển](docs/DEVELOPMENT.md) và [đóng gói bản phát hành](RELEASE.md) để thiết lập đầy đủ.
 
-```powershell
-npm run test:ui
-npm run check:ui
-```
+## Cấu trúc dự án
 
-Giữ dev server chạy ở port 1420 khi kiểm tra. `test:ui` kiểm tra tìm kiếm, yêu thích/playlist sau reload, hàng đợi, phát/pause/seek/âm lượng với WAV im lặng tự tạo, bàn phím, giảm hiệu ứng và responsive. `check:ui` chụp giao diện vào `.impeccable/review/`. Build kiểm tra TypeScript và bundle, không xác nhận tích hợp native.
+| Thư mục | Nội dung |
+| --- | --- |
+| [src/](src/) | Giao diện React/TypeScript, trình phát, trang YouTube và Widget Studio. |
+| [src-tauri/src/](src-tauri/src/) | Backend Rust: danh mục, SQLite, nguồn phát, Google và cập nhật. |
+| [src-tauri/gen/android/](src-tauri/gen/android/) | Ứng dụng Android, Kotlin plugin, Media3, widget và kiểm thử thiết bị. |
+| [scripts/](scripts/) | Build Windows/Android, phát hành và các bài kiểm tra tích hợp. |
+| [docs/](docs/) | Ảnh giao diện và hướng dẫn phát triển. |
 
-Trong ứng dụng Tauri, mục **Nhạc trên thiết bị** mở file người dùng chọn. Windows lưu đường dẫn do hộp thoại chọn file trả về. Yêu thích, playlist, lịch sử nghe và thiết lập giao diện nằm trong `dmusic.sqlite3` thuộc thư mục dữ liệu DMusic. Bản sao lưu JSON giữ dữ liệu thư viện có thể chuyển máy. Các tệp âm thanh và đường dẫn cục bộ được xử lý riêng.
+## Tài liệu
 
-Mục **Nghe trực tiếp** ở Trang chủ và bộ lọc **Nghe trong DMusic** tìm nhạc công khai từ [Audius](https://docs.audius.co/api/). Rust kiểm tra quyền phát công khai tại lúc mở bài. Trình phát trong DMusic nhận luồng chính thức của Audius và hỗ trợ tạm dừng, tua, hàng đợi và lịch sử. DMusic không chèn quảng cáo vào luồng.
+- [Cài đặt, Google Cloud và đóng gói](RELEASE.md) · [Phát triển và kiểm thử](docs/DEVELOPMENT.md)
+- [Sản phẩm](PRODUCT.md) · [Kiến trúc mục tiêu](ARCHITECTURE.md) · [Thiết kế](DESIGN.md) · [Ghi chú UI](UI_DESIGN.md)
+- [Các phiên bản phát hành](https://github.com/Ducnguyen141224/DMusic/releases)
 
-Tab **YouTube Music** dùng RustyPipe để lấy metadata; nguồn phát trực tuyến phụ thuộc khả năng truy cập của nhà cung cấp. Danh mục Audius và YouTube Music độc lập. Bản native tìm dữ liệu thật cho các bộ sưu tập theo chủ đề; bản xem trước web vẫn có dữ liệu mẫu. Xem [RustyPipe](https://github.com/TeamPiped/rustypipe) và [mã tìm kiếm ytmusicapi](https://github.com/sigma67/ytmusicapi/blob/main/ytmusicapi/mixins/search.py) để đối chiếu cách lấy và phân nhóm metadata.
+Một số tài liệu thiết kế mô tả định hướng hoặc trạng thái ở thời điểm viết; tính năng hiện có nên đối chiếu mã nguồn và ghi chú từng bản phát hành.
 
-### Kiểm tra backend qua giao diện Windows
+## Nguồn và ghi nhận
 
-Chạy bản dev với thư mục dữ liệu thử nghiệm mới bằng `DMUSIC_TEST_DATA_DIR` và cổng WebView2 nội bộ bằng `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9228`. Đặt `DMUSIC_CDP_URL=http://127.0.0.1:9228` trong phiên chạy kiểm thử.
+Giao diện sử dụng [Liquid Glass UI](https://liquidglass.onemorethink.dev/) và giữ [MIT notice của thành phần upstream](src/components/liquid-glass/LICENSE). Các thư viện và nguồn nội dung gồm [RustyPipe](https://github.com/TeamPiped/rustypipe), [Audius](https://docs.audius.co/api/), [Lucide](https://lucide.dev/), [Be Vietnam Pro](https://fonts.google.com/specimen/Be+Vietnam+Pro) và [Unsplash](https://unsplash.com/). Nhạc, video, ảnh bìa và thương hiệu thuộc các chủ sở hữu tương ứng.
 
-- `node scripts/test-catalog.mjs` gọi YouTube Music thật qua Rust, kiểm tra bốn bộ lọc, tải thêm, chi tiết, yêu thích và playlist.
-- `node scripts/test-audius.mjs` tìm và phát bài công khai từ Audius ngay trong WebView, kiểm tra tín hiệu âm thanh, tua, tiếp tục phát, lịch sử và bản sao lưu bài yêu thích.
-- Mở lại bản dev với cùng thư mục dữ liệu và `DMUSIC_TEST_CATALOG_OFFLINE=1`, rồi chạy `node scripts/test-catalog.mjs --offline`. Bản dev mô phỏng provider mất kết nối để kiểm tra cache SQLite, nút thử lại và dữ liệu thư viện sau khi mở lại app.
-
-Lỗi nguồn giả lập chỉ có trong bản debug desktop khi dùng thư mục dữ liệu thử nghiệm. Bỏ các biến thử nghiệm khi mở DMusic để sử dụng thư viện thường ngày.
-
-Tài liệu: [sản phẩm](./PRODUCT.md), [kiến trúc mục tiêu](./ARCHITECTURE.md), [thiết kế](./DESIGN.md), [trạng thái UI](./UI_DESIGN.md).
-
-Nguồn và giấy phép: [Liquid Glass UI](https://liquidglass.onemorethink.dev/), [upstream](https://github.com/bilalgursen/liquid-glass), [MIT notice giữ trong source](./src/components/liquid-glass/LICENSE), [Unsplash](https://unsplash.com/), [Be Vietnam Pro](https://fonts.google.com/specimen/Be+Vietnam+Pro), [Lucide](https://lucide.dev/).
+<p align="center"><sub>DMusic · Rust + Tauri · Windows &amp; Android</sub></p>

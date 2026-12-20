@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "DMusic",
-  "version": "0.4.7",
+  "version": "0.4.8",
   "identifier": "vn.dmusic.app",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -54,7 +54,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE0RUFDQTlDRTFDOEJBRjgKUldUNHVzamhuTXJxRkFodS9xNE53MmpoL0l0OWVqYkRXZUNseTNud1pDcFd1Y0hCQ2ZyY1NOT2kK",
       "endpoints": [
-        "https://github.com/Ducnguyen141224/dmusic-releases/releases/latest/download/latest.json"
+        "https://github.com/Ducnguyen141224/DMusic/releases/latest/download/latest.json"
       ],
       "windows": {
         "installMode": "passive"

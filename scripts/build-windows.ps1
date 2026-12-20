@@ -35,7 +35,7 @@ if (Test-Path -LiteralPath $sigPath) {
         platforms = [ordered]@{
             'windows-x86_64' = [ordered]@{
                 signature = $sig
-                url = "https://github.com/Ducnguyen141224/dmusic-releases/releases/download/v${version}/${exeName}"
+                url = "https://github.com/Ducnguyen141224/DMusic/releases/download/v${version}/${exeName}"
             }
         }
     }
