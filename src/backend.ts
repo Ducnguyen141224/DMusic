@@ -278,8 +278,8 @@ export const backend = {
     invoke<Subscription[]>("unsubscribe_channel", { channelId }),
   importSubscriptionsCsv: (csv: string) =>
     invoke<Subscription[]>("import_subscriptions_csv", { csv }),
-  videoPlayback: (id: string) =>
-    invoke<VideoPlayback>("request_video_playback", { id }),
+  videoPlayback: (id: string, live = false, refresh = false) =>
+    invoke<VideoPlayback>("request_video_playback", { id, live, refresh }),
   googleOAuthConfig: () =>
     invoke<GoogleOAuthConfig | null>("get_google_oauth_config"),
   setGoogleOAuthConfig: (config: GoogleOAuthConfig) =>

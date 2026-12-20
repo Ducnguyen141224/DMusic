@@ -63,6 +63,91 @@ class PlaybackIntegrationTest {
     private fun state() = call("native_player", JSONObject().put("action", "state"))
     private fun action(name: String, payload: JSONObject = JSONObject()) = call("native_player", JSONObject().put("action", name).put("payload", payload))
 
+    // Host fixture: DMUSIC_LIVE_FIXTURE_ONLY=1, DMUSIC_LIVE_FIXTURE_PORT=17643,
+    // node scripts/test-live-playback.mjs; adb reverse tcp:17643 tcp:17643.
+    @Test fun livestreamRecoversAfterNetworkInterruption() {
+        val fixture = "http://127.0.0.1:17643"
+        fun outage(enabled: Boolean, reset: Boolean = false) {
+            val connection = java.net.URL("$fixture/control/outage?enabled=${if (enabled) 1 else 0}&reset=${if (reset) 1 else 0}").openConnection()
+            connection.connectTimeout = 5000
+            connection.readTimeout = 5000
+            connection.getInputStream().use { it.readBytes() }
+        }
+        scenario = ActivityScenario.launch(Intent().setComponent(ComponentName(context.packageName, "vn.dmusic.app.MainActivity")))
+        try {
+            outage(false, true)
+            until("Tauri WebView did not load") {
+                scenario.onActivity { activity -> findWeb(activity.window.decorView)?.let { webView = it } }
+                ::webView.isInitialized && js("typeof window.__TAURI_INTERNALS__") == "\"object\""
+            }
+            instrumentation.runOnMainSync { webView.settings.mediaPlaybackRequiresUserGesture = false }
+            until("Player navigation did not load") { js("!!document.querySelector('.main-nav')") == "true" }
+            js("""
+                (() => {
+                    const original = window.ipc;
+                    window.__liveFixtureOriginal = original;
+                    window.__liveFixtureRefreshes = 0;
+                    window.__liveFixtureRequests = 0;
+                    const video = {id:'livetest001',title:'Livestream fixture',channelId:'fixture',channelName:'Fixture',
+                        channelAvatar:'',channelVerified:false,thumbnail:'',duration:0,viewCount:1,
+                        publishedAt:null,publishedText:'',isLive:true};
+                    window.ipc = { postMessage(raw) {
+                        const message = typeof raw === 'string' ? JSON.parse(raw) : raw;
+                        const command = message.cmd;
+                        const args = message.payload || {};
+                        let value;
+                        if (command === 'request_video_playback') {
+                            window.__liveFixtureRequests++;
+                            if (args.live && args.refresh) window.__liveFixtureRefreshes++;
+                            value = {kind:'hls',url:'$fixture/fixture/live.m3u8',subtitles:[]};
+                        } else if (command === 'youtube_home') {
+                            value = {videos:[video],channels:[],source:'live'};
+                        } else if (command === 'youtube_watch') {
+                            value = {...video,description:'',chapters:[],recommended:[],source:'live'};
+                        } else {
+                            return original.postMessage(raw);
+                        }
+                        queueMicrotask(() => window.__TAURI_INTERNALS__.runCallback(message.callback,value));
+                    }};
+                    window.__liveFixtureIpcPatched = window.ipc !== original;
+                    [...document.querySelectorAll('.main-nav button')].find(b=>b.textContent.trim()==='YouTube').click();
+                })()
+            """.trimIndent())
+            assertEquals("Fixture transport could not be configured", "true", js("window.__liveFixtureIpcPatched"))
+            until("Fixture video did not appear") { js("!!document.querySelector('.yt-thumb-btn')") == "true" }
+            js("document.querySelector('.yt-thumb-btn').click()")
+            until("Live HLS did not play on Android WebView") {
+                js("!!document.querySelector('video.yt-video-el') && document.querySelector('video.yt-video-el').readyState>=3 && !document.querySelector('video.yt-video-el').paused && document.querySelector('video.yt-video-el').videoWidth>0") == "true"
+            }
+            assertTrue("Fixture playback was not requested", js("window.__liveFixtureRequests").toInt() > 0)
+            assertEquals("true", js("!!document.querySelector('[aria-label=\"Về thời điểm trực tiếp\"]')"))
+            js("[...document.querySelectorAll('.yt-ov-center button')].find(b=>b.getAttribute('aria-label')==='Tạm dừng').click()")
+            until("Live pause did not apply") { js("document.querySelector('video').paused") == "true" }
+            Thread.sleep(3500)
+            assertEquals("true", js("document.querySelector('video').paused"))
+            js("[...document.querySelectorAll('.yt-ov-center button')].find(b=>b.getAttribute('aria-label')==='Phát').click()")
+            outage(true)
+            Thread.sleep(30000)
+            val stoppedAt = js("document.querySelector('video').currentTime").toDouble()
+            outage(false)
+            until("Live HLS did not recover after a 30-second outage") {
+                js("document.querySelector('video').currentTime").toDouble() > stoppedAt + 2
+            }
+            assertTrue("Live recovery did not request a fresh source", js("window.__liveFixtureRefreshes").toInt() > 0)
+            assertEquals("false", js("!!document.querySelector('.yt-player-error')"))
+        } finally {
+            runCatching { outage(false) }
+            if (::webView.isInitialized) runCatching {
+                js("document.querySelector('video')?.pause();document.querySelector('.yt-player-stage [aria-label=\"Quay lại\"]')?.click()")
+                until("Live player did not unmount") { js("!document.querySelector('video.yt-video-el')") == "true" }
+                instrumentation.waitForIdleSync()
+                Thread.sleep(1000)
+                js("if(window.__liveFixtureOriginal)window.ipc=window.__liveFixtureOriginal")
+            }
+            scenario.close()
+        }
+    }
+
     @Test fun youtubeOnlinePlayback() {
         scenario = ActivityScenario.launch(Intent().setComponent(ComponentName(context.packageName, "vn.dmusic.app.MainActivity")))
         var youtube: Activity? = null

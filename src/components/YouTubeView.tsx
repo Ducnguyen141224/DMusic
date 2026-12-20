@@ -1419,6 +1419,12 @@ function ShakaVideoPlayer({
   upNextRef.current = upNext;
 
   const speedRef = useRef(1);
+  const liveRef = useRef(video.isLive);
+  const liveVideoIdRef = useRef(video.id);
+  liveVideoIdRef.current = video.id;
+  const livePausedRef = useRef(false);
+  const [isLive, setIsLive] = useState(video.isLive);
+  const [liveWindow, setLiveWindow] = useState({ start: 0, end: 0 });
   const autoplayRef = useRef(readBoolPref("dmusic-yt-autoplay", DEFAULT_YT_AUTOPLAY));
   const hideTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -1437,6 +1443,7 @@ function ShakaVideoPlayer({
 
   const hlsRef = useRef<{
     destroy: () => void;
+    liveSyncPosition?: number | null;
     currentLevel: number;
     audioTrack: number;
     audioTracks: Array<{
@@ -1712,6 +1719,7 @@ function ShakaVideoPlayer({
       } else if (e.key.toLowerCase() === "k" || e.code === "Space") {
         if (el) {
           e.preventDefault();
+          if (liveRef.current) livePausedRef.current = !el.paused;
           if (el.paused) void el.play().catch(() => {});
           else el.pause();
           setControlsVisible(true);
@@ -1719,13 +1727,15 @@ function ShakaVideoPlayer({
       } else if (e.key === "ArrowLeft" || e.key.toLowerCase() === "j") {
         if (el) {
           e.preventDefault();
-          el.currentTime = Math.max(0, el.currentTime - 10);
+          if (liveRef.current) seekTo(el.currentTime - 10);
+          else el.currentTime = Math.max(0, el.currentTime - 10);
           setControlsVisible(true);
         }
       } else if (e.key === "ArrowRight" || e.key.toLowerCase() === "l") {
         if (el) {
           e.preventDefault();
-          el.currentTime = Math.min(el.duration || duration || 0, el.currentTime + 10);
+          if (liveRef.current) seekTo(el.currentTime + 10);
+          else el.currentTime = Math.min(el.duration || duration || 0, el.currentTime + 10);
           setControlsVisible(true);
         }
       } else if (e.key.toLowerCase() === "m") {
@@ -1779,6 +1789,10 @@ function ShakaVideoPlayer({
     setBuffering(false);
     setError("");
     setPlayback(null);
+    liveRef.current = video.isLive;
+    livePausedRef.current = false;
+    setIsLive(video.isLive);
+    setLiveWindow({ start: 0, end: 0 });
     setQualities([]);
     setSelectedQuality("auto");
     setAudioTracks([]);
@@ -1803,7 +1817,7 @@ function ShakaVideoPlayer({
     }
 
     void backend
-      .videoPlayback(video.id)
+      .videoPlayback(video.id, video.isLive)
       .then((res) => {
         if (active) setPlayback(res);
       })
@@ -1814,7 +1828,7 @@ function ShakaVideoPlayer({
         if (active) setLoading(false);
       });
 
-    void backend
+    if (!video.isLive) void backend
       .ytSponsorSegments(video.id)
       .then((segs) => {
         if (active) setSegments(segs);
@@ -1831,6 +1845,8 @@ function ShakaVideoPlayer({
     if (!el || !playback) return;
 
     let cancelled = false;
+    let liveRetryTimer: ReturnType<typeof setTimeout> | undefined;
+    let liveWatchdog: ReturnType<typeof setInterval> | undefined;
 
     async function mountPlayer() {
       if (!el || !playback) return;
@@ -1854,16 +1870,94 @@ function ShakaVideoPlayer({
         const { default: Hls } = await import("hls.js");
         if (cancelled) return;
         if (Hls.isSupported()) {
+          const liveConfig = {
+            lowLatencyMode: false,
+            liveSyncDurationCount: 4,
+            liveMaxLatencyDurationCount: Infinity,
+            maxLiveSyncPlaybackRate: 1,
+            maxBufferLength: 24,
+            maxMaxBufferLength: 48,
+            backBufferLength: 30,
+            capLevelToPlayerSize: true,
+          };
           const hls = new Hls({
             maxBufferLength: 30,
             maxMaxBufferLength: 60,
             backBufferLength: 30,
             fragLoadingMaxRetry: 4,
             manifestLoadingMaxRetry: 4,
+            ...(liveRef.current ? liveConfig : {}),
           });
           hlsRef.current = hls as unknown as typeof hlsRef.current;
           let recoveredMedia = false;
           let retriedNetwork = false;
+          let liveRetries = 0;
+          let lastFailure = 0;
+          let lastProgress = performance.now();
+          let lastPosition = el.currentTime;
+          let reconnecting = false;
+
+          const recoverLive = () => {
+            if (cancelled || reconnecting) return;
+            if (performance.now() - lastFailure > 60_000) liveRetries = 0;
+            lastFailure = performance.now();
+            if (liveRetries >= 4) {
+              setBuffering(false);
+              setError("Livestream đang mất kết nối. Hãy thử kết nối lại.");
+              return;
+            }
+            reconnecting = true;
+            setBuffering(true);
+            hls.stopLoad();
+            const delay = Math.min(8_000, 1_000 * 2 ** liveRetries++);
+            liveRetryTimer = setTimeout(async () => {
+              try {
+                const fresh = await backend.videoPlayback(video.id, true, true);
+                if (cancelled) return;
+                if (fresh.kind !== "hls") throw new Error("Live HLS unavailable");
+                setError("");
+                reconnecting = false;
+                hls.loadSource(fresh.url);
+                hls.startLoad(-1);
+                lastProgress = performance.now();
+              } catch {
+                if (!cancelled) {
+                  reconnecting = false;
+                  recoverLive();
+                }
+              }
+            }, delay);
+          };
+
+          hls.on(Hls.Events.LEVEL_LOADED, (_ev, { details }) => {
+            if (cancelled) return;
+            if (details.live && !liveRef.current) {
+              liveRef.current = true;
+              setIsLive(true);
+              Object.assign(hls.config, liveConfig);
+            }
+            if (details.live) {
+              const start = details.fragments[0]?.start ?? 0;
+              setLiveWindow({ start, end: details.edge });
+            }
+          });
+          hls.on(Hls.Events.FRAG_BUFFERED, () => {
+            if (!liveRef.current || cancelled) return;
+            reconnecting = false;
+            if (el.readyState >= 3) setError("");
+          });
+          liveWatchdog = setInterval(() => {
+            if (cancelled || !liveRef.current || livePausedRef.current) return;
+            if (Math.abs(el.currentTime - lastPosition) > 0.1) {
+              lastProgress = performance.now();
+              lastPosition = el.currentTime;
+            } else if (el.seeking || el.paused) {
+              lastProgress = performance.now();
+              lastPosition = el.currentTime;
+            } else if (performance.now() - lastProgress > 15_000) {
+              recoverLive();
+            }
+          }, 3_000);
 
           const syncHlsAudioTracks = () => {
             if (cancelled) return;
@@ -1926,11 +2020,20 @@ function ShakaVideoPlayer({
             );
             syncHlsAudioTracks();
             el.playbackRate = speedRef.current;
-            void el.play().catch(() => {});
+            if (!liveRef.current || !livePausedRef.current) void el.play().catch(() => {});
           });
 
           hls.on(Hls.Events.ERROR, (_ev, data) => {
             if (cancelled || !data.fatal) return;
+            if (liveRef.current) {
+              if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recoveredMedia) {
+                recoveredMedia = true;
+                hls.recoverMediaError();
+              } else {
+                recoverLive();
+              }
+              return;
+            }
             if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !retriedNetwork) {
               retriedNetwork = true;
               hls.startLoad();
@@ -2029,6 +2132,8 @@ function ShakaVideoPlayer({
 
     return () => {
       cancelled = true;
+      clearTimeout(liveRetryTimer);
+      clearInterval(liveWatchdog);
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
@@ -2103,6 +2208,7 @@ function ShakaVideoPlayer({
       setControlsVisible(true);
       return;
     }
+    if (liveRef.current) livePausedRef.current = !el.paused;
     if (el.paused) {
       onPauseAudioRef.current();
       void el.play().catch(() => {});
@@ -2146,6 +2252,16 @@ function ShakaVideoPlayer({
   }
 
   function seekTo(sec: number) {
+    if (liveRef.current) {
+      const el = videoRef.current;
+      if (!el || !el.seekable.length || !Number.isFinite(sec)) return;
+      const start = el.seekable.start(el.seekable.length - 1);
+      const end = el.seekable.end(el.seekable.length - 1);
+      const next = Math.max(start, Math.min(end - 0.1, sec));
+      el.currentTime = next;
+      setCurrentTime(next);
+      return;
+    }
     const dur = videoRef.current?.duration || duration || 0;
     const clamped = Math.max(0, dur > 0 ? Math.min(dur, sec) : sec);
     if (videoRef.current) {
@@ -2255,11 +2371,11 @@ function ShakaVideoPlayer({
 
   function updateScrubFromClientX(clientX: number, commit: boolean) {
     const bar = scrubberRef.current;
-    const total = videoRef.current?.duration || duration || 0;
+    const total = isLive ? liveWindow.end - liveWindow.start : videoRef.current?.duration || duration || 0;
     if (!bar || total <= 0) return;
     const rect = bar.getBoundingClientRect();
     const pct = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
-    const next = pct * total;
+    const next = (isLive ? liveWindow.start : 0) + pct * total;
     if (commit) {
       seekTo(next);
       setScrubTime(null);
@@ -2272,9 +2388,10 @@ function ShakaVideoPlayer({
   }
 
   const displayTime = scrubTime ?? currentTime;
-  const totalDur = duration || 0;
-  const playedPct = totalDur > 0 ? Math.max(0, Math.min(100, (displayTime / totalDur) * 100)) : 0;
-  const bufferedPct = totalDur > 0 ? Math.max(0, Math.min(100, (bufferedEnd / totalDur) * 100)) : 0;
+  const timelineStart = isLive ? liveWindow.start : 0;
+  const totalDur = isLive ? Math.max(0, liveWindow.end - timelineStart) : duration || 0;
+  const playedPct = totalDur > 0 ? Math.max(0, Math.min(100, ((displayTime - timelineStart) / totalDur) * 100)) : 0;
+  const bufferedPct = totalDur > 0 ? Math.max(0, Math.min(100, ((bufferedEnd - timelineStart) / totalDur) * 100)) : 0;
   const isZoomed = zoomScale > 1.04;
   const handleBackBtn = () => {
     if (isFullscreen) applyFullscreen(false, true);
@@ -2329,7 +2446,10 @@ function ShakaVideoPlayer({
               setVolume(el.volume);
             }}
             onWaiting={() => setBuffering(true)}
-            onPlaying={() => setBuffering(false)}
+            onPlaying={() => {
+              setBuffering(false);
+              if (liveRef.current) setError("");
+            }}
             onCanPlay={() => setBuffering(false)}
             onProgress={(e) => {
               const el = e.currentTarget;
@@ -2351,7 +2471,7 @@ function ShakaVideoPlayer({
               if (el.buffered.length > 0) {
                 setBufferedEnd(el.buffered.end(el.buffered.length - 1));
               }
-              if (!sponsorEnabled || !segments.length) return;
+              if (liveRef.current || !sponsorEnabled || !segments.length) return;
               for (const seg of segments) {
                 const key = `${seg.start}-${seg.end}`;
                 if (
@@ -2543,9 +2663,24 @@ function ShakaVideoPlayer({
             <div className="yt-ov-bottom">
               <div className="yt-ov-time-row">
                 <div className="yt-ov-time-left">
-                  <span className="yt-time-pill tabular-nums">
-                    {formatYtTime(displayTime)} / {formatYtTime(totalDur)}
-                  </span>
+                  {isLive ? (
+                    <button
+                      type="button"
+                      className="yt-time-pill tabular-nums yt-ctrl-interactive"
+                      aria-label="Về thời điểm trực tiếp"
+                      onClick={() => {
+                        seekTo(hlsRef.current?.liveSyncPosition ?? liveWindow.end - 12);
+                        livePausedRef.current = false;
+                        void videoRef.current?.play().catch(() => {});
+                      }}
+                    >
+                      ● TRỰC TIẾP
+                    </button>
+                  ) : (
+                    <span className="yt-time-pill tabular-nums">
+                      {formatYtTime(displayTime)} / {formatYtTime(totalDur)}
+                    </span>
+                  )}
                   {activeChapter && (
                     <button
                       type="button"
@@ -2633,8 +2768,8 @@ function ShakaVideoPlayer({
                 ref={scrubberRef}
                 role="slider"
                 aria-label="Tiến độ video"
-                aria-valuemin={0}
-                aria-valuemax={Math.round(totalDur)}
+                aria-valuemin={Math.round(timelineStart)}
+                aria-valuemax={Math.round(timelineStart + totalDur)}
                 aria-valuenow={Math.round(displayTime)}
                 tabIndex={0}
                 className={`yt-scrubber yt-ctrl-interactive ${scrubTime !== null ? "is-scrubbing" : ""}`}
@@ -2677,7 +2812,7 @@ function ShakaVideoPlayer({
                     className="yt-scrubber-played"
                     style={{ width: `${playedPct}%` }}
                   />
-                  {totalDur > 0 &&
+                  {!isLive && totalDur > 0 &&
                     chapters.slice(1).map((ch, idx) => {
                       const left = (ch.position / totalDur) * 100;
                       if (left <= 0 || left >= 100) return null;
@@ -2946,6 +3081,26 @@ function ShakaVideoPlayer({
         {error && (
           <div className="yt-player-error" role="alert">
             <p>{error}</p>
+            {isLive && (
+              <button
+                type="button"
+                className="secondary-action yt-ctrl-interactive"
+                onClick={() => {
+                  setError("");
+                  setBuffering(true);
+                  livePausedRef.current = false;
+                  void backend.videoPlayback(video.id, true, true).then((fresh) => {
+                    if (liveVideoIdRef.current === video.id) setPlayback(fresh);
+                  }).catch(() => {
+                    if (liveVideoIdRef.current !== video.id) return;
+                    setBuffering(false);
+                    setError("Chưa kết nối lại được livestream. Hãy thử lại.");
+                  });
+                }}
+              >
+                Kết nối lại livestream
+              </button>
+            )}
             <button
               type="button"
               className="secondary-action yt-ctrl-interactive"

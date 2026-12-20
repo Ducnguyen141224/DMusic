@@ -6,6 +6,7 @@ mod oauth;
 mod recommend;
 mod store;
 mod stream;
+mod live_hls;
 mod updater;
 mod youtube;
 
@@ -264,8 +265,10 @@ fn import_subscriptions_csv(store: State<'_, Store>, csv: String) -> Result<Vec<
 async fn request_video_playback(
     stream_proxy: State<'_, StreamProxy>,
     id: String,
+    live: Option<bool>,
+    refresh: Option<bool>,
 ) -> Result<VideoPlayback> {
-    stream_proxy.resolve_video_playback(&id).await
+    stream_proxy.resolve_video_playback(&id, live.unwrap_or(false), refresh.unwrap_or(false)).await
 }
 
 #[tauri::command]

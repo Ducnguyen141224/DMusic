@@ -23,6 +23,7 @@ use tokio::{
 };
 
 use crate::model::{valid_id, AppError, Result};
+use crate::live_hls::LiveHlsTokens;
 
 const STREAM_TTL: Duration = Duration::from_secs(3 * 60 * 60);
 const VIDEO_TTL: Duration = Duration::from_secs(2 * 60 * 60);
@@ -81,6 +82,7 @@ struct TokenVault {
     next_id: u64,
     order: VecDeque<String>,
     map: HashMap<String, (String, Vec<(String, String)>)>,
+    live: LiveHlsTokens,
 }
 
 impl TokenVault {
@@ -89,6 +91,7 @@ impl TokenVault {
             next_id: 1,
             order: VecDeque::new(),
             map: HashMap::new(),
+            live: LiveHlsTokens::default(),
         }
     }
 
@@ -177,11 +180,14 @@ impl StreamProxy {
         format!("http://127.0.0.1:{}/stream/{vid}", self.port)
     }
 
-    pub async fn resolve_video_playback(&self, vid: &str) -> Result<VideoPlayback> {
+    pub async fn resolve_video_playback(&self, vid: &str, live: bool, refresh: bool) -> Result<VideoPlayback> {
         if vid.len() != 11 || !valid_id(vid, 11) {
             return Err(AppError::InvalidInput);
         }
-        let resolved = resolve_video(&self.state, vid, false).await?;
+        if live {
+            self.state.tokens.lock().await.live.mark_live(vid);
+        }
+        let resolved = resolve_video(&self.state, vid, live && refresh).await?;
         let (kind, url) = match &resolved.source {
             VideoSource::Hls { .. } => (
                 "hls".to_owned(),
@@ -1669,6 +1675,11 @@ async fn rewrite_m3u8(
     let normalized = normalize_hls_audio_lines(raw);
     let mut out = String::with_capacity(raw.len());
     let mut vault = state.tokens.lock().await;
+    let media_playlist = raw.lines().any(|line| line.starts_with("#EXTINF:"));
+    if media_playlist && !raw.lines().any(|line| line.trim() == "#EXT-X-ENDLIST") {
+        vault.live.mark_live(vid);
+    }
+    let live = vault.live.is_live(vid);
     for line in &normalized {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1683,7 +1694,11 @@ async fn rewrite_m3u8(
                     let uri = &rest[..end];
                     let suffix = &rest[end..];
                     let abs = resolve(uri);
-                    let token = vault.insert(abs, headers.to_vec());
+                    let token = if live {
+                        vault.live.insert(vid, (abs, headers.to_vec()), !media_playlist)
+                    } else {
+                        vault.insert(abs, headers.to_vec())
+                    };
                     let _ = writeln!(
                         out,
                         "{prefix}http://127.0.0.1:{}/hls/{vid}/{token}{suffix}",
@@ -1696,7 +1711,11 @@ async fn rewrite_m3u8(
             out.push('\n');
         } else {
             let abs = resolve(trimmed);
-            let token = vault.insert(abs, headers.to_vec());
+            let token = if live {
+                vault.live.insert(vid, (abs, headers.to_vec()), !media_playlist)
+            } else {
+                vault.insert(abs, headers.to_vec())
+            };
             let _ = writeln!(out, "http://127.0.0.1:{}/hls/{vid}/{token}", state.port);
         }
     }
@@ -1838,7 +1857,17 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
                 return write_simple_response(socket, "400 Bad Request", "Content-Length: 0\r\n")
                     .await;
             }
-            let Some((target_url, headers)) = state.tokens.lock().await.get(token) else {
+            let target = {
+                let mut vault = state.tokens.lock().await;
+                let target = vault.live.get(vid, token).or_else(|| vault.get(token));
+                if token.starts_with('t') {
+                    if let Some(ref target) = target {
+                        vault.live.remember_alias(vid, token, target.clone());
+                    }
+                }
+                target
+            };
+            let Some((target_url, headers)) = target else {
                 return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n")
                     .await;
             };
@@ -2040,6 +2069,23 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
 mod tests {
     use super::*;
     use crate::model::video_id;
+
+    #[test]
+    fn live_playlists_survive_normal_video_cache_churn_and_late_live_detection() {
+        let mut vault = TokenVault::new();
+        let target = ("https://example.com/live/index.m3u8".to_owned(), vec![]);
+        let initial = vault.insert(target.0.clone(), target.1.clone());
+        vault.live.mark_live("broadcast");
+        vault.live.remember_alias("broadcast", &initial, target.clone());
+        let stable = vault.live.insert("broadcast", target.clone(), true);
+        for index in 0..30_000 {
+            vault.insert(format!("https://example.com/vod/{index}.ts"), vec![]);
+        }
+        assert!(vault.get(&initial).is_none()); // Ordinary FIFO behavior is unchanged.
+        assert_eq!(vault.live.get("broadcast", &initial), Some(target.clone()));
+        assert_eq!(vault.live.get("broadcast", &stable), Some(target));
+        assert!(vault.live.get("other", &stable).is_none());
+    }
 
     #[test]
     fn supports_ytm_and_yt_prefixes_and_mime_mapping() {
