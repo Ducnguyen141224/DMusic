@@ -212,6 +212,284 @@ fn cached<T: DeserializeOwned>(store: &Store, key: &str) -> Result<Option<(T, bo
 }
 
 const VIDEOS_API_URL: &str = "https://www.googleapis.com/youtube/v3/videos";
+const CHANNELS_API_URL: &str = "https://www.googleapis.com/youtube/v3/channels";
+const NEXT_API_URL: &str = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
+
+fn parse_clock_duration(raw: &str) -> u32 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return 0;
+    }
+    let mut nums = Vec::with_capacity(parts.len());
+    for p in parts {
+        let Ok(n) = p.trim().parse::<u64>() else {
+            return 0;
+        };
+        nums.push(n);
+    }
+    let total = if nums.len() == 3 {
+        nums[0]
+            .saturating_mul(3600)
+            .saturating_add(nums[1].saturating_mul(60))
+            .saturating_add(nums[2])
+    } else {
+        nums[0].saturating_mul(60).saturating_add(nums[1])
+    };
+    total.min(u32::MAX as u64) as u32
+}
+
+fn parse_short_views(raw: &str) -> Option<u64> {
+    let cleaned = raw.replace('\u{a0}', " ").trim().to_lowercase();
+    if cleaned.is_empty()
+        || cleaned.contains("trước")
+        || cleaned.contains("ago")
+        || cleaned.contains("đang xem")
+        || cleaned.contains("watching")
+    {
+        return None;
+    }
+    let token = cleaned
+        .replace("lượt xem", "")
+        .replace("views", "")
+        .trim()
+        .to_owned();
+    if token.is_empty() {
+        return None;
+    }
+    let (num_part, mult): (&str, f64) = if let Some(s) = token.strip_suffix("tr") {
+        (s.trim(), 1_000_000.0)
+    } else if let Some(s) = token.strip_suffix('m') {
+        (s.trim(), 1_000_000.0)
+    } else if let Some(s) = token.strip_suffix('n') {
+        (s.trim(), 1_000.0)
+    } else if let Some(s) = token.strip_suffix('k') {
+        (s.trim(), 1_000.0)
+    } else if let Some(s) = token.strip_suffix("tỷ") {
+        (s.trim(), 1_000_000_000.0)
+    } else if let Some(s) = token.strip_suffix('b') {
+        (s.trim(), 1_000_000_000.0)
+    } else if let Some(s) = token.strip_suffix('t') {
+        (s.trim(), 1_000_000_000.0)
+    } else {
+        let digits: String = token.chars().filter(|c| c.is_ascii_digit()).collect();
+        return if digits.is_empty() {
+            None
+        } else {
+            digits.parse::<u64>().ok()
+        };
+    };
+    let normalized = num_part.replace(',', ".");
+    let value = normalized.parse::<f64>().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    Some((value * mult).round() as u64)
+}
+
+fn best_source_url(sources: Option<&Vec<serde_json::Value>>) -> String {
+    let Some(list) = sources else {
+        return String::new();
+    };
+    list.iter()
+        .rev()
+        .filter_map(|s| s.get("url").and_then(serde_json::Value::as_str))
+        .find(|u| u.len() <= 2048 && safe_artwork(u))
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn parse_lockup_video(obj: &serde_json::Value) -> Option<YtVideo> {
+    let content_type = obj
+        .get("contentType")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if content_type != "LOCKUP_CONTENT_TYPE_VIDEO" {
+        return None;
+    }
+    let id = obj
+        .get("contentId")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| valid_video_id(s))?
+        .to_owned();
+    let meta = obj.pointer("/metadata/lockupMetadataViewModel")?;
+    let title = meta
+        .pointer("/title/content")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if title.is_empty() {
+        return None;
+    }
+
+    let channel_id = meta
+        .pointer("/image/decoratedAvatarViewModel/rendererContext/commandContext/onTap/innertubeCommand/browseEndpoint/browseId")
+        .and_then(serde_json::Value::as_str)
+        .filter(|c| valid_channel_id(c))
+        .unwrap_or("")
+        .to_owned();
+    let channel_avatar = best_source_url(
+        meta.pointer("/image/decoratedAvatarViewModel/avatar/avatarViewModel/image/sources")
+            .and_then(serde_json::Value::as_array),
+    );
+
+    let mut channel_name = String::new();
+    let mut channel_verified = false;
+    let mut view_count: Option<u64> = None;
+    let mut published_text = String::new();
+    if let Some(rows) = meta
+        .pointer("/metadata/contentMetadataViewModel/metadataRows")
+        .and_then(serde_json::Value::as_array)
+    {
+        if let Some(first_row) = rows.first() {
+            if let Some(part) = first_row
+                .get("metadataParts")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|arr| arr.first())
+            {
+                if let Some(name) = part
+                    .pointer("/text/content")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    channel_name = name.trim().to_owned();
+                }
+                let attach_json = part.pointer("/text/attachmentRuns").map(|v| v.to_string()).unwrap_or_default();
+                if attach_json.contains("CHECK_CIRCLE") || attach_json.contains("AUDIO_BADGE") {
+                    channel_verified = true;
+                }
+            }
+        }
+        for row in rows.iter().skip(1) {
+            let Some(parts) = row
+                .get("metadataParts")
+                .and_then(serde_json::Value::as_array)
+            else {
+                continue;
+            };
+            for part in parts {
+                let Some(txt) = part
+                    .pointer("/text/content")
+                    .and_then(serde_json::Value::as_str)
+                else {
+                    continue;
+                };
+                let cleaned = txt.replace('\u{a0}', " ").trim().to_owned();
+                if cleaned.is_empty() {
+                    continue;
+                }
+                if view_count.is_none() {
+                    if let Some(v) = parse_short_views(&cleaned) {
+                        view_count = Some(v);
+                        continue;
+                    }
+                }
+                if published_text.is_empty()
+                    && (cleaned.contains("trước") || cleaned.contains("ago") || cleaned.contains('/'))
+                {
+                    published_text = cleaned;
+                }
+            }
+        }
+    }
+    if channel_name.is_empty() {
+        channel_name = "YouTube".to_owned();
+    }
+
+    let thumbnail = {
+        let found = best_source_url(
+            obj.pointer("/contentImage/thumbnailViewModel/image/sources")
+                .and_then(serde_json::Value::as_array),
+        );
+        if found.is_empty() {
+            format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")
+        } else {
+            found
+        }
+    };
+
+    let mut duration = 0u32;
+    let mut is_live = false;
+    if let Some(overlays) = obj
+        .pointer("/contentImage/thumbnailViewModel/overlays")
+        .and_then(serde_json::Value::as_array)
+    {
+        for ov in overlays {
+            if let Some(badges) = ov
+                .pointer("/thumbnailBottomOverlayViewModel/badges")
+                .and_then(serde_json::Value::as_array)
+            {
+                for b in badges {
+                    let Some(model) = b.get("thumbnailBadgeViewModel") else {
+                        continue;
+                    };
+                    let style = model
+                        .get("badgeStyle")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let text = model
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if style.contains("LIVE")
+                        || text.eq_ignore_ascii_case("LIVE")
+                        || text.eq_ignore_ascii_case("TRỰC TIẾP")
+                    {
+                        is_live = true;
+                    } else if duration == 0 {
+                        duration = parse_clock_duration(text);
+                    }
+                }
+            }
+        }
+    }
+    if !is_live && duration > 0 && duration <= 60 {
+        return None;
+    }
+
+    Some(YtVideo {
+        id,
+        title,
+        channel_id,
+        channel_name,
+        channel_avatar,
+        channel_verified,
+        thumbnail,
+        duration,
+        view_count,
+        published_at: None,
+        published_text,
+        is_live,
+    })
+}
+
+#[derive(Deserialize)]
+struct ChannelsAvatarResponse {
+    #[serde(default)]
+    items: Vec<ChannelAvatarItem>,
+}
+
+#[derive(Deserialize)]
+struct ChannelAvatarItem {
+    id: Option<String>,
+    snippet: Option<ChannelAvatarSnippet>,
+}
+
+#[derive(Deserialize)]
+struct ChannelAvatarSnippet {
+    thumbnails: Option<ChannelAvatarThumbs>,
+}
+
+#[derive(Deserialize)]
+struct ChannelAvatarThumbs {
+    medium: Option<PopularThumb>,
+    high: Option<PopularThumb>,
+    default: Option<PopularThumb>,
+}
 
 fn parse_iso8601_duration(raw: &str) -> u32 {
     let Some(rest) = raw.trim().strip_prefix("PT") else {
@@ -267,7 +545,7 @@ fn home_cache_key(subs: &[Subscription]) -> String {
     ids.truncate(16);
     let mut hasher = DefaultHasher::new();
     ids.hash(&mut hasher);
-    format!("yt:home:v2:vn:{:x}", hasher.finish())
+    format!("yt:home:v3:vn:{:x}", hasher.finish())
 }
 
 fn merge_home_videos(
@@ -505,6 +783,188 @@ impl YouTube {
         videos
     }
 
+    async fn fetch_channel_avatars(
+        &self,
+        access_token: &str,
+        channel_ids: &[String],
+    ) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        let mut unique: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        for id in channel_ids {
+            if valid_channel_id(id) && seen.insert(id.clone()) {
+                unique.push(id.clone());
+            }
+        }
+        for chunk in unique.chunks(50) {
+            let joined = chunk.join(",");
+            let resp = match self
+                .http
+                .get(CHANNELS_API_URL)
+                .timeout(Duration::from_secs(8))
+                .bearer_auth(access_token)
+                .query(&[
+                    ("part", "snippet"),
+                    ("id", joined.as_str()),
+                    ("maxResults", "50"),
+                ])
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => r,
+                _ => continue,
+            };
+            let Ok(body) = resp.json::<ChannelsAvatarResponse>().await else {
+                continue;
+            };
+            for item in body.items {
+                let Some(id) = item.id.filter(|c| valid_channel_id(c)) else {
+                    continue;
+                };
+                if let Some(url) = item
+                    .snippet
+                    .and_then(|s| s.thumbnails)
+                    .and_then(|t| t.medium.or(t.high).or(t.default))
+                    .map(|t| t.url)
+                    .filter(|u| u.len() <= 2048 && safe_artwork(u))
+                {
+                    out.insert(id, url);
+                }
+            }
+        }
+        out
+    }
+
+    async fn fetch_next_recommendations(&self, seed_id: &str) -> Vec<YtVideo> {
+        if !valid_video_id(seed_id) {
+            return Vec::new();
+        }
+        let body = serde_json::json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20260101.00.00",
+                    "hl": "vi",
+                    "gl": "VN"
+                }
+            },
+            "videoId": seed_id
+        });
+        let resp = match self
+            .http
+            .post(NEXT_API_URL)
+            .timeout(Duration::from_secs(8))
+            .header("Content-Type", "application/json")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            _ => return Vec::new(),
+        };
+        let Ok(json) = resp.json::<serde_json::Value>().await else {
+            return Vec::new();
+        };
+        let Some(results) = json
+            .pointer("/contents/twoColumnWatchNextResults/secondaryResults/secondaryResults/results")
+            .and_then(serde_json::Value::as_array)
+        else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        let mut videos = Vec::new();
+        for item in results {
+            if let Some(lockup) = item.get("lockupViewModel") {
+                if let Some(v) = parse_lockup_video(lockup) {
+                    if seen.insert(v.id.clone()) {
+                        videos.push(v);
+                    }
+                }
+            } else if let Some(cv) = item.get("compactVideoRenderer") {
+                let Some(id) = cv
+                    .get("videoId")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| valid_video_id(s))
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let title = cv
+                    .pointer("/title/simpleText")
+                    .or_else(|| cv.pointer("/title/runs/0/text"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                if title.is_empty() {
+                    continue;
+                }
+                let channel_name = cv
+                    .pointer("/longBylineText/runs/0/text")
+                    .or_else(|| cv.pointer("/shortBylineText/runs/0/text"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("YouTube")
+                    .trim()
+                    .to_owned();
+                let channel_id = cv
+                    .pointer("/longBylineText/runs/0/navigationEndpoint/browseEndpoint/browseId")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|c| valid_channel_id(c))
+                    .unwrap_or("")
+                    .to_owned();
+                let channel_avatar = best_source_url(
+                    cv.pointer("/channelThumbnail/thumbnails")
+                        .and_then(serde_json::Value::as_array),
+                );
+                let thumbnail = {
+                    let found = best_source_url(
+                        cv.pointer("/thumbnail/thumbnails")
+                            .and_then(serde_json::Value::as_array),
+                    );
+                    if found.is_empty() {
+                        format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")
+                    } else {
+                        found
+                    }
+                };
+                let duration = cv
+                    .pointer("/lengthText/simpleText")
+                    .and_then(serde_json::Value::as_str)
+                    .map(parse_clock_duration)
+                    .unwrap_or(0);
+                let view_count = cv
+                    .pointer("/viewCountText/simpleText")
+                    .or_else(|| cv.pointer("/shortViewCountText/simpleText"))
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(parse_short_views);
+                let published_text = cv
+                    .pointer("/publishedTimeText/simpleText")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                videos.push(YtVideo {
+                    id,
+                    title,
+                    channel_id,
+                    channel_name,
+                    channel_avatar,
+                    channel_verified: false,
+                    thumbnail,
+                    duration,
+                    view_count,
+                    published_at: None,
+                    published_text,
+                    is_live: false,
+                });
+            }
+        }
+        videos
+    }
+
     pub async fn home_feed(
         &self,
         store: &Store,
@@ -591,7 +1051,17 @@ impl YouTube {
                 let mut rec_set = tokio::task::JoinSet::new();
                 for seed_id in seed_ids {
                     let client = self.client.clone();
+                    let http = self.http.clone();
                     rec_set.spawn(async move {
+                        let tmp_yt = YouTube {
+                            client: client.clone(),
+                            http,
+                            gate: Mutex::new(std::time::Instant::now()),
+                        };
+                        let rich = tmp_yt.fetch_next_recommendations(&seed_id).await;
+                        if !rich.is_empty() {
+                            return rich;
+                        }
                         let q = client.query().lang(Language::Vi).country(Country::Vn);
                         tokio::time::timeout(Duration::from_secs(8), q.video_details(&seed_id))
                             .await
@@ -620,7 +1090,35 @@ impl YouTube {
             }
         }
 
-        let videos = merge_home_videos(recommended, popular.clone(), &excluded_ids);
+        let mut videos = merge_home_videos(recommended, popular.clone(), &excluded_ids);
+        // Backfill missing channel avatars from local subscriptions first, then official channels API.
+        let sub_avatars: HashMap<String, String> = subs
+            .iter()
+            .filter(|s| !s.avatar.is_empty() && safe_artwork(&s.avatar))
+            .map(|s| (s.channel_id.clone(), s.avatar.clone()))
+            .collect();
+        let mut missing_channel_ids = Vec::new();
+        for v in &mut videos {
+            if v.channel_avatar.is_empty() && !v.channel_id.is_empty() {
+                if let Some(av) = sub_avatars.get(&v.channel_id) {
+                    v.channel_avatar = av.clone();
+                } else {
+                    missing_channel_ids.push(v.channel_id.clone());
+                }
+            }
+        }
+        if let Some(tok) = access_token {
+            if !missing_channel_ids.is_empty() {
+                let fetched_avatars = self.fetch_channel_avatars(tok, &missing_channel_ids).await;
+                for v in &mut videos {
+                    if v.channel_avatar.is_empty() {
+                        if let Some(av) = fetched_avatars.get(&v.channel_id) {
+                            v.channel_avatar = av.clone();
+                        }
+                    }
+                }
+            }
+        }
         if videos.is_empty() {
             if let Some((mut cached, _)) = cache.filter(|(c, _)| !c.videos.is_empty()) {
                 cached.source = CacheSource::StaleCache;
@@ -998,10 +1496,23 @@ impl YouTube {
                             position: c.position,
                         })
                         .collect(),
-                    recommended: map_videos(details.recommended.items)
-                        .into_iter()
-                        .take(18)
-                        .collect(),
+                    recommended: {
+                        let mut recs: Vec<YtVideo> = map_videos(details.recommended.items)
+                            .into_iter()
+                            .take(18)
+                            .collect();
+                        let missing_meta = recs
+                            .iter()
+                            .filter(|v| v.channel_avatar.is_empty() || v.channel_name == "YouTube")
+                            .count();
+                        if recs.is_empty() || missing_meta * 2 >= recs.len() {
+                            let rich = self.fetch_next_recommendations(vid).await;
+                            if !rich.is_empty() {
+                                recs = rich.into_iter().take(18).collect();
+                            }
+                        }
+                        recs
+                    },
                     source: CacheSource::Live,
                 };
                 store.cache_put_raw(
@@ -1216,5 +1727,93 @@ mod tests {
             ids,
             vec!["rec00000001", "rec00000002", "pop00000001", "rec00000004", "pop00000002"]
         );
+    }
+
+    #[test]
+    fn parses_clock_durations_and_short_views() {
+        assert_eq!(parse_clock_duration("1:04:53"), 3893);
+        assert_eq!(parse_clock_duration("49:58"), 2998);
+        assert_eq!(parse_clock_duration("0:45"), 45);
+        assert_eq!(parse_clock_duration(""), 0);
+        assert_eq!(parse_clock_duration("LIVE"), 0);
+
+        assert_eq!(parse_short_views("1,6\u{a0}Tr"), Some(1_600_000));
+        assert_eq!(parse_short_views("87\u{a0}N"), Some(87_000));
+        assert_eq!(parse_short_views("2.3M views"), Some(2_300_000));
+        assert_eq!(parse_short_views("500K"), Some(500_000));
+        assert_eq!(parse_short_views("1 ngày trước"), None);
+    }
+
+    #[test]
+    fn parses_next_lockup_view_model_with_avatar_and_channel() {
+        let obj = serde_json::json!({
+            "contentId": "yWbtYiYU0og",
+            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "contentImage": {
+                "thumbnailViewModel": {
+                    "image": {
+                        "sources": [
+                            { "url": "https://i.ytimg.com/vi/yWbtYiYU0og/hqdefault.jpg" }
+                        ]
+                    },
+                    "overlays": [{
+                        "thumbnailBottomOverlayViewModel": {
+                            "badges": [{
+                                "thumbnailBadgeViewModel": {
+                                    "text": "1:04:53",
+                                    "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT"
+                                }
+                            }]
+                        }
+                    }]
+                }
+            },
+            "metadata": {
+                "lockupMetadataViewModel": {
+                    "title": { "content": "Người Cuối Cùng Rời Khỏi Hồ Bơi" },
+                    "image": {
+                        "decoratedAvatarViewModel": {
+                            "avatar": {
+                                "avatarViewModel": {
+                                    "image": {
+                                        "sources": [
+                                            { "url": "https://yt3.ggpht.com/abc=s68" }
+                                        ]
+                                    }
+                                }
+                            },
+                            "rendererContext": {
+                                "commandContext": {
+                                    "onTap": {
+                                        "innertubeCommand": {
+                                            "browseEndpoint": { "browseId": "UConnM5zwOP9vG_LPTYbRsAg" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "metadata": {
+                        "contentMetadataViewModel": {
+                            "metadataRows": [
+                                { "metadataParts": [{ "text": { "content": "Lâm Vlog" } }] },
+                                { "metadataParts": [
+                                    { "text": { "content": "1,6\u{a0}Tr" } },
+                                    { "text": { "content": "1 ngày trước" } }
+                                ]}
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let v = parse_lockup_video(&obj).expect("should parse lockup video");
+        assert_eq!(v.id, "yWbtYiYU0og");
+        assert_eq!(v.channel_id, "UConnM5zwOP9vG_LPTYbRsAg");
+        assert_eq!(v.channel_name, "Lâm Vlog");
+        assert_eq!(v.channel_avatar, "https://yt3.ggpht.com/abc=s68");
+        assert_eq!(v.duration, 3893);
+        assert_eq!(v.view_count, Some(1_600_000));
+        assert_eq!(v.published_text, "1 ngày trước");
     }
 }

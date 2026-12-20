@@ -372,7 +372,7 @@ async fn fetch_watch_visitor_data(http: &Client, vid: &str) -> Option<String> {
         Duration::from_secs(10),
         http.get(&url)
             .header("User-Agent", DEFAULT_UA)
-            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Accept-Language", "vi-VN,vi;q=0.9,en-US;q=0.8")
             .send(),
     )
     .await
@@ -484,6 +484,37 @@ fn parse_visionos_captions(json: &Value) -> Vec<(String, String, String)> {
         .collect()
 }
 
+fn audio_track_priority(fmt: &Value) -> u64 {
+    let Some(track) = fmt.get("audioTrack") else {
+        return 100;
+    };
+    let is_auto_dub = track
+        .get("isAutoDubbed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_default = track
+        .get("audioIsDefault")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let id = track.get("id").and_then(Value::as_str).unwrap_or("");
+    let name = track
+        .get("displayName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+    let is_original = !is_auto_dub
+        && (id.ends_with(".4") || name.contains("original") || name.contains("gốc"));
+    if is_original {
+        300
+    } else if is_default && !is_auto_dub {
+        250
+    } else if !is_auto_dub {
+        150
+    } else {
+        10
+    }
+}
+
 fn build_visionos_dash_mpd(
     port: u16,
     vid: &str,
@@ -496,6 +527,7 @@ fn build_visionos_dash_mpd(
         url: String,
         codecs: String,
         bitrate: u64,
+        audio_prio: u64,
         width: u64,
         height: u64,
         fps: u64,
@@ -559,6 +591,7 @@ fn build_visionos_dash_mpd(
                     },
                 ),
                 bitrate: bitrate.max(100_000),
+                audio_prio: 0,
                 width: fmt.get("width").and_then(json_u64).unwrap_or(0),
                 height,
                 fps: fmt.get("fps").and_then(json_u64).unwrap_or(30).max(24),
@@ -585,6 +618,7 @@ fn build_visionos_dash_mpd(
                     },
                 ),
                 bitrate: bitrate.max(48_000),
+                audio_prio: audio_track_priority(fmt),
                 width: 0,
                 height: 0,
                 fps: 0,
@@ -604,6 +638,15 @@ fn build_visionos_dash_mpd(
     if mp4_videos.is_empty() && webm_videos.is_empty() {
         return None;
     }
+    let filter_best_audio = |mut list: Vec<DashFmt>| -> Vec<DashFmt> {
+        let Some(max_prio) = list.iter().map(|a| a.audio_prio).max() else {
+            return list;
+        };
+        list.retain(|a| a.audio_prio == max_prio);
+        list
+    };
+    mp4_audios = filter_best_audio(mp4_audios);
+    webm_audios = filter_best_audio(webm_audios);
     let (a_mime, a_list) = if !mp4_audios.is_empty() {
         ("audio/mp4", mp4_audios)
     } else if !webm_audios.is_empty() {
@@ -791,13 +834,14 @@ async fn resolve_via_visionos(
                     0
                 };
                 let itag_bonus = if itag == 140 { 100_000_000u64 } else { 0 };
+                let lang_bonus = audio_track_priority(fmt) * 10_000_000_000u64;
                 let mime = mime_raw
                     .split(';')
                     .next()
                     .unwrap_or("audio/mp4")
                     .trim()
                     .to_owned();
-                Some((fmt_bonus + itag_bonus + bitrate, url.to_owned(), mime))
+                Some((lang_bonus + fmt_bonus + itag_bonus + bitrate, url.to_owned(), mime))
             })
             .max_by_key(|(score, _, _)| *score);
 
@@ -1474,6 +1518,136 @@ fn looks_like_m3u8_response(target_url: &str, content_type: Option<&str>) -> boo
     url_path.ends_with(".m3u8")
 }
 
+fn extract_m3u8_attr<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{key}=");
+    let mut rest = line;
+    while let Some(pos) = rest.find(&needle) {
+        let boundary_ok = pos == 0
+            || matches!(
+                rest.as_bytes()[pos - 1],
+                b':' | b',' | b' ' | b'\t'
+            );
+        let after = &rest[pos + needle.len()..];
+        if boundary_ok {
+            if let Some(quoted) = after.strip_prefix('"') {
+                return quoted.split('"').next();
+            }
+            return Some(after.split(',').next().unwrap_or(after));
+        }
+        rest = after;
+    }
+    None
+}
+
+fn hls_audio_line_score(line: &str) -> u32 {
+    let content_id = extract_m3u8_attr(line, "YT-EXT-AUDIO-CONTENT-ID").unwrap_or("");
+    let name = extract_m3u8_attr(line, "NAME")
+        .unwrap_or("")
+        .to_lowercase();
+    let lang = extract_m3u8_attr(line, "LANGUAGE")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_auto_dub = name.contains("dubbed-auto") || content_id.ends_with(".10");
+    let is_dubbed = is_auto_dub || name.contains("dubbed");
+    let is_original = !is_dubbed
+        && (content_id.ends_with(".4") || name.contains("original") || name.contains("gốc"));
+    let mut score = 0u32;
+    if is_original {
+        score += 1000;
+    }
+    if !is_auto_dub {
+        score += 500;
+    }
+    if !is_dubbed {
+        score += 200;
+    }
+    if !is_dubbed && extract_m3u8_attr(line, "DEFAULT") == Some("YES") {
+        score += 100;
+    }
+    if lang == "vi" || lang.starts_with("vi-") {
+        score += 10;
+    }
+    score
+}
+
+fn set_m3u8_bool_attr(line: &str, key: &str, yes: bool) -> String {
+    let val = if yes { "YES" } else { "NO" };
+    let needle = format!("{key}=");
+    let mut offset = 0;
+    while let Some(rel) = line[offset..].find(&needle) {
+        let pos = offset + rel;
+        let boundary_ok = pos == 0
+            || matches!(
+                line.as_bytes()[pos - 1],
+                b':' | b',' | b' ' | b'\t'
+            );
+        if boundary_ok {
+            let val_start = pos + needle.len();
+            let val_end = line[val_start..]
+                .find(',')
+                .map(|e| val_start + e)
+                .unwrap_or(line.len());
+            let mut out = String::with_capacity(line.len() + 4);
+            out.push_str(&line[..val_start]);
+            out.push_str(val);
+            out.push_str(&line[val_end..]);
+            return out;
+        }
+        offset = pos + needle.len();
+    }
+    format!("{line},{key}={val}")
+}
+
+fn normalize_hls_audio_lines(raw: &str) -> Vec<String> {
+    let lines: Vec<String> = raw.lines().map(str::to_owned).collect();
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("#EXT-X-MEDIA:")
+            && extract_m3u8_attr(trimmed, "TYPE") == Some("AUDIO")
+        {
+            if let Some(group_id) = extract_m3u8_attr(trimmed, "GROUP-ID") {
+                groups.entry(group_id.to_owned()).or_default().push(idx);
+            }
+        }
+    }
+
+    let mut out = lines;
+    for indices in groups.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        let Some(&winner_slot) = indices
+            .iter()
+            .max_by_key(|&&i| hls_audio_line_score(out[i].trim()))
+        else {
+            continue;
+        };
+        let mut reordered: Vec<String> = Vec::with_capacity(indices.len());
+        let winner_line = set_m3u8_bool_attr(
+            &set_m3u8_bool_attr(out[winner_slot].trim(), "DEFAULT", true),
+            "AUTOSELECT",
+            true,
+        );
+        reordered.push(winner_line);
+        for &idx in indices {
+            if idx == winner_slot {
+                continue;
+            }
+            let other = set_m3u8_bool_attr(
+                &set_m3u8_bool_attr(out[idx].trim(), "DEFAULT", false),
+                "AUTOSELECT",
+                false,
+            );
+            reordered.push(other);
+        }
+        for (slot, updated) in indices.iter().zip(reordered.into_iter()) {
+            out[*slot] = updated;
+        }
+    }
+    out
+}
+
 async fn rewrite_m3u8(
     raw: &str,
     base_url: &str,
@@ -1492,9 +1666,10 @@ async fn rewrite_m3u8(
         }
     };
 
+    let normalized = normalize_hls_audio_lines(raw);
     let mut out = String::with_capacity(raw.len());
     let mut vault = state.tokens.lock().await;
-    for line in raw.lines() {
+    for line in &normalized {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             out.push('\n');
@@ -1984,5 +2159,64 @@ mod tests {
         assert!(!xml.contains("337"));
         assert_eq!(tracks.len(), 2);
         assert_eq!(probe, "https://rr1.googlevideo.com/a140");
+    }
+
+    #[test]
+    fn rewrites_hls_master_to_prefer_original_audio_over_auto_dub() {
+        let manifest = r#"#EXTM3U
+#EXT-X-MEDIA:URI="https://example.com/en.m3u8",TYPE=AUDIO,GROUP-ID="234",LANGUAGE="en-US",NAME="American English - dubbed-auto",YT-EXT-AUDIO-CONTENT-ID="en-US.10",DEFAULT=NO,AUTOSELECT=YES
+#EXT-X-MEDIA:URI="https://example.com/vi.m3u8",TYPE=AUDIO,GROUP-ID="234",LANGUAGE="vi",NAME="Tiếng Việt - original",YT-EXT-AUDIO-CONTENT-ID="vi.4",DEFAULT=NO,AUTOSELECT=YES
+#EXT-X-STREAM-INF:BANDWIDTH=1000000,AUDIO="234"
+https://example.com/v.m3u8
+"#;
+        let out = normalize_hls_audio_lines(manifest);
+        assert!(out[1].contains(r#"YT-EXT-AUDIO-CONTENT-ID="vi.4""#));
+        assert!(out[1].contains("DEFAULT=YES"));
+        assert!(out[1].contains("AUTOSELECT=YES"));
+        assert!(out[2].contains(r#"YT-EXT-AUDIO-CONTENT-ID="en-US.10""#));
+        assert!(out[2].contains("DEFAULT=NO"));
+        assert!(out[2].contains("AUTOSELECT=NO"));
+    }
+
+    #[test]
+    fn visionos_dash_prefers_original_audio_over_auto_dub() {
+        let adaptive = vec![
+            serde_json::json!({
+                "itag": 137,
+                "url": "https://rr1.googlevideo.com/v1080",
+                "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                "bitrate": 2_400_000,
+                "width": 1920,
+                "height": 1080,
+                "fps": 30,
+                "initRange": { "start": "0", "end": "740" },
+                "indexRange": { "start": "741", "end": "1400" }
+            }),
+            serde_json::json!({
+                "itag": 140,
+                "url": "https://rr1.googlevideo.com/a_en_dub",
+                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                "bitrate": 192_000,
+                "audioTrack": { "displayName": "English", "id": "en-US.10", "audioIsDefault": false, "isAutoDubbed": true },
+                "initRange": { "start": "0", "end": "630" },
+                "indexRange": { "start": "631", "end": "980" }
+            }),
+            serde_json::json!({
+                "itag": 141,
+                "url": "https://rr1.googlevideo.com/a_vi_orig",
+                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                "bitrate": 128_000,
+                "audioTrack": { "displayName": "Tiếng Việt gốc", "id": "vi.4", "audioIsDefault": true },
+                "initRange": { "start": "0", "end": "630" },
+                "indexRange": { "start": "631", "end": "980" }
+            })
+        ];
+        let (xml, tracks, probe) =
+            build_visionos_dash_mpd(49152, "UyUGlnNPa9U", 205, &adaptive, &visionos_headers())
+                .expect("should build mpd");
+        assert!(xml.contains("/141"));
+        assert!(!xml.contains("/140"));
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(probe, "https://rr1.googlevideo.com/a_vi_orig");
     }
 }

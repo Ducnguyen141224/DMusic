@@ -31,6 +31,9 @@ import {
   ThumbsUp,
   Tv,
   Users,
+  Volume1,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import {
@@ -1435,6 +1438,13 @@ function ShakaVideoPlayer({
   const hlsRef = useRef<{
     destroy: () => void;
     currentLevel: number;
+    audioTrack: number;
+    audioTracks: Array<{
+      id: number;
+      name?: string;
+      lang?: string;
+      default?: boolean;
+    }>;
   } | null>(null);
   const shakaRef = useRef<{
     destroy: () => Promise<void>;
@@ -1488,6 +1498,20 @@ function ShakaVideoPlayer({
   const [selectedQuality, setSelectedQuality] = useState<number | "auto">(
     "auto",
   );
+  const [audioTracks, setAudioTracks] = useState<
+    Array<{ id: number; label: string }>
+  >([]);
+  const [selectedAudioTrack, setSelectedAudioTrack] = useState<number>(0);
+  const [volume, setVolume] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem("dmusic-yt-volume");
+      const n = raw !== null ? Number(raw) : 1;
+      return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 1;
+    } catch {
+      return 1;
+    }
+  });
+  const [muted, setMuted] = useState(false);
   const [speed, setSpeed] = useState(1);
   speedRef.current = speed;
   const [captionsOn, setCaptionsOn] = useState(false);
@@ -1704,8 +1728,45 @@ function ShakaVideoPlayer({
           el.currentTime = Math.min(el.duration || duration || 0, el.currentTime + 10);
           setControlsVisible(true);
         }
-      } else if (e.key.toLowerCase() === "m" && el) {
-        el.muted = !el.muted;
+      } else if (e.key.toLowerCase() === "m") {
+        setMuted((prev) => {
+          const next = !prev;
+          if (el) el.muted = next;
+          showZoomToast(next ? "Đã tắt tiếng" : "Đã bật tiếng");
+          return next;
+        });
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setVolume((v) => {
+          const next = Math.min(1, Number((v + 0.05).toFixed(2)));
+          try {
+            localStorage.setItem("dmusic-yt-volume", String(next));
+          } catch {
+            // ignore
+          }
+          setMuted(false);
+          if (el) {
+            el.volume = next;
+            el.muted = false;
+          }
+          showZoomToast(`Âm lượng ${Math.round(next * 100)}%`);
+          return next;
+        });
+        setControlsVisible(true);
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setVolume((v) => {
+          const next = Math.max(0, Number((v - 0.05).toFixed(2)));
+          try {
+            localStorage.setItem("dmusic-yt-volume", String(next));
+          } catch {
+            // ignore
+          }
+          if (el) el.volume = next;
+          showZoomToast(`Âm lượng ${Math.round(next * 100)}%`);
+          return next;
+        });
+        setControlsVisible(true);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -1720,6 +1781,8 @@ function ShakaVideoPlayer({
     setPlayback(null);
     setQualities([]);
     setSelectedQuality("auto");
+    setAudioTracks([]);
+    setSelectedAudioTrack(0);
     setSegments([]);
     setMenuOpen(false);
     setMoreOpen(false);
@@ -1802,6 +1865,44 @@ function ShakaVideoPlayer({
           let recoveredMedia = false;
           let retriedNetwork = false;
 
+          const syncHlsAudioTracks = () => {
+            if (cancelled) return;
+            const list = (hls.audioTracks ?? []).map((t, idx) => {
+              const name = (t.name || t.lang || `Âm thanh ${idx + 1}`).trim();
+              return { id: idx, label: name, raw: t };
+            });
+            if (!list.length) {
+              setAudioTracks([]);
+              return;
+            }
+            const scoreTrack = (t: { name?: string; lang?: string; default?: boolean }) => {
+              const n = (t.name || "").toLowerCase();
+              const l = (t.lang || "").toLowerCase();
+              const autoDub = n.includes("dubbed-auto");
+              const dubbed = autoDub || n.includes("dubbed");
+              const orig = !dubbed && (n.includes("original") || n.includes("gốc"));
+              return (
+                (orig ? 1000 : 0) +
+                (!autoDub ? 500 : 0) +
+                (!dubbed ? 200 : 0) +
+                (!dubbed && t.default ? 100 : 0) +
+                (l === "vi" || l.startsWith("vi-") ? 10 : 0)
+              );
+            };
+            const cur = list[hls.audioTrack];
+            const best = list.reduce((a, b) =>
+              scoreTrack(b.raw) > scoreTrack(a.raw) ? b : a,
+            );
+            if (!cur || scoreTrack(best.raw) > scoreTrack(cur.raw)) {
+              hls.audioTrack = best.id;
+              setSelectedAudioTrack(best.id);
+            } else {
+              setSelectedAudioTrack(cur.id);
+            }
+            setAudioTracks(list.map(({ id, label }) => ({ id, label })));
+          };
+
+          hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, syncHlsAudioTracks);
           hls.on(Hls.Events.MANIFEST_PARSED, (_ev, data) => {
             if (cancelled) return;
             const byHeight = new Map<
@@ -1823,6 +1924,7 @@ function ShakaVideoPlayer({
             setQualities(
               [...byHeight.values()].sort((a, b) => b.height - a.height),
             );
+            syncHlsAudioTracks();
             el.playbackRate = speedRef.current;
             void el.play().catch(() => {});
           });
@@ -1943,6 +2045,13 @@ function ShakaVideoPlayer({
       videoRef.current.playbackRate = speed;
     }
   }, [speed]);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    el.volume = volume;
+    el.muted = muted;
+  }, [volume, muted, playback]);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -2214,6 +2323,11 @@ function ShakaVideoPlayer({
               setBuffering(false);
             }}
             onPause={() => setPlaying(false)}
+            onVolumeChange={(e) => {
+              const el = e.currentTarget;
+              setMuted(el.muted);
+              setVolume(el.volume);
+            }}
             onWaiting={() => setBuffering(true)}
             onPlaying={() => setBuffering(false)}
             onCanPlay={() => setBuffering(false)}
@@ -2444,14 +2558,74 @@ function ShakaVideoPlayer({
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  className="yt-ov-fs-btn yt-ctrl-interactive"
-                  aria-label={isFullscreen ? "Thoát toàn màn hình" : "Toàn màn hình"}
-                  onClick={() => applyFullscreen(!isFullscreen, true)}
-                >
-                  {isFullscreen ? <Minimize2 size={18} /> : <Maximize2 size={18} />}
-                </button>
+                <div className="yt-ov-bottom-right">
+                  <div
+                    className="yt-volume-group yt-ctrl-interactive"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      className="yt-volume-btn"
+                      aria-label={muted || volume === 0 ? "Bật tiếng" : "Tắt tiếng"}
+                      onClick={() => {
+                        setMuted((prev) => {
+                          const next = !prev;
+                          if (videoRef.current) videoRef.current.muted = next;
+                          if (!next && volume === 0) {
+                            setVolume(0.8);
+                            if (videoRef.current) videoRef.current.volume = 0.8;
+                            try {
+                              localStorage.setItem("dmusic-yt-volume", "0.8");
+                            } catch {
+                              // ignore
+                            }
+                          }
+                          return next;
+                        });
+                      }}
+                    >
+                      {muted || volume === 0 ? (
+                        <VolumeX size={18} />
+                      ) : volume < 0.5 ? (
+                        <Volume1 size={18} />
+                      ) : (
+                        <Volume2 size={18} />
+                      )}
+                    </button>
+                    <input
+                      type="range"
+                      className="yt-volume-slider"
+                      aria-label="Âm lượng video"
+                      min={0}
+                      max={1}
+                      step={0.02}
+                      value={muted ? 0 : volume}
+                      onChange={(e) => {
+                        const next = Number(e.target.value);
+                        setVolume(next);
+                        setMuted(next === 0);
+                        if (videoRef.current) {
+                          videoRef.current.volume = next;
+                          videoRef.current.muted = next === 0;
+                        }
+                        try {
+                          localStorage.setItem("dmusic-yt-volume", String(next));
+                        } catch {
+                          // ignore
+                        }
+                      }}
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    className="yt-ov-fs-btn yt-ctrl-interactive"
+                    aria-label={isFullscreen ? "Thoát toàn màn hình" : "Toàn màn hình"}
+                    onClick={() => applyFullscreen(!isFullscreen, true)}
+                  >
+                    {isFullscreen ? <Minimize2 size={18} /> : <Maximize2 size={18} />}
+                  </button>
+                </div>
               </div>
 
               {/* Custom YouTube Crimson Scrubber */}
@@ -2650,6 +2824,28 @@ function ShakaVideoPlayer({
                     ))}
                   </select>
                 </label>
+                {audioTracks.length > 1 && (
+                  <label>
+                    <span>Âm thanh</span>
+                    <select
+                      aria-label="Ngôn ngữ âm thanh"
+                      value={String(selectedAudioTrack)}
+                      onChange={(e) => {
+                        const idx = Number(e.target.value);
+                        setSelectedAudioTrack(idx);
+                        if (hlsRef.current) {
+                          hlsRef.current.audioTrack = idx;
+                        }
+                      }}
+                    >
+                      {audioTracks.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
                 {playback && playback.subtitles.length > 0 && (
                   <label>
                     <span>Phụ đề</span>

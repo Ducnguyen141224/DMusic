@@ -2532,13 +2532,80 @@ html.yt-is-fullscreen .yt-watch-sidebar {
   border-bottom-left-radius: 50%;
 }
 
+.yt-ov-bottom-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.yt-volume-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 8px 0 6px;
+  border-radius: 999px;
+  background: rgba(18, 18, 22, 0.56);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+.yt-volume-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  color: #fff;
+  flex-shrink: 0;
+}
+.yt-volume-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+.yt-volume-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 72px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.28);
+  outline: none;
+  cursor: pointer;
+}
+.yt-volume-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+.yt-volume-slider::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border: 0;
+  border-radius: 50%;
+  background: #fff;
+}
+@media (max-width: 520px), (pointer: coarse) {
+  .yt-volume-group {
+    padding: 0 4px;
+    gap: 0;
+  }
+  .yt-volume-slider {
+    display: none;
+  }
+}
+
 /* In-Player Settings Sheet */
 .yt-player-menu {
   position: absolute;
   top: 56px;
   right: 16px;
   z-index: 16;
-  width: min(250px, calc(100% - 32px));
+  width: min(276px, calc(100% - 28px));
   padding: 12px 14px;
   border-radius: 16px;
   background: rgba(14, 15, 22, 0.94);
@@ -2549,6 +2616,7 @@ html.yt-is-fullscreen .yt-watch-sidebar {
   flex-direction: column;
   gap: 10px;
   font-size: 13px;
+  overflow: hidden;
   box-shadow: 0 18px 40px rgba(0, 0, 0, 0.6);
 }
 .yt-menu-head {
@@ -2562,10 +2630,20 @@ html.yt-is-fullscreen .yt-watch-sidebar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
+  min-width: 0;
   color: #e4e7f2;
 }
+.yt-player-menu label > span {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
 .yt-player-menu select {
+  min-width: 0;
+  max-width: 156px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   background: rgba(255, 255, 255, 0.12);
   color: #fff;
   border: 1px solid rgba(255, 255, 255, 0.2);
