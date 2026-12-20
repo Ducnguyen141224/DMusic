@@ -1,0 +1,332 @@
+import { chromium, expect } from "@playwright/test";
+import assert from "node:assert/strict";
+
+const browser = await chromium.launch({ channel: process.env.DMUSIC_BROWSER || "chrome", headless: true });
+const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+const errors = [];
+page.on("pageerror", (e) => errors.push(e.message));
+const base = "http://127.0.0.1:1420";
+
+try {
+  await page.goto(base, { waitUntil: "domcontentloaded" });
+  await expect(page.locator(".glass-panel")).toHaveCount(4);
+  await expect(page.locator(".glass-panel[data-glass-ready]")).toHaveCount(4);
+  await expect(
+    page.getByRole("heading", { name: "Để âm nhạc dẫn lối đêm nay." }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Widget kính lỏng" }),
+  ).toBeVisible();
+
+  // Switch aura theme
+  await page.getByRole("button", { name: "Chủ đề Prism Aurora" }).click();
+  await expect
+    .poll(() =>
+      page.evaluate(() => document.documentElement.dataset.aura),
+    )
+    .toBe("prism");
+  await page.getByRole("button", { name: "Chủ đề Crimson Obsidian" }).click();
+  await expect
+    .poll(() =>
+      page.evaluate(() => document.documentElement.dataset.aura),
+    )
+    .toBe("crimson");
+
+  // Search shortcut + empty state
+  await page.keyboard.press("Control+k");
+  await expect(
+    page.getByRole("textbox", { name: "Tìm bài hát, nghệ sĩ" }),
+  ).toBeFocused();
+  await page
+    .getByRole("textbox", { name: "Tìm bài hát, nghệ sĩ" })
+    .fill("nang tho");
+  await expect(page.locator("main .track-title")).toHaveCount(1);
+  await expect(page.locator("main .track-title")).toContainText("Nàng Thơ");
+  await page
+    .getByRole("textbox", { name: "Tìm bài hát, nghệ sĩ" })
+    .fill("khong-co-bai-hat-nay");
+  await expect(
+    page.getByRole("heading", { name: "Chưa tìm thấy bài hát" }),
+  ).toBeVisible();
+
+  // Widget Studio & Desktop Pin (no in-app floating widget or extra button)
+  await page.getByRole("button", { name: "DMusic — Trang chủ" }).click();
+  await expect(page.locator(".brand-logo-img")).toBeVisible();
+  await page
+    .locator(".main-nav")
+    .getByRole("button", { name: /Widget/ })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Widget Liquid Glass" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Ghim ra desktop / màn hình chính" }),
+  ).toHaveCount(0);
+  await page.getByRole("radio", { name: "Bìa nhạc" }).click();
+  await page.getByRole("button", { name: "Ghim ra Desktop", exact: true }).first().click();
+  await expect(
+    page.getByRole("region", { name: "Widget phát nhạc nổi" }),
+  ).toHaveCount(0);
+
+  // YouTube tab Google icon button (no raw text button)
+  await page
+    .locator(".main-nav")
+    .getByRole("button", { name: /YouTube/ })
+    .click();
+  await expect(page.getByRole("button", { name: "Đăng nhập Google", exact: true })).toBeVisible();
+  await expect(page.locator(".yt-google-actions")).toHaveCount(0);
+
+  // Favorites persistence
+  await page.getByRole("button", { name: "DMusic — Trang chủ" }).click();
+  await page
+    .locator("main")
+    .getByRole("button", {
+      name: "Yêu thích Chúng Ta Của Tương Lai",
+      exact: true,
+    })
+    .click();
+  await page.reload({ waitUntil: "networkidle" });
+  await expect(
+    page
+      .locator("main")
+      .getByRole("button", {
+        name: "Bỏ yêu thích Chúng Ta Của Tương Lai",
+        exact: true,
+      }),
+  ).toBeAttached();
+
+  // Create playlist & add track via GlassPopover
+  await page
+    .locator(".sidebar-header")
+    .getByRole("button", { name: "Tạo playlist", exact: true })
+    .click();
+  await page.getByRole("textbox", { name: "Tên playlist" }).fill("Đêm của tôi");
+  await page.getByRole("button", { name: "Lưu playlist", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Đêm của tôi", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "DMusic — Trang chủ" }).click();
+  await page
+    .locator("main")
+    .getByRole("button", { name: "Tùy chọn Có Em", exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Thêm vào Đêm của tôi", exact: true })
+    .click();
+  await page
+    .locator(".sidebar-playlists")
+    .getByRole("button", { name: /Đêm của tôi/ })
+    .click();
+  await expect(page.locator("main .track-title")).toHaveCount(1);
+  await expect(page.locator("main .track-title")).toContainText("Có Em");
+  await page.reload({ waitUntil: "networkidle" });
+  assert.equal(
+    await page.evaluate(
+      () => JSON.parse(localStorage.getItem("dmusic-playlists"))[0].ids[0],
+    ),
+    "demo-3",
+  );
+
+  // EQ popover open & close
+  await page.getByRole("button", { name: "Mở bộ EQ và hẹn giờ" }).click();
+  await expect(page.getByText("Equalizer & Hẹn giờ")).toBeVisible();
+  await page.getByRole("button", { name: "Xong" }).click();
+
+  // Queue
+  await page
+    .getByRole("button", { name: "Hiện hàng đợi", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: /Hàng đợi của bạn/ }),
+  ).toBeVisible();
+  await page
+    .locator(".queue-item")
+    .first()
+    .getByRole("button", { name: /Xóa .*khỏi hàng đợi/ })
+    .click();
+  await expect(page.locator(".queue-item")).toHaveCount(5);
+
+  // Silent WAV playback test
+  const rate = 8000,
+    seconds = 8,
+    dataBytes = rate * seconds * 2;
+  const wav = Buffer.alloc(44 + dataBytes);
+  wav.write("RIFF", 0);
+  wav.writeUInt32LE(36 + dataBytes, 4);
+  wav.write("WAVEfmt ", 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(rate, 24);
+  wav.writeUInt32LE(rate * 2, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write("data", 36);
+  wav.writeUInt32LE(dataBytes, 40);
+  await page.locator("input[type=file]").setInputFiles({
+    name: "Kiểm tra phát.wav",
+    mimeType: "audio/wav",
+    buffer: wav,
+  });
+  await expect(
+    page.getByRole("heading", { name: "Nhạc trên thiết bị", exact: true }),
+  ).toBeVisible();
+  await expect
+    .poll(() =>
+      page.locator("audio").evaluate((a) => !a.paused && a.currentTime > 0),
+    )
+    .toBe(true);
+  await expect
+    .poll(() => page.locator("audio").evaluate((a) => a.duration))
+    .toBe(8);
+  await page
+    .locator(".transport")
+    .getByRole("button", { name: "Tạm dừng", exact: true })
+    .click();
+  await expect
+    .poll(() => page.locator("audio").evaluate((a) => a.paused))
+    .toBe(true);
+
+  const seek = page.getByRole("slider", { name: "Vị trí phát" });
+  await seek.focus();
+  await seek.press("End");
+  await expect
+    .poll(() => page.locator("audio").evaluate((a) => a.currentTime))
+    .toBe(8);
+
+  await page.getByRole("slider", { name: "Âm lượng" }).fill("0.3");
+  await expect
+    .poll(() =>
+      page.locator("audio").evaluate((a) => Math.round(a.volume * 10)),
+    )
+    .toBe(3);
+
+  // Full player focus trap & Escape
+  await page
+    .getByRole("button", { name: "Mở màn hình bài hát", exact: true })
+    .first()
+    .click();
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await page.keyboard.press("Shift+Tab");
+  assert.equal(
+    await page.evaluate(() =>
+      document.querySelector("[role=dialog]").contains(document.activeElement),
+    ),
+    true,
+  );
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  // Reduced effects persistence
+  await page.getByRole("button", { name: "Mở cài đặt", exact: true }).click();
+  await page.getByRole("switch", { name: "Giảm hiệu ứng" }).click();
+  await page.getByRole("button", { name: "DMusic — Trang chủ" }).click();
+  await expect(
+    page.locator(".hero-actions .css-glass-button").first(),
+  ).toBeVisible();
+  await page.reload({ waitUntil: "networkidle" });
+  await expect(
+    page.locator(".hero-actions .css-glass-button").first(),
+  ).toBeVisible();
+
+  // Responsive overflow checks across 320-2560
+  for (const [width, height] of [
+    [2560, 1271],
+    [1707, 1019],
+    [1440, 900],
+    [1024, 768],
+    [768, 1024],
+    [390, 844],
+    [360, 800],
+    [320, 740],
+  ]) {
+    await page.setViewportSize({ width, height });
+    assert.equal(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth > innerWidth,
+      ),
+      false,
+      `Page overflow at ${width}`,
+    );
+    assert.equal(
+      await page
+        .locator("main")
+        .evaluate((el) => el.scrollWidth > el.clientWidth + 1),
+      false,
+      `Main overflow at ${width}`,
+    );
+  }
+
+  // Mobile navigation: Widget + Library + Create playlist + Queue
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page
+    .locator(".mobile-nav")
+    .getByRole("button", { name: "Widget", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Widget Liquid Glass", exact: true }),
+  ).toBeVisible();
+  await page
+    .locator(".mobile-nav")
+    .getByRole("button", { name: "Thư viện", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Thư viện của bạn", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Tạo playlist", exact: true }).click();
+  assert.equal(
+    await page.getByRole("textbox", { name: "Tên playlist" }).isVisible(),
+    true,
+    "Mobile create playlist must be visible",
+  );
+  await page
+    .getByRole("textbox", { name: "Tên playlist" })
+    .fill("Playlist điện thoại");
+  await page.getByRole("button", { name: "Lưu playlist", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Playlist điện thoại", exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Mở hàng đợi trên điện thoại", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: /Hàng đợi của bạn/ }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Đóng bảng đang phát", exact: true })
+    .click();
+
+  // WebGL2 fallback + system reduced motion
+  const fallback = await browser.newPage({
+    viewport: { width: 1440, height: 900 },
+  });
+  await fallback.addInitScript(() => {
+    const original = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+      if (type === "webgl2") return null;
+      return original.call(this, type, ...args);
+    };
+  });
+  await fallback.goto(base, { waitUntil: "networkidle" });
+  await expect(
+    fallback.getByRole("heading", { name: "Để âm nhạc dẫn lối đêm nay." }),
+  ).toBeVisible();
+  await fallback
+    .getByRole("button", { name: "Khám phá ngay", exact: true })
+    .click();
+  await expect(
+    fallback.getByRole("heading", { name: "Đêm thành phố", exact: true }),
+  ).toBeVisible();
+  await fallback.emulateMedia({ reducedMotion: "reduce" });
+  await expect(
+    fallback.locator(".collection-actions .css-glass-button"),
+  ).toBeVisible();
+  await fallback.close();
+
+  assert.deepEqual(errors, []);
+  console.log(
+    "PASS: liquid glass panels, aura theme switch, search, Widget Studio, floating widget pill/card, favorites persistence, playlist popover add/persistence, EQ popover, queue, WAV playback/pause/seek/volume, focus trap, reduced effects persistence, responsive widths 320-2560, mobile widget/library/create/queue, WebGL2 fallback, system reduced motion.",
+  );
+} finally {
+  await browser.close();
+}

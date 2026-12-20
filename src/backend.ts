@@ -1,0 +1,314 @@
+import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
+import { art, type Track } from "./data";
+
+export const native = isTauri();
+export const android = native && /Android/i.test(navigator.userAgent);
+export type GoogleProfile = { name: string; email: string; avatar: string };
+export type GoogleOAuthStatus = { configured: boolean; connected: boolean; platform: "desktop" | "android"; lastSyncedAt: number | null; profile?: GoogleProfile | null };
+export type HomeRecommendations = {
+  greeting: string;
+  subtitle: string;
+  shortcuts: Track[];
+  discover: Track[];
+  newReleases: Track[];
+  source: CatalogSource;
+};
+export type AppUpdateInfo = {
+  available: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  notes: string;
+  pubDate: string | null;
+  downloadUrl: string | null;
+  sha256: string | null;
+  platform: string;
+};
+export type AppUpdateProgress = {
+  stage: "downloading" | "installing";
+  downloaded: number;
+  total: number | null;
+  percent: number | null;
+  message: string;
+};
+export type AppUpdateInstallResult = {
+  status: "restarting" | "installer_launched" | "needs_permission" | "up_to_date";
+  message: string;
+};
+export type NativePlayerState = { id: string; title: string; artist: string; playing: boolean; position: number; duration: number; sleepRemaining: number; error: string };
+export type CatalogKind = "tracks" | "videos" | "albums" | "artists" | "playlists";
+export type LyricsResult = {
+  syncedLyrics: string;
+  plainLyrics: string;
+  source: string | null;
+};
+export type CatalogEntry = {
+  id: string;
+  title: string;
+  subtitle: string;
+  image: string;
+};
+export type CatalogSource = "live" | "cache" | "stale_cache";
+export type CatalogResults = {
+  tracks: Track[];
+  entries: CatalogEntry[];
+  nextCursor: string | null;
+  source: CatalogSource;
+};
+export type CatalogDetail = {
+  entry: CatalogEntry;
+  tracks: Track[];
+  source: CatalogSource;
+};
+export type AudiusResults = { tracks: Track[]; source: CatalogSource };
+export type Playlist = { id: string; name: string; ids: string[] };
+export type LibraryState = {
+  favorites: string[];
+  playlists: Playlist[];
+  tracks: Track[];
+};
+export type LibraryAction =
+  | { kind: "favorite"; id: string; enabled: boolean }
+  | { kind: "create"; name: string; tracks?: string[] }
+  | { kind: "rename"; id: string; name: string }
+  | { kind: "delete"; id: string }
+  | { kind: "add" | "remove"; playlist: string; track: string }
+  | { kind: "move"; playlist: string; track: string; offset: -1 | 1 };
+
+export type YtSearchKind = "videos" | "channels";
+
+export type YtVideo = {
+  id: string;
+  title: string;
+  channelId: string;
+  channelName: string;
+  channelAvatar: string;
+  channelVerified: boolean;
+  thumbnail: string;
+  duration: number;
+  viewCount: number | null;
+  publishedAt: number | null;
+  publishedText: string;
+  isLive: boolean;
+};
+
+export type YtChannel = {
+  id: string;
+  name: string;
+  handle: string | null;
+  avatar: string;
+  banner: string;
+  subscriberCount: number | null;
+  videoCount: number | null;
+  description: string;
+  verified: boolean;
+};
+
+export type YtFeedResult = {
+  videos: YtVideo[];
+  channels: YtChannel[];
+  source: CatalogSource;
+};
+
+export type YtChapter = {
+  name: string;
+  position: number;
+};
+
+export type YtWatchDetail = {
+  id: string;
+  title: string;
+  description: string;
+  channelId: string;
+  channelName: string;
+  channelAvatar: string;
+  channelSubscribers: number | null;
+  channelVerified: boolean;
+  viewCount: number;
+  likeCount: number | null;
+  publishedText: string;
+  isLive: boolean;
+  chapters: YtChapter[];
+  recommended: YtVideo[];
+  source: CatalogSource;
+};
+
+export type YtChannelPage = {
+  channel: YtChannel;
+  videos: YtVideo[];
+  source: CatalogSource;
+};
+
+export type Subscription = {
+  channelId: string;
+  name: string;
+  avatar: string;
+  handle: string;
+  subscribedAt: number;
+};
+
+export type SponsorSegment = {
+  start: number;
+  end: number;
+  category: string;
+};
+
+export type VideoSubtitle = {
+  lang: string;
+  label: string;
+  url: string;
+};
+
+export type VideoPlayback = {
+  kind: "hls" | "dash" | "direct";
+  url: string;
+  subtitles: VideoSubtitle[];
+};
+
+export type GoogleOAuthConfig = {
+  clientId: string;
+  clientSecret: string;
+};
+
+export const decorate = (track: Track): Track => ({
+  ...track,
+  image:
+    track.image ||
+    (online(track) || directAudius(track) ? art.placeholder : art.night),
+});
+export const online = (track: Track) =>
+  track.id.startsWith("ytm:") || track.id.startsWith("yt:");
+export const directAudius = (track: Track) => track.id.startsWith("audius:");
+export const persistentLocal = (track: Track) => track.id.startsWith("local:");
+export const resolvedTrack = (track: Track) =>
+  online(track) || directAudius(track) || persistentLocal(track);
+
+export const backend = {
+  library: () => invoke<LibraryState>("get_library"),
+  change: (action: LibraryAction) =>
+    invoke<LibraryState>("change_library", { action }),
+  search: (query: string, kind: CatalogKind, refresh = false) =>
+    invoke<CatalogResults>("search_catalog", { query, kind, refresh }),
+  audius: (query: string, refresh = false) =>
+    invoke<AudiusResults>("list_audius", { query, refresh }),
+  more: (cursor: string) => invoke<CatalogResults>("more_results", { cursor }),
+  detail: (id: string, kind: CatalogKind, refresh = false) =>
+    invoke<CatalogDetail>("catalog_detail", { id, kind, refresh }),
+  charts: (refresh = false) =>
+    invoke<CatalogResults>("catalog_charts", { refresh }),
+  radio: (
+    id: string,
+    opts?: { title?: string; artist?: string; excludeIds?: string[] },
+  ) =>
+    invoke<Track[]>("catalog_radio", {
+      id,
+      title: opts?.title ?? null,
+      artist: opts?.artist ?? null,
+      excludeIds: opts?.excludeIds ?? null,
+    }),
+  homeRecommendations: (localHour: number, refresh = false) =>
+    invoke<HomeRecommendations>("get_home_recommendations", {
+      localHour,
+      refresh,
+    }),
+  recordPlayEvent: (payload: {
+    track?: Track;
+    id: string;
+    listenedSec: number;
+    durationSec: number;
+    completed: boolean;
+    earlySkip: boolean;
+    hourBucket: number;
+  }) => invoke<void>("record_play_event", payload),
+  appVersion: () => invoke<string>("get_app_version"),
+  checkUpdate: () => invoke<AppUpdateInfo>("check_app_update"),
+  installUpdate: () => invoke<AppUpdateInstallResult>("install_app_update"),
+  widgetPinned: () => invoke<boolean>("widget_pinned"),
+  lyrics: (title: string, artist: string, duration: number, id: string) =>
+    invoke<LyricsResult>("get_lyrics", { title, artist, duration, id }),
+  provider: () => invoke<boolean>("get_provider_enabled"),
+  setProvider: (enabled: boolean) =>
+    invoke<void>("set_provider_enabled", { enabled }),
+  preferences: <T>() => invoke<T | null>("get_preferences"),
+  setPreferences: (preferences: object) =>
+    invoke<void>("set_preferences", { preferences }),
+  pick: () => invoke<Track[]>("pick_local_files"),
+  playback: async (id: string) => {
+    const decision = await invoke<
+      | { kind: "local"; path: string }
+      | { kind: "stream"; url: string }
+      | { kind: "external" | "unavailable" }
+    >("request_playback", { id });
+    if (decision.kind === "local") return convertFileSrc(decision.path);
+    if (decision.kind === "stream") return decision.url;
+    throw "media_unavailable";
+  },
+  open: (id: string) => invoke<void>("open_source", { id }),
+  record: (id: string) => invoke<void>("record_play", { id }),
+  history: () => invoke<string[]>("get_history"),
+  clearHistory: () => invoke<void>("clear_history"),
+  export: () => invoke<object>("export_library"),
+  import: (document: string) =>
+    invoke<LibraryState>("import_library", { document }),
+  ytTrending: (refresh = false) =>
+    invoke<YtFeedResult>("youtube_trending", { refresh }),
+  ytHome: (refresh = false) => invoke<YtFeedResult>("youtube_home", { refresh }),
+  googleStatus: () => invoke<GoogleOAuthStatus>("google_oauth_status"),
+  disconnectGoogle: () => invoke<void>("disconnect_google"),
+  pinWidget: () => invoke<boolean>("pin_system_widget"),
+  systemInsets: () => invoke<{ top: number; bottom: number }>("system_insets"),
+  openYouTube: (id: string, title: string, artist: string) => invoke<void>("open_youtube_player", { id, title, artist }),
+  player: (action: string, payload?: object) => invoke<NativePlayerState>("native_player", { action, payload }),
+  startPlayer: (tracks: Track[], id: string, update = false) => invoke<void>("start_native_playback", { tracks, id, update }),
+  saveBackup: () => invoke<boolean>("save_library_backup"),
+  ytSubscriptionsFeed: (refresh = false) =>
+    invoke<YtFeedResult>("youtube_subscriptions_feed", { refresh }),
+  ytSearch: (query: string, kind: YtSearchKind, refresh = false) =>
+    invoke<YtFeedResult>("youtube_search", { query, kind, refresh }),
+  ytChannel: (idOrUrl: string, refresh = false) =>
+    invoke<YtChannelPage>("youtube_channel", { idOrUrl, refresh }),
+  ytWatch: (id: string, refresh = false) =>
+    invoke<YtWatchDetail>("youtube_watch", { id, refresh }),
+  ytSponsorSegments: (id: string) =>
+    invoke<SponsorSegment[]>("youtube_sponsor_segments", { id }),
+  subscriptions: () => invoke<Subscription[]>("list_subscriptions"),
+  subscribe: (subscription: Subscription) =>
+    invoke<Subscription[]>("subscribe_channel", { subscription }),
+  unsubscribe: (channelId: string) =>
+    invoke<Subscription[]>("unsubscribe_channel", { channelId }),
+  importSubscriptionsCsv: (csv: string) =>
+    invoke<Subscription[]>("import_subscriptions_csv", { csv }),
+  videoPlayback: (id: string) =>
+    invoke<VideoPlayback>("request_video_playback", { id }),
+  googleOAuthConfig: () =>
+    invoke<GoogleOAuthConfig | null>("get_google_oauth_config"),
+  setGoogleOAuthConfig: (config: GoogleOAuthConfig) =>
+    invoke<void>("set_google_oauth_config", { config }),
+  syncGoogleSubscriptions: (config?: GoogleOAuthConfig, switchAccount = false) =>
+    invoke<Subscription[]>("sync_google_subscriptions", { config, switchAccount }),
+};
+
+const messages: Record<string, string> = {
+  auth_required: "Phiên Google đã hết hạn hoặc bị thu hồi. Hãy đăng nhập lại.",
+  auth_denied: "Chưa được cấp quyền Google. Hãy chọn tài khoản và cho phép đọc kênh đăng ký.",
+  o_auth_not_configured: "Chưa có cấu hình Google cho bản ứng dụng này.",
+  oauth_not_configured: "Chưa có cấu hình Google cho bản ứng dụng này.",
+  invalid_input: "Dữ liệu không hợp lệ hoặc vượt giới hạn cho phép.",
+  storage: "Không đọc hoặc lưu được dữ liệu DMusic.",
+  not_found: "Mục này không còn khả dụng. Hãy tải lại kết quả.",
+  provider_disabled: "Nguồn YouTube Music đang tắt trong Cài đặt.",
+  provider_unavailable:
+    "Chưa lấy được dữ liệu YouTube Music. Hãy kiểm tra mạng rồi thử lại.",
+  audius_unavailable: "Chưa kết nối được Audius. Kiểm tra mạng rồi thử lại.",
+  stream_unavailable: "Bài này hiện không còn mở phát công khai trên Audius.",
+  timeout: "YouTube Music không trả lời kịp. Hãy thử lại.",
+  rate_limited:
+    "Nguồn nhạc đang giới hạn yêu cầu. Hãy đợi một lát rồi thử lại.",
+  media_unavailable:
+    "Không mở được nguồn phát. Tệp có thể đã bị chuyển hoặc xóa.",
+};
+
+export function backendMessage(error: unknown) {
+  return typeof error === "string" && error in messages
+    ? messages[error]
+    : "Không thực hiện được thao tác. Hãy thử lại.";
+}

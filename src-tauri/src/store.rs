@@ -1,0 +1,820 @@
+use std::{
+    path::Path,
+    sync::{Mutex, MutexGuard},
+};
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+
+use crate::model::{
+    remote_track_id, safe_artwork, valid_channel_id, valid_id, valid_track_id, AppError,
+    Library, Playlist, Result, Subscription, Track,
+};
+
+pub struct Store(Mutex<Connection>);
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LibraryAction {
+    Favorite {
+        id: String,
+        enabled: bool,
+    },
+    Create {
+        name: String,
+        #[serde(default)]
+        tracks: Vec<String>,
+    },
+    Rename {
+        id: String,
+        name: String,
+    },
+    Delete {
+        id: String,
+    },
+    Add {
+        playlist: String,
+        track: String,
+    },
+    Remove {
+        playlist: String,
+        track: String,
+    },
+    Move {
+        playlist: String,
+        track: String,
+        offset: i32,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Backup {
+    version: u32,
+    #[serde(flatten)]
+    library: Library,
+    #[serde(default)]
+    subscriptions: Vec<Subscription>,
+}
+
+fn track_row(row: &Row<'_>) -> rusqlite::Result<Track> {
+    Ok(Track {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        artist: row.get(2)?,
+        image: row.get(3)?,
+        duration: row.get(4)?,
+        album: row.get(5)?,
+    })
+}
+
+fn save_track(db: &Connection, track: &Track) -> Result<()> {
+    db.execute(
+        "INSERT INTO tracks(id,title,artist,image,duration,album) VALUES(?1,?2,?3,?4,?5,?6)
+      ON CONFLICT(id) DO UPDATE SET title=excluded.title, artist=excluded.artist,
+      image=excluded.image,duration=excluded.duration,album=excluded.album",
+        params![
+            track.id,
+            track.title,
+            track.artist,
+            track.image,
+            track.duration,
+            track.album
+        ],
+    )?;
+    Ok(())
+}
+
+fn snapshot(db: &Connection) -> Result<Library> {
+    let mut favorites =
+        db.prepare("SELECT track_id FROM favorites ORDER BY created_at DESC, rowid DESC")?;
+    let favorites = favorites
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut rows = db.prepare("SELECT id, name FROM playlists ORDER BY rowid")?;
+    let mut entries =
+        db.prepare("SELECT track_id FROM playlist_tracks WHERE playlist_id=?1 ORDER BY position")?;
+    let mut playlists = Vec::new();
+    for item in rows.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })? {
+        let (id, name) = item?;
+        let ids = entries
+            .query_map([&id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        playlists.push(Playlist { id, name, ids });
+    }
+    let mut tracks = db.prepare("SELECT id,title,artist,image,duration,album FROM tracks WHERE local_path IS NOT NULL OR id IN (SELECT track_id FROM favorites UNION SELECT track_id FROM playlist_tracks UNION SELECT track_id FROM history) ORDER BY rowid")?;
+    let tracks = tracks
+        .query_map([], track_row)?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Library {
+        favorites,
+        playlists,
+        tracks,
+    })
+}
+
+fn validate_name(name: &str) -> Result<&str> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
+        return Err(AppError::InvalidInput);
+    }
+    Ok(name)
+}
+
+fn check_track(db: &Connection, id: &str) -> Result<()> {
+    if !valid_track_id(id) {
+        return Err(AppError::InvalidInput);
+    }
+    if matches!(
+        id,
+        "demo-1" | "demo-2" | "demo-3" | "demo-4" | "demo-5" | "demo-6"
+    ) {
+        return Ok(());
+    }
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tracks WHERE id=?1)",
+        [id],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Err(AppError::NotFound);
+    }
+    Ok(())
+}
+
+fn append(db: &Connection, playlist: &str, track: &str) -> Result<()> {
+    db.execute("INSERT INTO playlist_tracks SELECT ?1, ?2, coalesce(max(position)+1,0) FROM playlist_tracks WHERE playlist_id=?1 ON CONFLICT(playlist_id,track_id) DO NOTHING", params![playlist,track])?;
+    Ok(())
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut db = Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_secs(3))?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        let version: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        match version {
+            0 => {
+                let tx = db.transaction()?;
+                tx.execute_batch(include_str!("../migrations/001.sql"))?;
+                tx.execute_batch(include_str!("../migrations/002.sql"))?;
+                tx.execute_batch(include_str!("../migrations/003.sql"))?;
+                tx.commit()?;
+            }
+            1 => {
+                let tx = db.transaction()?;
+                tx.execute_batch(include_str!("../migrations/002.sql"))?;
+                tx.execute_batch(include_str!("../migrations/003.sql"))?;
+                tx.commit()?;
+            }
+            2 => {
+                let tx = db.transaction()?;
+                tx.execute_batch(include_str!("../migrations/003.sql"))?;
+                tx.commit()?;
+            }
+            3 => {}
+            _ => return Err(AppError::Storage),
+        }
+        Ok(Self(Mutex::new(db)))
+    }
+
+    fn db(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.0.lock().map_err(|_| AppError::Storage)
+    }
+
+    pub fn library(&self) -> Result<Library> {
+        snapshot(&*self.db()?)
+    }
+
+    pub fn change(&self, action: LibraryAction) -> Result<Library> {
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        match action {
+            LibraryAction::Favorite { id, enabled } => {
+                check_track(&tx, &id)?;
+                if enabled {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO favorites(track_id) VALUES(?1)",
+                        [&id],
+                    )?;
+                } else {
+                    tx.execute("DELETE FROM favorites WHERE track_id=?1", [&id])?;
+                }
+            }
+            LibraryAction::Create { name, tracks } => {
+                if tracks.len() > 500 {
+                    return Err(AppError::InvalidInput);
+                }
+                let id = uuid::Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO playlists VALUES(?1,?2)",
+                    params![id, validate_name(&name)?],
+                )?;
+                for track in tracks {
+                    check_track(&tx, &track)?;
+                    append(&tx, &id, &track)?;
+                }
+            }
+            LibraryAction::Rename { id, name } => {
+                if tx.execute(
+                    "UPDATE playlists SET name=?2 WHERE id=?1",
+                    params![id, validate_name(&name)?],
+                )? == 0
+                {
+                    return Err(AppError::NotFound);
+                }
+            }
+            LibraryAction::Delete { id } => {
+                if tx.execute("DELETE FROM playlists WHERE id=?1", [id])? == 0 {
+                    return Err(AppError::NotFound);
+                }
+            }
+            LibraryAction::Add { playlist, track } => {
+                check_track(&tx, &track)?;
+                append(&tx, &playlist, &track)?;
+            }
+            LibraryAction::Remove { playlist, track } => {
+                tx.execute(
+                    "DELETE FROM playlist_tracks WHERE playlist_id=?1 AND track_id=?2",
+                    params![playlist, track],
+                )?;
+            }
+            LibraryAction::Move {
+                playlist,
+                track,
+                offset,
+            } => {
+                if !matches!(offset, -1 | 1) {
+                    return Err(AppError::InvalidInput);
+                }
+                let pos: i64 = tx
+                    .query_row(
+                        "SELECT position FROM playlist_tracks WHERE playlist_id=?1 AND track_id=?2",
+                        params![playlist, track],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .ok_or(AppError::NotFound)?;
+                let (order, compare) = if offset < 0 {
+                    ("DESC", "<")
+                } else {
+                    ("ASC", ">")
+                };
+                let neighbor: Option<(String,i64)> = tx.query_row(&format!("SELECT track_id,position FROM playlist_tracks WHERE playlist_id=?1 AND position {compare} ?2 ORDER BY position {order} LIMIT 1"),params![playlist,pos],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
+                if let Some((other, other_pos)) = neighbor {
+                    tx.execute(
+                        "DELETE FROM playlist_tracks WHERE playlist_id=?1 AND track_id=?2",
+                        params![playlist, track],
+                    )?;
+                    tx.execute("UPDATE playlist_tracks SET position=?3 WHERE playlist_id=?1 AND track_id=?2",params![playlist,other,pos])?;
+                    tx.execute(
+                        "INSERT INTO playlist_tracks VALUES(?1,?2,?3)",
+                        params![playlist, track, other_pos],
+                    )?;
+                }
+            }
+        }
+        let state = snapshot(&tx)?;
+        tx.commit()?;
+        Ok(state)
+    }
+
+    pub fn cache_get(&self, key: &str) -> Result<Option<(String, bool)>> {
+        Ok(self.db()?.query_row("SELECT payload, saved_at >= unixepoch()-600 FROM search_cache WHERE key=?1 AND saved_at >= unixepoch()-604800", [key], |row| Ok((row.get(0)?,row.get(1)?))).optional()?)
+    }
+
+    pub fn cache_put(&self, key: &str, payload: &str, tracks: &[Track]) -> Result<()> {
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        for track in tracks {
+            save_track(&tx, track)?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO search_cache VALUES(?1,?2,unixepoch())",
+            params![key, payload],
+        )?;
+        tx.execute("DELETE FROM search_cache WHERE key IN (SELECT key FROM search_cache ORDER BY saved_at DESC, rowid DESC LIMIT -1 OFFSET 120)", [])?;
+        tx.execute("DELETE FROM tracks WHERE rowid IN (SELECT rowid FROM tracks WHERE id LIKE 'ytm:%' OR id LIKE 'yt:%' OR id LIKE 'audius:%' ORDER BY rowid DESC LIMIT -1 OFFSET 12000) AND NOT EXISTS(SELECT 1 FROM favorites WHERE track_id=tracks.id) AND NOT EXISTS(SELECT 1 FROM playlist_tracks WHERE track_id=tracks.id) AND NOT EXISTS(SELECT 1 FROM history WHERE track_id=tracks.id) AND NOT EXISTS(SELECT 1 FROM play_events WHERE track_id=tracks.id)", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn cache_put_raw(&self, key: &str, payload: &str) -> Result<()> {
+        self.cache_put(key, payload, &[])
+    }
+
+    pub fn list_subscriptions(&self) -> Result<Vec<Subscription>> {
+        let db = self.db()?;
+        let mut stmt = db.prepare(
+            "SELECT channel_id, name, avatar, handle, subscribed_at FROM subscriptions ORDER BY subscribed_at DESC, name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(Subscription {
+                    channel_id: row.get(0)?,
+                    name: row.get(1)?,
+                    avatar: row.get(2)?,
+                    handle: row.get(3)?,
+                    subscribed_at: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn subscribe(&self, sub: &Subscription) -> Result<Vec<Subscription>> {
+        if !valid_channel_id(&sub.channel_id) {
+            return Err(AppError::InvalidInput);
+        }
+        let name = validate_name(&sub.name)?;
+        let avatar = if !sub.avatar.is_empty() && sub.avatar.len() <= 2048 && safe_artwork(&sub.avatar)
+        {
+            sub.avatar.as_str()
+        } else {
+            ""
+        };
+        let handle = sub.handle.trim();
+        let handle = if handle.chars().count() <= 80 && !handle.chars().any(char::is_control) {
+            handle
+        } else {
+            ""
+        };
+        self.db()?.execute(
+            "INSERT INTO subscriptions(channel_id, name, avatar, handle) VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(channel_id) DO UPDATE SET
+               name = excluded.name,
+               avatar = CASE WHEN excluded.avatar != '' THEN excluded.avatar ELSE subscriptions.avatar END,
+               handle = CASE WHEN excluded.handle != '' THEN excluded.handle ELSE subscriptions.handle END",
+            params![sub.channel_id, name, avatar, handle],
+        )?;
+        self.list_subscriptions()
+    }
+
+    pub fn unsubscribe(&self, channel_id: &str) -> Result<Vec<Subscription>> {
+        if !valid_channel_id(channel_id) {
+            return Err(AppError::InvalidInput);
+        }
+        self.db()?.execute(
+            "DELETE FROM subscriptions WHERE channel_id=?1",
+            [channel_id],
+        )?;
+        self.list_subscriptions()
+    }
+
+    pub fn import_subscriptions(&self, subs: &[Subscription]) -> Result<Vec<Subscription>> {
+        if subs.len() > 2000 {
+            return Err(AppError::InvalidInput);
+        }
+        {
+            let mut db = self.db()?;
+            let tx = db.transaction()?;
+            for sub in subs {
+                if !valid_channel_id(&sub.channel_id) {
+                    continue;
+                }
+                let Ok(name) = validate_name(&sub.name) else {
+                    continue;
+                };
+                let avatar = if !sub.avatar.is_empty()
+                    && sub.avatar.len() <= 2048
+                    && safe_artwork(&sub.avatar)
+                {
+                    sub.avatar.as_str()
+                } else {
+                    ""
+                };
+                let handle = sub.handle.trim();
+                let handle = if handle.chars().count() <= 80 && !handle.chars().any(char::is_control)
+                {
+                    handle
+                } else {
+                    ""
+                };
+                tx.execute(
+                    "INSERT INTO subscriptions(channel_id, name, avatar, handle) VALUES(?1, ?2, ?3, ?4)
+                     ON CONFLICT(channel_id) DO UPDATE SET
+                       name = excluded.name,
+                       avatar = CASE WHEN excluded.avatar != '' THEN excluded.avatar ELSE subscriptions.avatar END,
+                       handle = CASE WHEN excluded.handle != '' THEN excluded.handle ELSE subscriptions.handle END",
+                    params![sub.channel_id, name, avatar, handle],
+                )?;
+            }
+            tx.commit()?;
+        }
+        self.list_subscriptions()
+    }
+
+    pub fn replace_google_subscriptions(&self, subs: &[Subscription]) -> Result<Vec<Subscription>> {
+        if subs.len() > 2000 { return Err(AppError::InvalidInput); }
+        {
+            let mut db = self.db()?;
+            let tx = db.transaction()?;
+            let previous: Option<String> = tx.query_row("SELECT value_json FROM settings WHERE key='google_subscription_ids'", [], |r| r.get(0)).optional()?;
+            let previous: Vec<String> = previous.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+            let incoming: std::collections::HashSet<_> = subs.iter().map(|s| s.channel_id.as_str()).collect();
+            for id in &previous {
+                if !incoming.contains(id.as_str()) { tx.execute("DELETE FROM subscriptions WHERE channel_id=?1", [id])?; }
+            }
+            let mut owned = Vec::new();
+            for sub in subs {
+                if !valid_channel_id(&sub.channel_id) || (!sub.avatar.is_empty() && !safe_artwork(&sub.avatar)) { return Err(AppError::InvalidInput); }
+                let name = validate_name(&sub.name)?;
+                let existed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM subscriptions WHERE channel_id=?1)", [&sub.channel_id], |r| r.get(0))?;
+                if !existed || previous.contains(&sub.channel_id) { owned.push(sub.channel_id.clone()); }
+                tx.execute("INSERT INTO subscriptions(channel_id,name,avatar,handle) VALUES(?1,?2,?3,'') ON CONFLICT(channel_id) DO UPDATE SET name=excluded.name,avatar=excluded.avatar", params![sub.channel_id,name,sub.avatar])?;
+            }
+            tx.execute("INSERT OR REPLACE INTO settings VALUES('google_subscription_ids',?1)", [serde_json::to_string(&owned).map_err(|_| AppError::Storage)?])?;
+            tx.commit()?;
+        }
+        self.list_subscriptions()
+    }
+
+    pub fn local_file(&self, id: &str) -> Result<String> {
+        self.db()?
+            .query_row(
+                "SELECT local_path FROM tracks WHERE id=?1 AND local_path IS NOT NULL",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(AppError::NotFound)
+    }
+
+    pub fn register_local(&self, path: &str, title: &str) -> Result<Track> {
+        let db = self.db()?;
+        let id = format!("local:{}", uuid::Uuid::new_v4());
+        db.execute("INSERT INTO tracks VALUES(?1,?2,'Nhạc trên thiết bị','',0,'Tệp cục bộ',?3) ON CONFLICT(local_path) DO NOTHING",params![id,title,path])?;
+        Ok(db.query_row(
+            "SELECT id,title,artist,image,duration,album FROM tracks WHERE local_path=?1",
+            [path],
+            track_row,
+        )?)
+    }
+
+    pub fn setting(&self, key: &str) -> Result<Option<serde_json::Value>> {
+        let value: Option<String> = self
+            .db()?
+            .query_row(
+                "SELECT value_json FROM settings WHERE key=?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        value
+            .map(|v| serde_json::from_str(&v).map_err(|_| AppError::Storage))
+            .transpose()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &serde_json::Value) -> Result<()> {
+        self.db()?.execute(
+            "INSERT OR REPLACE INTO settings VALUES(?1,?2)",
+            params![key, value.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_play(&self, id: &str) -> Result<()> {
+        let db = self.db()?;
+        check_track(&db, id)?;
+        db.execute("INSERT INTO history(track_id) VALUES(?1) ON CONFLICT(track_id) DO UPDATE SET last_played=unixepoch(),play_count=play_count+1",[id])?;
+        Ok(())
+    }
+
+    pub fn track_by_id(&self, id: &str) -> Result<Option<Track>> {
+        Ok(self
+            .db()?
+            .query_row(
+                "SELECT id,title,artist,image,duration,album FROM tracks WHERE id=?1",
+                [id],
+                track_row,
+            )
+            .optional()?)
+    }
+
+    pub fn upsert_tracks(&self, tracks: &[Track]) -> Result<()> {
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        for track in tracks {
+            if remote_track_id(&track.id)
+                && !track.title.trim().is_empty()
+                && track.title.len() <= 512
+                && track.artist.len() <= 512
+                && track.album.len() <= 512
+                && track.image.len() <= 2048
+                && (track.image.is_empty() || safe_artwork(&track.image))
+            {
+                save_track(&tx, track)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_play_event(
+        &self,
+        track: Option<&Track>,
+        track_id: &str,
+        listened_sec: u32,
+        duration_sec: u32,
+        completed: bool,
+        early_skip: bool,
+        hour_bucket: u8,
+    ) -> Result<()> {
+        if !valid_track_id(track_id) {
+            return Err(AppError::InvalidInput);
+        }
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        if let Some(t) = track {
+            if t.id == track_id
+                && remote_track_id(&t.id)
+                && !t.title.trim().is_empty()
+                && t.title.len() <= 512
+                && t.artist.len() <= 512
+                && t.album.len() <= 512
+                && t.image.len() <= 2048
+                && (t.image.is_empty() || safe_artwork(&t.image))
+            {
+                save_track(&tx, t)?;
+            }
+        }
+        if matches!(
+            track_id,
+            "demo-1" | "demo-2" | "demo-3" | "demo-4" | "demo-5" | "demo-6"
+        ) {
+            return Ok(());
+        }
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tracks WHERE id=?1)",
+            [track_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(());
+        }
+        let safe_bucket = (hour_bucket.min(23)) as i64;
+        let listened = listened_sec.min(86_400) as i64;
+        let duration = duration_sec.min(86_400) as i64;
+        tx.execute(
+            "INSERT INTO play_events(track_id, listened_sec, duration_sec, completed, early_skip, hour_bucket)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                track_id,
+                listened,
+                duration,
+                if completed { 1i64 } else { 0i64 },
+                if early_skip { 1i64 } else { 0i64 },
+                safe_bucket
+            ],
+        )?;
+        if listened >= 5 || completed {
+            tx.execute(
+                "INSERT INTO history(track_id) VALUES(?1)
+                 ON CONFLICT(track_id) DO UPDATE SET last_played=unixepoch(), play_count=play_count+1",
+                [track_id],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM play_events WHERE id NOT IN (SELECT id FROM play_events ORDER BY id DESC LIMIT 2000)",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn early_skipped_ids(&self, limit: usize) -> Result<std::collections::HashSet<String>> {
+        let db = self.db()?;
+        let mut stmt = db.prepare(
+            "SELECT track_id
+             FROM play_events
+             WHERE played_at >= unixepoch() - 1209600
+             GROUP BY track_id
+             HAVING SUM(CASE WHEN early_skip = 1 THEN 1 ELSE 0 END) >= 2
+                AND SUM(CASE WHEN early_skip = 1 THEN 1 ELSE 0 END) > SUM(CASE WHEN listened_sec >= 30 OR completed = 1 THEN 1 ELSE 0 END)
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map([limit as i64], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn ranked_affinity_tracks(&self, hour_bucket: u8, limit: usize) -> Result<Vec<(Track, f64)>> {
+        use std::collections::HashMap;
+        let db = self.db()?;
+        let now: i64 = db.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+        let mut scores: HashMap<String, f64> = HashMap::new();
+        let target_bucket = hour_bucket.min(23) as i64;
+
+        {
+            let mut stmt = db.prepare(
+                "SELECT track_id, played_at, listened_sec, completed, early_skip, hour_bucket
+                 FROM play_events
+                 ORDER BY played_at DESC
+                 LIMIT 500",
+            )?;
+            let iter = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?;
+            for item in iter {
+                let (id, played_at, listened, completed, early_skip, bucket) = item?;
+                let age_days = ((now - played_at).max(0) as f64) / 86_400.0;
+                let decay = 0.5_f64.powf(age_days / 14.0);
+                let mut delta = 0.2;
+                if listened >= 30 {
+                    delta += 1.5;
+                }
+                if completed != 0 {
+                    delta += 2.5;
+                }
+                if early_skip != 0 {
+                    delta -= 2.0;
+                }
+                if bucket == target_bucket || ((bucket - target_bucket).abs() <= 2) {
+                    delta += 0.6;
+                }
+                *scores.entry(id).or_insert(0.0) += delta * decay;
+            }
+        }
+
+        {
+            let mut stmt = db.prepare("SELECT track_id, last_played, play_count FROM history LIMIT 100")?;
+            let iter = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+            for item in iter {
+                let (id, last_played, count) = item?;
+                let age_days = ((now - last_played).max(0) as f64) / 86_400.0;
+                let decay = 0.5_f64.powf(age_days / 14.0);
+                let bonus = (count.min(10) as f64) * 0.45 * decay;
+                *scores.entry(id).or_insert(0.0) += bonus;
+            }
+        }
+
+        {
+            let mut stmt = db.prepare("SELECT track_id FROM favorites")?;
+            for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                *scores.entry(row?).or_insert(0.0) += 3.0;
+            }
+        }
+
+        let mut ranked: Vec<(String, f64)> = scores
+            .into_iter()
+            .filter(|(_, score)| *score > 0.0)
+            .collect();
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut out = Vec::new();
+        for (id, score) in ranked {
+            if out.len() >= limit {
+                break;
+            }
+            if let Some(track) = db
+                .query_row(
+                    "SELECT id,title,artist,image,duration,album FROM tracks WHERE id=?1",
+                    [&id],
+                    track_row,
+                )
+                .optional()?
+            {
+                out.push((track, score));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn top_artists(&self, limit: usize) -> Result<Vec<String>> {
+        use std::collections::HashMap;
+        let ranked = self.ranked_affinity_tracks(12, 60)?;
+        let mut by_artist: HashMap<String, f64> = HashMap::new();
+        for (track, score) in ranked {
+            let primary = track
+                .artist
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if primary.is_empty()
+                || primary.eq_ignore_ascii_case("YouTube")
+                || primary.eq_ignore_ascii_case("Nhạc trên thiết bị")
+            {
+                continue;
+            }
+            *by_artist.entry(primary).or_insert(0.0) += score;
+        }
+        let mut items: Vec<(String, f64)> = by_artist.into_iter().collect();
+        items.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        Ok(items.into_iter().take(limit).map(|(a, _)| a).collect())
+    }
+
+    pub fn history(&self) -> Result<Vec<String>> {
+        let db = self.db()?;
+        let mut rows = db.prepare(
+            "SELECT track_id FROM history ORDER BY last_played DESC, rowid DESC LIMIT 100",
+        )?;
+        let ids = rows
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
+    pub fn clear_history(&self) -> Result<()> {
+        self.db()?.execute("DELETE FROM history", [])?;
+        Ok(())
+    }
+
+    pub fn export(&self) -> Result<Backup> {
+        let mut library = self.library()?;
+        library.tracks.retain(|t| remote_track_id(&t.id));
+        library.favorites.retain(|id| !id.starts_with("local:"));
+        for playlist in &mut library.playlists {
+            playlist.ids.retain(|id| !id.starts_with("local:"));
+        }
+        let subscriptions = self.list_subscriptions()?;
+        Ok(Backup {
+            version: 1,
+            library,
+            subscriptions,
+        })
+    }
+
+    pub fn import(&self, raw: &str) -> Result<Library> {
+        if raw.len() > 2_000_000 {
+            return Err(AppError::InvalidInput);
+        }
+        let backup: Backup = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+            .map_err(|_| AppError::InvalidInput)?;
+        if backup.version != 1
+            || backup.library.playlists.len() > 500
+            || backup.library.favorites.len() > 10000
+            || backup.library.tracks.len() > 10000
+        {
+            return Err(AppError::InvalidInput);
+        }
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        for track in &backup.library.tracks {
+            if !remote_track_id(&track.id)
+                || track.title.trim().is_empty()
+                || track.title.len() > 512
+                || track.artist.len() > 512
+                || track.album.len() > 512
+                || track.image.len() > 2048
+                || (!track.image.is_empty() && !safe_artwork(&track.image))
+            {
+                return Err(AppError::InvalidInput);
+            }
+            save_track(&tx, track)?;
+        }
+        for id in &backup.library.favorites {
+            check_track(&tx, id)?;
+            tx.execute("INSERT OR IGNORE INTO favorites(track_id) VALUES(?1)", [id])?;
+        }
+        for playlist in &backup.library.playlists {
+            if !valid_id(&playlist.id, 64) || playlist.ids.len() > 10000 {
+                return Err(AppError::InvalidInput);
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO playlists VALUES(?1,?2)",
+                params![playlist.id, validate_name(&playlist.name)?],
+            )?;
+            for id in &playlist.ids {
+                check_track(&tx, id)?;
+                append(&tx, &playlist.id, id)?;
+            }
+        }
+        for sub in &backup.subscriptions {
+            if !valid_channel_id(&sub.channel_id) {
+                return Err(AppError::InvalidInput);
+            }
+            let name = validate_name(&sub.name)?;
+            if !sub.avatar.is_empty() && (sub.avatar.len() > 2048 || !safe_artwork(&sub.avatar)) {
+                return Err(AppError::InvalidInput);
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO subscriptions(channel_id, name, avatar, handle) VALUES(?1, ?2, ?3, ?4)",
+                params![sub.channel_id, name, sub.avatar, sub.handle],
+            )?;
+        }
+        let library = snapshot(&tx)?;
+        tx.commit()?;
+        Ok(library)
+    }
+}

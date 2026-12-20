@@ -1,0 +1,48 @@
+import { chromium, expect } from "@playwright/test";
+import assert from "node:assert/strict";
+
+const browser = await chromium.connectOverCDP(process.env.DMUSIC_CDP_URL || "http://127.0.0.1:9228");
+const context = browser.contexts()[0];
+const page = context.pages().find(p => !p.url().includes("widget=1"));
+assert(page, "DMusic main WebView must be running with an isolated test profile");
+const errors = [];
+page.on("pageerror", e => errors.push(e.message));
+const call = (name, args) => page.evaluate(([name, args]) => window.__TAURI_INTERNALS__.invoke(name, args), [name, args]);
+try {
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect.poll(() => call("google_oauth_status").then(s => s.configured)).toBe(true);
+  const config = await call("get_google_oauth_config");
+  assert.equal(config.clientSecret, "", "Client secret must stay in Rust");
+  const backup = await call("export_library");
+  assert(!JSON.stringify(backup).match(/refresh_token|clientSecret|google_oauth/));
+  console.log("PASS OAuth build configuration and secret-free backup");
+  await page.locator(".main-nav").getByRole("button", { name: "Nhạc trên thiết bị", exact: true }).click();
+  const row = page.locator("main .track-row").filter({ hasText: "DMusic native test 2" });
+  await expect(row).toBeVisible();
+  await row.locator(".track-title").click();
+  await expect.poll(() => page.locator("audio").evaluate(a => !a.paused && a.currentTime > 0)).toBe(true);
+  assert.equal(await call("pin_system_widget"), true);
+  await expect.poll(() => context.pages().some(p => p.url().includes("widget=1"))).toBe(true);
+  const widget = context.pages().find(p => p.url().includes("widget=1"));
+  await expect(widget.locator("strong")).toHaveText("DMusic native test 2");
+  await widget.getByRole("button", { name: "Tạm dừng", exact: true }).click();
+  await expect.poll(() => page.locator("audio").evaluate(a => a.paused)).toBe(true);
+  await widget.getByRole("button", { name: "Phát", exact: true }).click();
+  await expect.poll(() => page.locator("audio").evaluate(a => !a.paused)).toBe(true);
+  assert.equal(await widget.evaluate(() => window.__TAURI_INTERNALS__.invoke("publish_widget_state", {state:{title:"forbidden"}}).then(() => "allowed", e => e)), "invalid_input");
+  console.log("PASS separate native widget mirrors state, controls playback and rejects state injection");
+  await call("plugin:window|close", { label: "main" });
+  await expect.poll(() => call("plugin:window|is_visible", { label: "main" })).toBe(false);
+  const before = await page.locator("audio").evaluate(a => a.currentTime);
+  await expect.poll(() => page.locator("audio").evaluate(a => a.currentTime)).toBeGreaterThan(before + 1);
+  await widget.getByRole("button", { name: "Tạm dừng", exact: true }).click();
+  await expect.poll(() => page.locator("audio").evaluate(a => a.paused)).toBe(true);
+  await widget.getByRole("button", { name: "Mở DMusic", exact: true }).click();
+  await expect.poll(() => call("plugin:window|is_visible", { label: "main" })).toBe(true);
+  console.log("PASS close-to-tray keeps playback alive and widget reopens main window");
+  await widget.getByRole("button", { name: "Đóng widget desktop" }).click();
+  await expect.poll(() => context.pages().some(p => p.url().includes("widget=1"))).toBe(false);
+  assert.deepEqual(errors, []);
+  if (await page.locator(".transport").getByRole("button", { name: "Tạm dừng", exact: true }).count()) await page.locator(".transport").getByRole("button", { name: "Tạm dừng", exact: true }).click();
+  console.log("PASS native widget closed; main player remains available");
+} finally { await browser.close(); }

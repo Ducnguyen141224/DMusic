@@ -1,0 +1,3954 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
+import {
+  ArrowDownToLine,
+  ArrowLeft,
+  ArrowRight,
+  AudioLines,
+  Bell,
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Clock3,
+  Compass,
+  Disc3,
+  Download,
+  Ellipsis,
+  Expand,
+  FolderOpen,
+  Heart,
+  Home,
+  Laptop,
+  LayoutGrid,
+  Library,
+  ListMusic,
+  Maximize2,
+  Moon,
+  Music2,
+  Palette,
+  Pause,
+  Pin,
+  PinOff,
+  Play,
+  Plus,
+  Radio,
+  RefreshCw,
+  Repeat2,
+  Search,
+  Settings2,
+  Shuffle,
+  SkipBack,
+  SkipForward,
+  SlidersHorizontal,
+  Sparkles,
+  Tv,
+  Volume2,
+  VolumeX,
+  X,
+} from "lucide-react";
+import {
+  DEFAULT_GLASS_TUNING,
+  GlassActionButton,
+  GlassBadge,
+  GlassButton,
+  GlassButtonGroup,
+  GlassButtonGroupItem,
+  GlassEffectsProvider,
+  GlassInput,
+  GlassMenu,
+  GlassMenuCheckboxItem,
+  GlassMenuContent,
+  GlassMenuGroup,
+  GlassMenuItem,
+  GlassMenuLabel,
+  GlassMenuRadioGroup,
+  GlassMenuRadioItem,
+  GlassMenuSeparator,
+  GlassMenuTrigger,
+  GlassPanel,
+  GlassPopover,
+  GlassPopoverClose,
+  GlassPopoverContent,
+  GlassPopoverTitle,
+  GlassPopoverTrigger,
+  GlassRangeSlider,
+  GlassSearch,
+  GlassSwitch,
+  GlassTabs,
+  GlassToaster,
+  GlassWidgetCard,
+  notifyGlass,
+  triggerAuraSweep,
+  type GlassTuning,
+} from "./components/GlassControls";
+import { AuroraBackdrop } from "./components/AuroraBackdrop";
+import { AudioSpectrum } from "./components/AudioSpectrum";
+import { Artwork } from "./components/Artwork";
+import { playbackTimeStore, usePlaybackTime } from "./playbackTime";
+import { AudiusCatalog } from "./components/AudiusCatalog";
+import { OnlineCatalog, YouTubeCharts } from "./components/OnlineCatalog";
+import {
+  backend,
+  android,
+  backendMessage,
+  decorate,
+  directAudius,
+  native,
+  online,
+  persistentLocal,
+  resolvedTrack,
+  type AppUpdateInfo,
+  type AppUpdateProgress,
+  type HomeRecommendations,
+  type LibraryAction,
+  type LibraryState,
+  type LyricsResult,
+  type Playlist,
+} from "./backend";
+import {
+  HomeWidgetDeck,
+  WidgetStudioPage,
+} from "./components/Widgets";
+import { YouTubeView } from "./components/YouTubeView";
+import {
+  AURA_THEMES,
+  AURA_THEME_LIST,
+  EQ_PRESETS,
+  art,
+  collections,
+  time,
+  tracks,
+  type AuraThemeId,
+  type Collection,
+  type EqPresetId,
+  type Track,
+} from "./data";
+
+type Page =
+  | "home"
+  | "youtube"
+  | "search"
+  | "widgets"
+  | "library"
+  | "favorites"
+  | "history"
+  | "local"
+  | "settings";
+
+function saved<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function IconButton({
+  label,
+  children,
+  onClick,
+  active = false,
+  className = "",
+  ...props
+}: {
+  label: string;
+  children: ReactNode;
+  onClick?: (e: React.MouseEvent<HTMLButtonElement>) => void;
+  active?: boolean;
+  className?: string;
+  disabled?: boolean;
+  "aria-expanded"?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      className={`icon-button ${active ? "is-active" : ""} ${className}`}
+      title={label}
+      aria-label={label}
+      onClick={onClick}
+      {...props}
+    >
+      {children}
+    </button>
+  );
+}
+
+function Cover({
+  collection,
+  small = false,
+}: {
+  collection: Collection;
+  small?: boolean;
+}) {
+  return (
+    <div
+      className={`cover ${small ? "cover-small" : ""}`}
+      style={{ "--cover-color": collection.color } as CSSProperties}
+    >
+      <img
+        src={collection.image}
+        crossOrigin="anonymous"
+        alt=""
+        loading="lazy"
+      />
+      <span className="cover-shade" />
+      {!small && (
+        <>
+          <span className="cover-brand">
+            <AudioLines size={13} /> DMusic
+          </span>
+          <span className="cover-word">{collection.word}</span>
+        </>
+      )}
+    </div>
+  );
+}
+
+const normalize = (value: string) =>
+  value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+
+function parseLrc(lrc: string): { time: number; text: string }[] {
+  const lines: { time: number; text: string }[] = [];
+  const regex = /\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]\s*(.*)/;
+  for (const raw of lrc.split(/\r?\n/)) {
+    const match = raw.match(regex);
+    if (!match) continue;
+    const min = parseInt(match[1], 10);
+    const sec = parseInt(match[2], 10);
+    const ms = parseInt((match[3] || "0").padEnd(3, "0").slice(0, 3), 10);
+    const text = match[4].trim();
+    if (text) lines.push({ time: min * 60 + sec + ms / 1000, text });
+  }
+  return lines.sort((a, b) => a.time - b.time);
+}
+
+function PlayerProgressBar({
+  fallbackDuration,
+  disabled,
+  trackAccent,
+  onSeek,
+}: {
+  fallbackDuration: number;
+  disabled: boolean;
+  trackAccent: string;
+  onSeek: (value: number) => void;
+}) {
+  const { position, duration } = usePlaybackTime();
+  const effectiveDuration = Math.max(duration || fallbackDuration, 1);
+  return (
+    <div className="progress-row">
+      <span>{time(position)}</span>
+      <div className="seek-slider-host">
+        <GlassRangeSlider
+          label="Vị trí phát"
+          min={0}
+          max={effectiveDuration}
+          step={0.1}
+          value={position}
+          disabled={disabled}
+          onChange={onSeek}
+          showValue={false}
+          size="sm"
+          color={trackAccent}
+          theme="dark"
+          restFrost={0.35}
+          lensScale={0.74}
+          dispersion={0.16}
+          rimIntensity={0.6}
+        />
+      </div>
+      <span>{time(duration || fallbackDuration)}</span>
+    </div>
+  );
+}
+
+function MobileMiniProgress({ fallbackDuration }: { fallbackDuration: number }) {
+  const { position, duration } = usePlaybackTime();
+  const effectiveDuration = Math.max(duration || fallbackDuration, 1);
+  return (
+    <div className="mobile-mini-progress" aria-hidden="true">
+      <span
+        style={{
+          width: `${Math.min(100, Math.max(0, (position / effectiveDuration) * 100))}%`,
+        }}
+      />
+    </div>
+  );
+}
+
+function FullPlayerProgress({
+  fallbackDuration,
+  disabled,
+  trackAccent,
+  onSeek,
+}: {
+  fallbackDuration: number;
+  disabled: boolean;
+  trackAccent: string;
+  onSeek: (value: number) => void;
+}) {
+  const { position, duration } = usePlaybackTime();
+  const effectiveDuration = Math.max(duration || fallbackDuration, 1);
+  return (
+    <div className="full-player-seek">
+      <span className="tabular-nums">{time(position)}</span>
+      <div className="seek-slider-host">
+        <GlassRangeSlider
+          label="Vị trí phát toàn màn hình"
+          min={0}
+          max={effectiveDuration}
+          step={0.1}
+          value={position}
+          disabled={disabled}
+          onChange={onSeek}
+          showValue={false}
+          size="sm"
+          color={trackAccent}
+          theme="dark"
+          restFrost={0.35}
+          lensScale={0.78}
+          dispersion={0.18}
+          rimIntensity={0.65}
+        />
+      </div>
+      <span className="tabular-nums">{time(duration || fallbackDuration)}</span>
+    </div>
+  );
+}
+
+function SyncedLyricsView({
+  syncedLyrics,
+  onSeek,
+}: {
+  syncedLyrics: string;
+  onSeek: (value: number) => void;
+}) {
+  const { position } = usePlaybackTime();
+  const lines = useMemo(() => parseLrc(syncedLyrics), [syncedLyrics]);
+  return (
+    <div className="lyrics-lines">
+      {lines.map((line, i, arr) => {
+        const nextTime = arr[i + 1]?.time ?? Infinity;
+        const active = position >= line.time && position < nextTime;
+        return (
+          <button
+            key={`${line.time}-${i}`}
+            type="button"
+            className={`lyric-line-btn ${active ? "is-active" : ""}`}
+            onClick={() => onSeek(line.time)}
+          >
+            {line.text}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+export default function App() {
+  const [page, setPage] = useState<Page>("home");
+  const [filter, setFilter] = useState("all");
+  const [query, setQuery] = useState("");
+  const [searchSource, setSearchSource] = useState<"audius" | "youtube">("youtube");
+  const [favorites, setFavorites] = useState<string[]>(() =>
+    native ? [] : saved("dmusic-favorites", []),
+  );
+  const [playlists, setPlaylists] = useState<Playlist[]>(() =>
+    native ? [] : saved("dmusic-playlists", []),
+  );
+  const [localTracks, setLocalTracks] = useState<Track[]>([]);
+  const [libraryTracks, setLibraryTracks] = useState<Track[]>([]);
+  const [providerEnabled, setProviderEnabled] = useState(true);
+  const [history, setHistory] = useState<string[]>([]);
+  const [preferencesReady, setPreferencesReady] = useState(false);
+  const [current, setCurrent] = useState<Track>(native ? { id: "idle", title: "Chọn bài hát", artist: "DMusic", image: art.placeholder, duration: 0, album: "" } : tracks[0]);
+  const [queue, setQueue] = useState<Track[]>(native ? [] : tracks);
+  const [playing, setPlaying] = useState(false);
+  const [duration, setDuration] = useState(0);
+  const [volume, setVolume] = useState(0.65);
+  const [shuffle, setShuffle] = useState(false);
+  const [repeat, setRepeat] = useState(false);
+  const [rightOpen, setRightOpen] = useState(true);
+  const [rightTab, setRightTab] = useState<"playing" | "queue" | "lyrics">("playing");
+  const [lyricsData, setLyricsData] = useState<{
+    id: string;
+    loading: boolean;
+    result?: LyricsResult;
+  }>({ id: "", loading: false });
+  const [fullPlayer, setFullPlayer] = useState(false);
+  const [collection, setCollection] = useState<Collection | null>(null);
+  const [collectionTracks, setCollectionTracks] = useState<Track[]>([]);
+  const [collectionLoading, setCollectionLoading] = useState(false);
+  const [collectionError, setCollectionError] = useState("");
+  const collectionCache = useRef(new Map<string, Promise<Track[]>>());
+  const collectionRequest = useRef(0);
+  const [selectedPlaylist, setSelectedPlaylist] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [playlistEdit, setPlaylistEdit] = useState<"rename" | "delete" | null>(
+    null,
+  );
+  const [playlistName, setPlaylistName] = useState("");
+  const [newName, setNewName] = useState("");
+  const [notice, setNotice] = useState("");
+  const [reduced, setReduced] = useState(() =>
+    saved("dmusic-reduced-effects", false),
+  );
+  const [auraTheme, setAuraTheme] = useState<AuraThemeId>(() => {
+    const stored = saved<AuraThemeId>("dmusic-aura-theme", "crimson");
+    return stored in AURA_THEMES ? stored : "crimson";
+  });
+  const [glassTuning, setGlassTuning] = useState<GlassTuning>(() => {
+    const stored = saved<Partial<GlassTuning>>("dmusic-glass-tuning", {});
+    return {
+      refraction:
+        typeof stored.refraction === "number"
+          ? stored.refraction
+          : DEFAULT_GLASS_TUNING.refraction,
+      dispersion:
+        typeof stored.dispersion === "number"
+          ? stored.dispersion
+          : DEFAULT_GLASS_TUNING.dispersion,
+      clarity:
+        typeof stored.clarity === "number"
+          ? stored.clarity
+          : DEFAULT_GLASS_TUNING.clarity,
+      liveGlass:
+        typeof stored.liveGlass === "boolean"
+          ? stored.liveGlass
+          : DEFAULT_GLASS_TUNING.liveGlass,
+    };
+  });
+  const [systemWidgetPinned, setSystemWidgetPinned] = useState(false);
+  const [openTrackMenu, setOpenTrackMenu] = useState<string | null>(null);
+  const [homeRec, setHomeRec] = useState<HomeRecommendations | null>(null);
+  const [homeRecLoading, setHomeRecLoading] = useState(false);
+  const [appVersion, setAppVersion] = useState("0.4.3");
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<AppUpdateProgress | null>(null);
+  const [eqPreset, setEqPreset] = useState<EqPresetId>("original");
+  const [eqBands, setEqBands] = useState({ bass: 0, mid: 0, treble: 0 });
+  const [sleepMinutes, setSleepMinutesState] = useState<number | null>(null);
+  const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(
+    null,
+  );
+  const [analyser, setAnalyser] = useState<AnalyserNode | null>(null);
+  const [heroSavedKey, setHeroSavedKey] = useState(0);
+
+  const audio = useRef<HTMLAudioElement>(null);
+  const searchBoxRef = useRef<HTMLDivElement>(null);
+  const picker = useRef<HTMLInputElement>(null);
+  const importPicker = useRef<HTMLInputElement>(null);
+  const libraryWrites = useRef(Promise.resolve());
+  const pendingPlayback = useRef(0);
+  const nativeReady = useRef("");
+  const nativeStarting = useRef(false);
+  const nativeSleepActive = useRef(false);
+  const nativeActions = useRef({
+    togglePlay: () => {},
+    skip: (_: number) => {},
+    toggleFavorite: () => {},
+    seekTo: (_: number) => {},
+    playTrackById: (_: string) => {},
+  });
+  const liveQueue = useRef(queue);
+  liveQueue.current = queue;
+  const nativeError = useRef("");
+  const nativeWrites = useRef(Promise.resolve());
+  const recordedTrack = useRef<string | null>(null);
+  const recorded30sTrack = useRef<string | null>(null);
+  const radioFetchingFor = useRef<string | null>(null);
+  const radioModeRef = useRef(false);
+  const heard = useRef({ last: 0, total: 0 });
+  const scroll = useRef<HTMLElement>(null);
+  const objectUrls = useRef(new Set<string>());
+  const fullPlayerDialog = useRef<HTMLDivElement>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const eqFiltersRef = useRef<{
+    bass: BiquadFilterNode;
+    mid: BiquadFilterNode;
+    treble: BiquadFilterNode;
+  } | null>(null);
+
+  const activeTheme = AURA_THEMES[auraTheme];
+  const trackAccent = current.accent ?? activeTheme.accent;
+  const allTracks = useMemo(
+    () => [
+      ...new Map(
+        [...(native ? [] : tracks), ...libraryTracks, ...localTracks].map((track) => [
+          track.id,
+          track,
+        ]),
+      ).values(),
+    ],
+    [localTracks, libraryTracks],
+  );
+  const deviceTracks = allTracks.filter(
+    (track) => track.id.startsWith("local:") || track.id.startsWith("local-"),
+  );
+  const currentIndex = queue.findIndex((t) => t.id === current.id);
+  const liked = favorites.includes(current.id);
+  const effectiveDuration = duration || current.duration || 1;
+
+  function showNotice(msg: string) {
+    notifyGlass(msg, reduced, setNotice);
+  }
+
+  function applyLibrary(snapshot: LibraryState) {
+    setFavorites(snapshot.favorites);
+    setPlaylists(snapshot.playlists);
+    setLibraryTracks(snapshot.tracks.map(decorate));
+  }
+
+  function changeLibrary(
+    action: LibraryAction,
+    onSaved?: (snapshot: LibraryState) => void,
+  ) {
+    const task = libraryWrites.current.then(async () => {
+      const snapshot = await backend.change(action);
+      applyLibrary(snapshot);
+      onSaved?.(snapshot);
+    });
+    libraryWrites.current = task.catch((error) =>
+      showNotice(backendMessage(error)),
+    );
+    return task;
+  }
+
+  useEffect(() => {
+    if (!native) return;
+    let active = true;
+    void backend
+      .library()
+      .then((state) => {
+        if (active) applyLibrary(state);
+      })
+      .catch((error) => {
+        if (active) showNotice(backendMessage(error));
+      });
+    void backend
+      .provider()
+      .then((enabled) => {
+        if (active) setProviderEnabled(enabled);
+      })
+      .catch((error) => {
+        if (active) showNotice(backendMessage(error));
+      });
+    void backend
+      .preferences<{
+        reduced?: boolean;
+        auraTheme?: AuraThemeId;
+        glassTuning?: GlassTuning;
+        volume?: number;
+      }>()
+      .then((prefs) => {
+        if (!active) return;
+        if (typeof prefs?.reduced === "boolean") setReduced(prefs.reduced);
+        if (prefs?.auraTheme && Object.hasOwn(AURA_THEMES, prefs.auraTheme))
+          setAuraTheme(prefs.auraTheme);
+        if (prefs?.glassTuning) setGlassTuning(prefs.glassTuning);
+        if (
+          typeof prefs?.volume === "number" &&
+          prefs.volume >= 0 &&
+          prefs.volume <= 1
+        )
+          setVolume(prefs.volume);
+        setPreferencesReady(true);
+      })
+      .catch((error) => {
+        if (active) showNotice(backendMessage(error));
+      });
+    void backend.appVersion().then((v) => { if (active && v) setAppVersion(v); }).catch(() => {});
+    if (!android) {
+      void backend.widgetPinned().then((p) => { if (active) setSystemWidgetPinned(p); }).catch(() => {});
+    }
+    const offPinned = listen<boolean>("widget-pinned-changed", (e) => {
+      if (active) setSystemWidgetPinned(Boolean(e.payload));
+    });
+    const offProgress = listen<AppUpdateProgress>("app-update-progress", (e) => {
+      if (active) setUpdateProgress(e.payload);
+    });
+    setHomeRecLoading(true);
+    void backend
+      .homeRecommendations(new Date().getHours(), false)
+      .then((rec) => { if (active) setHomeRec(rec); })
+      .catch(() => {})
+      .finally(() => { if (active) setHomeRecLoading(false); });
+    const updateTimer = window.setTimeout(() => {
+      if (!active) return;
+      void backend
+        .checkUpdate()
+        .then((info) => {
+          if (active && info.available) {
+            setUpdateInfo(info);
+            setUpdateDismissed(false);
+          }
+        })
+        .catch(() => {});
+    }, 3000);
+    return () => {
+      active = false;
+      clearTimeout(updateTimer);
+      void offPinned.then((f) => f());
+      void offProgress.then((f) => f());
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!native || !preferencesReady) return;
+    const task = setTimeout(() => {
+      void backend
+        .setPreferences({
+          reduced,
+          auraTheme,
+          glassTuning,
+          volume,
+        })
+        .catch((error) => showNotice(backendMessage(error)));
+    }, 250);
+    return () => clearTimeout(task);
+  }, [
+    preferencesReady,
+    reduced,
+    auraTheme,
+    glassTuning,
+    volume,
+  ]);
+
+  function focusSearchInput() {
+    searchBoxRef.current?.querySelector<HTMLInputElement>("input")?.focus();
+  }
+
+  const selectFirstPlayable = useCallback((list: Track[]) => {
+    if (!list.length || pendingPlayback.current > 0) return;
+    setCurrent((current) => (current.id === tracks[0].id || current.id === "idle") ? list[0] : current);
+    setQueue((queue) => (queue === tracks || queue.length === 0) ? list : queue);
+  }, []);
+
+  const pauseAudio = useCallback(() => {
+    audio.current?.pause();
+    if (android) void backend.player("pause").catch(() => {});
+  }, []);
+
+  function ensureWebAudio() {
+    if (android) return;
+    if (audioCtxRef.current || !audio.current) return;
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext })
+          .webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const source = ctx.createMediaElementSource(audio.current);
+      const bass = ctx.createBiquadFilter();
+      bass.type = "lowshelf";
+      bass.frequency.value = 120;
+      bass.gain.value = eqBands.bass;
+
+      const mid = ctx.createBiquadFilter();
+      mid.type = "peaking";
+      mid.frequency.value = 1200;
+      mid.Q.value = 0.9;
+      mid.gain.value = eqBands.mid;
+
+      const treble = ctx.createBiquadFilter();
+      treble.type = "highshelf";
+      treble.frequency.value = 7200;
+      treble.gain.value = eqBands.treble;
+
+      const node = ctx.createAnalyser();
+      node.fftSize = 128;
+      node.smoothingTimeConstant = 0.78;
+
+      source.connect(bass);
+      bass.connect(mid);
+      mid.connect(treble);
+      treble.connect(node);
+      node.connect(ctx.destination);
+
+      audioCtxRef.current = ctx;
+      eqFiltersRef.current = { bass, mid, treble };
+      setAnalyser(node);
+    } catch {
+      // Safe fallback when Web Audio API is unavailable or restricted
+    }
+  }
+
+  useEffect(() => {
+    if (!native)
+      localStorage.setItem("dmusic-favorites", JSON.stringify(favorites));
+  }, [favorites]);
+  useEffect(() => {
+    if (!native)
+      localStorage.setItem("dmusic-playlists", JSON.stringify(playlists));
+  }, [playlists]);
+  useEffect(() => {
+    document.documentElement.dataset.effects = reduced ? "reduced" : "full";
+    localStorage.setItem("dmusic-reduced-effects", JSON.stringify(reduced));
+  }, [reduced]);
+  useEffect(() => {
+    document.documentElement.dataset.aura = auraTheme;
+    localStorage.setItem("dmusic-aura-theme", JSON.stringify(auraTheme));
+  }, [auraTheme]);
+  useEffect(() => {
+    localStorage.setItem("dmusic-glass-tuning", JSON.stringify(glassTuning));
+  }, [glassTuning]);
+  useEffect(() => {
+    const f = eqFiltersRef.current;
+    if (!f) return;
+    f.bass.gain.value = eqBands.bass;
+    f.mid.gain.value = eqBands.mid;
+    f.treble.gain.value = eqBands.treble;
+  }, [eqBands]);
+  useEffect(() => {
+    if (android) return;
+    if (sleepMinutes === null) {
+      setSleepRemainingSec(null);
+      return;
+    }
+    setSleepRemainingSec(sleepMinutes * 60);
+    const id = window.setInterval(() => {
+      setSleepRemainingSec((prev) => {
+        if (prev === null) return null;
+        if (prev <= 1) {
+          audio.current?.pause();
+          setPlaying(false);
+          setSleepMinutes(null);
+          showNotice("Đã tạm dừng phát nhạc theo hẹn giờ.");
+          return null;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(id);
+  }, [sleepMinutes]);
+  useEffect(() => {
+    if (!notice) return;
+    const timeout = setTimeout(() => setNotice(""), 3800);
+    return () => clearTimeout(timeout);
+  }, [notice]);
+  useEffect(() => {
+    if (audio.current) audio.current.volume = volume;
+  }, [volume]);
+  useEffect(() => {
+    scroll.current?.scrollTo({ top: 0 });
+    setPlaylistEdit(null);
+  }, [page, collection, selectedPlaylist]);
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setFullPlayer(false);
+      }
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        ["f", "k"].includes(e.key.toLowerCase()) &&
+        !fullPlayer
+      ) {
+        e.preventDefault();
+        focusSearchInput();
+      }
+      if (
+        e.code === "Space" &&
+        page !== "youtube" &&
+        !["INPUT", "TEXTAREA", "BUTTON", "SELECT", "VIDEO"].includes(
+          (e.target as HTMLElement).tagName,
+        )
+      ) {
+        e.preventDefault();
+        togglePlay();
+      }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  });
+  useEffect(() => {
+    const urls = objectUrls.current;
+    return () => {
+      urls.forEach(URL.revokeObjectURL);
+      void audioCtxRef.current?.close();
+    };
+  }, []);
+  useEffect(() => {
+    if (!fullPlayer) return;
+    const previous = document.activeElement as HTMLElement;
+    const trap = (event: KeyboardEvent) => {
+      if (event.key !== "Tab") return;
+      const items = fullPlayerDialog.current?.querySelectorAll<HTMLElement>(
+        "button:not(:disabled),a,input:not(:disabled)",
+      );
+      if (!items?.length) return;
+      const first = items[0],
+        last = items[items.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", trap);
+    return () => {
+      document.removeEventListener("keydown", trap);
+      previous?.focus();
+    };
+  }, [fullPlayer]);
+
+  function navigate(next: Page) {
+    setPage(next);
+    setCollection(null);
+    setSelectedPlaylist(null);
+    setQuery("");
+    if (next === "history")
+      void backend
+        .history()
+        .then(setHistory)
+        .catch((error) => showNotice(backendMessage(error)));
+    if (next === "search") {
+      requestAnimationFrame(() => focusSearchInput());
+    }
+  }
+
+  function changeAura(next: AuraThemeId, control?: Element | null) {
+    if (next === auraTheme) return;
+    const nextTheme = AURA_THEMES[next];
+    triggerAuraSweep(
+      control ?? null,
+      "center",
+      nextTheme.sweepColors,
+      () => setAuraTheme(next),
+      reduced,
+    );
+  }
+
+  function toggleFavorite(id: string) {
+    if (native && !id.startsWith("local-")) {
+      void changeLibrary({
+        kind: "favorite",
+        id,
+        enabled: !favorites.includes(id),
+      });
+      return;
+    }
+    if (id.startsWith("local-")) {
+      showNotice(
+        "File nhạc được yêu thích trong phiên này. Việc mở lại file sẽ tích hợp ở bản native.",
+      );
+    }
+    setFavorites((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  }
+
+  async function playCurrent() {
+    if (android) {
+      if (nativeReady.current === current.id) await backend.player("play").catch(e => showNotice(backendMessage(e)));
+      else choose(current, queue);
+      return;
+    }
+    if (resolvedTrack(current) && !current.url) {
+      void playResolved(current, ++pendingPlayback.current);
+      return;
+    }
+    if (!current.url) {
+      showNotice(
+        "Bài hát minh họa chưa kết nối nguồn phát. Bạn có thể mở file nhạc để nghe thử.",
+      );
+      return;
+    }
+    ensureWebAudio();
+    try {
+      if (audioCtxRef.current?.state === "suspended") {
+        await audioCtxRef.current.resume();
+      }
+      await audio.current?.play();
+    } catch {
+      setPlaying(false);
+      showNotice(
+        directAudius(current)
+          ? "Chưa phát được từ Audius. Hãy kiểm tra mạng và thử lại."
+          : online(current)
+            ? "Chưa phát được luồng âm thanh. Hãy bấm Phát để thử lại."
+            : "Không phát được file này. Hãy chọn định dạng âm thanh khác.",
+      );
+    }
+  }
+
+  function togglePlay() {
+    if (android) { if (playing) void backend.player("pause").catch(e => showNotice(backendMessage(e))); else void playCurrent(); return; }
+    if (playing) audio.current?.pause();
+    else void playCurrent();
+  }
+
+  function seekTo(value: number) {
+    if (android) { void backend.player("seek", { position: value }).catch(e => showNotice(backendMessage(e))); playbackTimeStore.setPosition(value); return; }
+    if (audio.current && current.url && duration) {
+      audio.current.currentTime = value;
+      playbackTimeStore.setPosition(value);
+    } else if (!current.url) {
+      playbackTimeStore.setPosition(value);
+    }
+  }
+
+  function flushPlayEvent(completed: boolean) {
+    if (!native || !current || current.id === "idle" || current.id.startsWith("demo-")) return;
+    const listenedSec = Math.round(heard.current.total);
+    if (listenedSec < 1 && !completed) return;
+    const earlySkip = !completed && listenedSec >= 1 && listenedSec < 10;
+    void backend
+      .recordPlayEvent({
+        track: current,
+        id: current.id,
+        listenedSec,
+        durationSec: Math.round(duration || current.duration || 0),
+        completed,
+        earlySkip,
+        hourBucket: new Date().getHours(),
+      })
+      .catch(() => {});
+  }
+
+  function populateRelatedRadio(seed: Track, excludeIds: string[], replaceAfterSeed = false) {
+    if (!native || !resolvedTrack(seed)) return;
+    if (radioFetchingFor.current === seed.id && !replaceAfterSeed) return;
+    radioFetchingFor.current = seed.id;
+    void backend
+      .radio(seed.id, {
+        title: seed.title,
+        artist: seed.artist,
+        excludeIds,
+      })
+      .then((related) => {
+        if (!related.length) return;
+        setQueue((prev) => {
+          const base = replaceAfterSeed ? [seed] : prev;
+          const seen = new Set(base.map((x) => x.id));
+          const additions = related.map(decorate).filter((x) => !seen.has(x.id));
+          if (!additions.length) return base;
+          const next = [...base, ...additions];
+          if (android && nativeReady.current) {
+            nativeWrites.current = nativeWrites.current
+              .catch(() => {})
+              .then(() => backend.startPlayer(next, seed.id, true))
+              .catch(() => {});
+          }
+          return next;
+        });
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (radioFetchingFor.current === seed.id) radioFetchingFor.current = null;
+      });
+  }
+
+  function refreshHomeRecommendations() {
+    if (!native || homeRecLoading) return;
+    setHomeRecLoading(true);
+    void backend
+      .homeRecommendations(new Date().getHours(), true)
+      .then((rec) => {
+        setHomeRec(rec);
+        showNotice("Đã làm mới đề xuất theo gu nghe của bạn.");
+      })
+      .catch((e) => showNotice(backendMessage(e)))
+      .finally(() => setHomeRecLoading(false));
+  }
+
+  function handleCheckUpdate() {
+    if (!native) {
+      showNotice("Tự động cập nhật chỉ khả dụng trên ứng dụng DMusic (Windows & Android).");
+      return;
+    }
+    setUpdateChecking(true);
+    void backend
+      .checkUpdate()
+      .then((info) => {
+        setUpdateInfo(info);
+        setUpdateDismissed(false);
+        showNotice(
+          info.available
+            ? `Đã tìm thấy phiên bản mới v${info.latestVersion}!`
+            : `Bạn đang dùng phiên bản mới nhất (v${info.currentVersion}).`,
+        );
+      })
+      .catch((e) => showNotice(backendMessage(e)))
+      .finally(() => setUpdateChecking(false));
+  }
+
+  function handleInstallUpdate() {
+    if (!native || updateInstalling) return;
+    setUpdateInstalling(true);
+    setUpdateProgress({
+      stage: "downloading",
+      downloaded: 0,
+      total: null,
+      percent: 0,
+      message: "Đang kết nối máy chủ cập nhật...",
+    });
+    void backend
+      .installUpdate()
+      .then((res) => {
+        showNotice(res.message);
+        if (res.status === "up_to_date") {
+          setUpdateInfo((prev) => (prev ? { ...prev, available: false } : prev));
+        }
+      })
+      .catch((e) => showNotice(backendMessage(e)))
+      .finally(() => {
+        setUpdateInstalling(false);
+        setUpdateProgress(null);
+      });
+  }
+
+  function pinSystemWidget() {
+    if (!native) {
+      showNotice("Ghim widget ra màn hình khả dụng trên ứng dụng DMusic (Windows & Android).");
+      return;
+    }
+    void backend
+      .pinWidget()
+      .then((supported) => {
+        if (!android && supported) setSystemWidgetPinned(true);
+        showNotice(
+          supported
+            ? android
+              ? "Xác nhận ghim widget DMusic ra màn hình chính."
+              : "Đã ghim widget lên màn hình Desktop (thu nhỏ ứng dụng để xem trên nền desktop)."
+            : "Nhấn giữ màn hình chính điện thoại, chọn Widget rồi chọn DMusic.",
+        );
+      })
+      .catch((e) => showNotice(backendMessage(e)));
+  }
+
+  function choose(track: Track, list?: Track[], options?: { radio?: boolean }) {
+    if (current.id !== track.id) {
+      flushPlayEvent(false);
+    }
+    const request = ++pendingPlayback.current;
+    recordedTrack.current = null;
+    recorded30sTrack.current = null;
+    heard.current = { last: 0, total: 0 };
+    audio.current?.pause();
+    setCurrent(track);
+    playbackTimeStore.setTime(0, 0);
+    setDuration(0);
+    setPlaying(false);
+    const shouldStartRadio = Boolean(
+      native &&
+        resolvedTrack(track) &&
+        (options?.radio || (list && list.length === 1)),
+    );
+    if (shouldStartRadio) {
+      radioModeRef.current = true;
+      setQueue([track]);
+      populateRelatedRadio(track, [track.id], true);
+    } else if (list) {
+      radioModeRef.current = false;
+      setQueue(list);
+    }
+    if (android) {
+      const playlist = shouldStartRadio
+        ? [track]
+        : list ?? (queue.some(t => t.id === track.id) ? queue : [track, ...queue]);
+      nativeReady.current = "";
+      nativeStarting.current = true;
+      nativeWrites.current = nativeWrites.current.catch(() => {}).then(async () => {
+        if (request !== pendingPlayback.current) return;
+        try {
+          await backend.startPlayer(playlist, track.id);
+          if (request !== pendingPlayback.current) return;
+          nativeReady.current = track.id;
+          setCurrent({ ...track, url: "native:player" });
+          await backend.player("options", { shuffle, repeat });
+          await backend.player("volume", { volume });
+          await backend.player("equalizer", eqBands);
+        } catch (e) { if (request === pendingPlayback.current) showNotice(backendMessage(e)); }
+        finally { if (request === pendingPlayback.current) nativeStarting.current = false; }
+      });
+      return;
+    }
+    if (resolvedTrack(track)) {
+      if (audio.current?.hasAttribute("src")) {
+        audio.current.removeAttribute("src");
+        audio.current.load();
+      }
+      void playResolved(track, request);
+    } else if (track.url) {
+      ensureWebAudio();
+      const player = audio.current;
+      if (player) {
+        player.removeAttribute("crossorigin");
+        player.src = track.url;
+        void audioCtxRef.current?.resume().catch(() => {});
+        void player.play().catch(() => {
+          if (request === pendingPlayback.current)
+            showNotice("Không phát được file nhạc này.");
+        });
+      }
+    } else {
+      if (audio.current?.hasAttribute("src")) {
+        audio.current.removeAttribute("src");
+        audio.current.load();
+      }
+      if (!online(track))
+        showNotice("Đã chọn bài minh họa. Mở nhạc trên máy để thử trình phát.");
+    }
+  }
+
+  async function playResolved(track: Track, request: number) {
+    try {
+      ensureWebAudio();
+      const resume = audioCtxRef.current?.resume();
+      const src = await backend.playback(track.id);
+      await resume;
+      if (request !== pendingPlayback.current || !audio.current) return;
+      setCurrent({ ...track, url: src });
+      const player = audio.current;
+      // Keep one owner of the media source. React must not rewrite src while play() waits.
+      player.crossOrigin = "anonymous";
+      player.src = src;
+      await player.play();
+
+      if (native) {
+        setLyricsData({ id: track.id, loading: true });
+        void backend
+          .lyrics(track.title, track.artist, track.duration, track.id)
+          .then((result) => {
+            setLyricsData((prev) =>
+              prev.id === track.id ? { id: track.id, loading: false, result } : prev,
+            );
+          })
+          .catch(() => {
+            setLyricsData((prev) =>
+              prev.id === track.id ? { id: track.id, loading: false } : prev,
+            );
+          });
+
+        const idxInQueue = liveQueue.current.findIndex((x) => x.id === track.id);
+        if (
+          resolvedTrack(track) &&
+          (liveQueue.current.length <= 2 ||
+            (idxInQueue >= 0 && idxInQueue >= liveQueue.current.length - 2))
+        ) {
+          populateRelatedRadio(
+            track,
+            liveQueue.current.map((x) => x.id),
+          );
+        }
+      }
+    } catch (error) {
+      if (request === pendingPlayback.current) {
+        setCurrent((current) =>
+          current.id === track.id ? { ...current, url: undefined } : current,
+        );
+        if (audio.current?.error) return;
+        showNotice(
+          error instanceof DOMException
+            ? directAudius(track)
+              ? "Chưa phát được từ Audius. Hãy bấm Phát để thử lại."
+              : online(track)
+                ? "Chưa phát được từ YouTube Music. Hãy bấm Phát để thử lại."
+                : "Chưa phát được file này. Hãy bấm Phát để thử lại."
+            : backendMessage(error),
+        );
+      }
+    }
+  }
+
+  async function openLocalPicker() {
+    if (!native) {
+      picker.current?.click();
+      return;
+    }
+    try {
+      const files = (await backend.pick()).map(decorate);
+      if (!files.length) return;
+      applyLibrary(await backend.library());
+      choose(files[0], files);
+      navigate("local");
+    } catch (error) {
+      showNotice(backendMessage(error));
+    }
+  }
+
+  function updatePlaybackTime() {
+    const next = audio.current?.currentTime ?? 0;
+    playbackTimeStore.setPosition(next);
+    const delta = next - heard.current.last;
+    heard.current.last = next;
+    if (delta > 0 && delta < 1.5 && !audio.current?.seeking)
+      heard.current.total += delta;
+    if (
+      !resolvedTrack(current) ||
+      heard.current.total < 5 ||
+      audio.current?.seeking
+    )
+      return;
+    if (heard.current.total >= 30 && recorded30sTrack.current !== current.id) {
+      recorded30sTrack.current = current.id;
+      void backend
+        .recordPlayEvent({
+          track: current,
+          id: current.id,
+          listenedSec: Math.round(heard.current.total),
+          durationSec: Math.round(duration || current.duration || 0),
+          completed: false,
+          earlySkip: false,
+          hourBucket: new Date().getHours(),
+        })
+        .catch(() => {});
+    }
+    if (recordedTrack.current === current.id) return;
+    recordedTrack.current = current.id;
+    void backend
+      .record(current.id)
+      .then(async () => {
+        const [historyIds, library] = await Promise.all([
+          backend.history(),
+          backend.library(),
+        ]);
+        setHistory(historyIds);
+        setLibraryTracks(library.tracks.map(decorate));
+      })
+      .catch((error) => showNotice(backendMessage(error)));
+  }
+
+  async function exportBackup() {
+    if (native) {
+      try { if (await backend.saveBackup()) showNotice("Đã lưu bản sao lưu thư viện."); }
+      catch (error) { showNotice(backendMessage(error)); }
+      return;
+    }
+    const payload = native
+      ? await backend.export()
+      : { version: 1, favorites, playlists, auraTheme, glassTuning };
+    const url = URL.createObjectURL(
+      new Blob([JSON.stringify(payload, null, 2)], {
+        type: "application/json",
+      }),
+    );
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = native
+      ? "dmusic-backup-v1.json"
+      : "dmusic-ui-backup-v1.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+
+  async function importBackup(file: File) {
+    if (file.size > 2_000_000) {
+      showNotice("File dự phòng vượt quá 2 MB.");
+      return;
+    }
+    try {
+      const document = await file.text();
+      const task = libraryWrites.current.then(async () =>
+        applyLibrary(await backend.import(document)),
+      );
+      libraryWrites.current = task.catch(() => {});
+      await task;
+      showNotice("Đã gộp dữ liệu vào thư viện.");
+    } catch (error) {
+      showNotice(backendMessage(error));
+    }
+  }
+
+  function skip(offset: number) {
+    if (android && nativeReady.current) { void backend.player(offset > 0 ? "next" : "previous").catch(e => showNotice(backendMessage(e))); return; }
+    if (!queue.length) return;
+    const next = shuffle
+      ? Math.floor(Math.random() * queue.length)
+      : (((currentIndex + offset) % queue.length) + queue.length) %
+        queue.length;
+    choose(queue[next]);
+  }
+
+  function addFiles(files: FileList | null) {
+    if (!files?.length) return;
+    const next = Array.from(files)
+      .filter(
+        (f) =>
+          f.type.startsWith("audio/") ||
+          /\.(mp3|wav|ogg|m4a|flac|aac)$/i.test(f.name),
+      )
+      .map((f, i) => ({
+        id: `local-${Date.now()}-${i}`,
+        title: f.name.replace(/\.[^.]+$/, ""),
+        artist: "Nhạc trên thiết bị",
+        album: "Tệp cục bộ",
+        duration: 0,
+        image: art.night,
+        accent: activeTheme.accent,
+        mood: "Tệp cục bộ · Hi-Res",
+        url: URL.createObjectURL(f),
+      }));
+    if (!next.length) {
+      showNotice("Hãy chọn file âm thanh MP3, WAV, OGG, M4A hoặc FLAC.");
+      return;
+    }
+    next.forEach((t) => objectUrls.current.add(t.url));
+    setLocalTracks((prev) => [...prev, ...next]);
+    setQueue(next);
+    choose(next[0], next);
+    navigate("local");
+    if (picker.current) picker.current.value = "";
+  }
+
+  function createPlaylist(e: React.FormEvent) {
+    e.preventDefault();
+    const name = newName.trim();
+    if (!name) return;
+    if (native) {
+      void changeLibrary({ kind: "create", name }, (state) => {
+        setNewName("");
+        setCreating(false);
+        setCollection(null);
+        setQuery("");
+        setPage("library");
+        setSelectedPlaylist(state.playlists.at(-1)?.id ?? null);
+      });
+      return;
+    }
+    const item = { id: crypto.randomUUID(), name, ids: [] };
+    setPlaylists((p) => [...p, item]);
+    setNewName("");
+    setCreating(false);
+    setSelectedPlaylist(item.id);
+    setCollection(null);
+    setPage("library");
+  }
+
+  function getCollectionTracks(item: Collection): Promise<Track[]> {
+    if (!native) return Promise.resolve(tracks);
+    let pending = collectionCache.current.get(item.id);
+    if (!pending) {
+      pending = backend.search(item.title, "tracks").then(result => {
+        if (!result.tracks.length) throw "not_found";
+        return result.tracks.map(decorate);
+      }).catch(error => { collectionCache.current.delete(item.id); throw error; });
+      collectionCache.current.set(item.id, pending);
+    }
+    return pending;
+  }
+  function openCollection(item: Collection) {
+    const request = ++collectionRequest.current;
+    if (native) {
+      setCollectionTracks([]); setCollectionLoading(true); setCollectionError("");
+      void getCollectionTracks(item).then(list => { if (request === collectionRequest.current) setCollectionTracks(list); })
+        .catch(error => { if (request === collectionRequest.current) setCollectionError(backendMessage(error)); })
+        .finally(() => { if (request === collectionRequest.current) setCollectionLoading(false); });
+    }
+    setCollection(item);
+    setSelectedPlaylist(null);
+    setPage("home");
+    setQuery("");
+  }
+
+  function addToPlaylist(id: string, track: Track) {
+    if (native) {
+      void changeLibrary({ kind: "add", playlist: id, track: track.id }, () =>
+        showNotice("Đã thêm bài hát vào playlist."),
+      );
+      return;
+    }
+    setPlaylists((prev) =>
+      prev.map((p) =>
+        p.id === id
+          ? { ...p, ids: Array.from(new Set([...p.ids, track.id])) }
+          : p,
+      ),
+    );
+    showNotice("Đã thêm bài hát vào playlist.");
+  }
+
+  async function saveCollection(item: Collection, unique: boolean) {
+    if (unique && playlists.some((playlist) => playlist.name === item.title))
+      return;
+    if (native) {
+      try {
+        const list = await getCollectionTracks(item);
+        await changeLibrary({ kind: "create", name: item.title, tracks: list.map(t => t.id) }, () => showNotice("Đã lưu bộ sưu tập vào thư viện."));
+      } catch (error) { showNotice(backendMessage(error)); }
+    } else {
+      const ids = tracks.map((track) => track.id);
+      setPlaylists((previous) => [
+        ...previous,
+        { id: crypto.randomUUID(), name: item.title, ids },
+      ]);
+      showNotice("Đã lưu bộ sưu tập vào thư viện.");
+    }
+  }
+
+  function setSleepMinutes(minutes: number | null) {
+    setSleepMinutesState(minutes);
+    if (android) void backend.player("sleep", { seconds: (minutes ?? 0) * 60 }).catch(e => showNotice(backendMessage(e)));
+  }
+
+  function selectEqPreset(presetId: EqPresetId) {
+    const found = EQ_PRESETS.find((p) => p.id === presetId);
+    if (!found) return;
+    setEqPreset(presetId);
+    setEqBands({ bass: found.bass, mid: found.mid, treble: found.treble });
+  }
+
+  const filteredCollections = collections.filter(
+    (c) => filter === "all" || c.type === filter,
+  );
+  const activePlaylist = playlists.find((p) => p.id === selectedPlaylist);
+  const matching = allTracks.filter((t) =>
+    normalize(`${t.title} ${t.artist}`).includes(normalize(query)),
+  );
+
+  const searchLayers = useMemo(
+    () => [
+      {
+        value: "tracks",
+        label: "Bài hát",
+        icon: <Music2 size={15} />,
+        items: allTracks.map((t) => ({
+          value: t.id,
+          label: t.title,
+          description: t.artist,
+          keywords: [t.album, t.mood ?? ""],
+        })),
+      },
+      {
+        value: "collections",
+        label: "Bộ sưu tập",
+        icon: <Disc3 size={15} />,
+        items: collections.map((c) => ({
+          value: c.id,
+          label: c.title,
+          description: c.subtitle,
+        })),
+      },
+      {
+        value: "playlists",
+        label: "Playlist",
+        icon: <ListMusic size={15} />,
+        items: playlists.map((p) => ({
+          value: p.id,
+          label: p.name,
+          description: `${p.ids.length} bài hát`,
+        })),
+      },
+    ],
+    [allTracks, playlists],
+  );
+
+  function updateQueue(next: Track[]) {
+    setQueue(next);
+    if (android && nativeReady.current) {
+      const id = nativeReady.current;
+      const retained = next.some(t => t.id === id) ? next : [current, ...next];
+      nativeWrites.current = nativeWrites.current.catch(() => {}).then(() => backend.startPlayer(retained, id, true)).catch(e => showNotice(backendMessage(e)));
+    }
+  }
+  nativeActions.current = {
+    togglePlay,
+    skip,
+    toggleFavorite: () => {
+      if (current.id && current.id !== "idle") toggleFavorite(current.id);
+    },
+    seekTo,
+    playTrackById: (target: string) => {
+      const pool = [
+        ...liveQueue.current,
+        ...(homeRec?.shortcuts ?? []),
+        ...(homeRec?.discover ?? []),
+        ...allTracks,
+      ];
+      const found = pool.find((t) => t.id === target);
+      if (found) choose(decorate(found));
+    },
+  };
+  useEffect(() => {
+    if (!native || android) return;
+    let disposed = false;
+    const offAction = listen<string>("player-action", (e) => {
+      if (disposed) return;
+      if (e.payload === "toggle") nativeActions.current.togglePlay();
+      if (e.payload === "previous") nativeActions.current.skip(-1);
+      if (e.payload === "next") nativeActions.current.skip(1);
+      if (e.payload === "favorite") nativeActions.current.toggleFavorite();
+    });
+    const offSeek = listen<number>("player-seek", (e) => {
+      if (disposed) return;
+      if (typeof e.payload === "number" && Number.isFinite(e.payload)) {
+        nativeActions.current.seekTo(e.payload);
+      }
+    });
+    const offPlayTrack = listen<string>("player-play-track", (e) => {
+      if (disposed || typeof e.payload !== "string") return;
+      nativeActions.current.playTrackById(e.payload);
+    });
+    return () => {
+      disposed = true;
+      void offAction.then((f) => f());
+      void offSeek.then((f) => f());
+      void offPlayTrack.then((f) => f());
+    };
+  }, []);
+  const widgetQuickPicks = useMemo(() => {
+    const pool = [
+      ...queue,
+      ...(homeRec?.shortcuts ?? []),
+      ...(homeRec?.discover ?? []),
+      ...allTracks,
+    ];
+    const seen = new Set<string>();
+    const out: Array<{ id: string; title: string; artist: string; image: string }> = [];
+    for (const raw of pool) {
+      if (!raw || raw.id === "idle" || raw.id === current.id || seen.has(raw.id)) continue;
+      seen.add(raw.id);
+      out.push({
+        id: raw.id,
+        title: raw.title,
+        artist: raw.artist,
+        image: raw.image || "/dmusic-icon.png",
+      });
+      if (out.length >= 5) break;
+    }
+    return out;
+  }, [queue, homeRec, allTracks, current.id]);
+  useEffect(() => {
+    if (!native || android || !systemWidgetPinned) return;
+    let lastSentAt = 0;
+    let disposed = false;
+    const push = (pos: number, dur: number) => {
+      if (disposed) return;
+      lastSentAt = Date.now();
+      void invoke("publish_widget_state", {
+        state: {
+          title: current.title,
+          artist: current.artist,
+          image: current.image,
+          playing,
+          position: pos,
+          duration: dur,
+          liked,
+          accent: trackAccent,
+          quickPicks: widgetQuickPicks,
+        },
+      }).catch(() => {});
+    };
+    const snap = playbackTimeStore.getSnapshot();
+    push(snap.position, duration || snap.duration);
+    const unsub = playbackTimeStore.subscribe(() => {
+      const next = playbackTimeStore.getSnapshot();
+      const now = Date.now();
+      if (now - lastSentAt >= 950) {
+        push(next.position, duration || next.duration);
+      }
+    });
+    return () => {
+      disposed = true;
+      unsub();
+    };
+  }, [systemWidgetPinned, current, playing, duration, liked, trackAccent, widgetQuickPicks]);
+  useEffect(() => {
+    if (!openTrackMenu) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (!(e.target instanceof Element) || !e.target.closest(".track-menu")) {
+        setOpenTrackMenu(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpenTrackMenu(null);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openTrackMenu]);
+  useEffect(() => {
+    if (!android) return;
+    const syncInsets = () => {
+      void backend
+        .systemInsets()
+        .then(({ top, bottom }) => {
+          const safeTop = Number.isFinite(top) && top > 0 ? Math.round(top) : 0;
+          const safeBottom = Number.isFinite(bottom) && bottom > 0 ? Math.round(bottom) : 0;
+          document.documentElement.style.setProperty("--app-safe-top", `${safeTop}px`);
+          document.documentElement.style.setProperty("--app-safe-bottom", `${safeBottom}px`);
+        })
+        .catch(() => {});
+    };
+    syncInsets();
+    const timer = window.setTimeout(syncInsets, 300);
+    window.addEventListener("resize", syncInsets);
+    window.addEventListener("orientationchange", syncInsets);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("resize", syncInsets);
+      window.removeEventListener("orientationchange", syncInsets);
+    };
+  }, []);
+  useEffect(() => {
+    if (!android) return;
+    void backend.player("volume", { volume }).catch(() => {});
+  }, [volume]);
+  useEffect(() => {
+    if (!android) return;
+    void backend.player("options", { shuffle, repeat }).catch(() => {});
+  }, [shuffle, repeat]);
+  useEffect(() => {
+    if (!android) return;
+    void backend.player("equalizer", eqBands).catch(() => {});
+  }, [eqBands]);
+  useEffect(() => {
+    if (!android) return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function poll() {
+      try {
+        const state = await backend.player("state");
+        if (disposed) return;
+        if (state.id && !nativeStarting.current) {
+          nativeReady.current = state.id;
+          setCurrent(prev => prev.id === state.id ? (prev.url === "native:player" ? prev : { ...prev, url: "native:player" }) : { ...(liveQueue.current.find(t => t.id === state.id) ?? { id: state.id, title: state.title, artist: state.artist, image: "", duration: state.duration, album: "" }), url: "native:player" });
+          setPlaying(prev => prev === state.playing ? prev : state.playing);
+          playbackTimeStore.setTime(state.position, state.duration);
+          setDuration(prev => Math.abs(prev - state.duration) < 0.5 ? prev : state.duration);
+          const nextSleep = state.sleepRemaining > 0 ? state.sleepRemaining : null;
+          setSleepRemainingSec(prev => prev === nextSleep ? prev : nextSleep);
+          if (state.sleepRemaining > 0) nativeSleepActive.current = true;
+          else if (nativeSleepActive.current) { nativeSleepActive.current = false; setSleepMinutesState(null); }
+          if (state.position >= 5 && recordedTrack.current !== state.id) {
+            recordedTrack.current = state.id;
+            void backend.record(state.id).then(() => backend.history()).then(setHistory).catch(() => {});
+          }
+        }
+        if (state.error && state.error !== nativeError.current) { nativeError.current = state.error; showNotice(`Không phát được nguồn nhạc (${state.error}). Hãy thử lại hoặc chọn bài khác.`); }
+        if (!state.error) nativeError.current = "";
+      } catch { /* The service may be starting. Retry while the UI is mounted. */ }
+      if (!disposed) timer = setTimeout(poll, 750);
+    }
+    void poll();
+    return () => { disposed = true; clearTimeout(timer); };
+  }, []);
+  useEffect(() => {
+    if (android || !("mediaSession" in navigator)) return;
+    navigator.mediaSession.metadata = new MediaMetadata({ title: current.title, artist: current.artist, album: current.album, artwork: current.image ? [{ src: current.image }] : [] });
+    navigator.mediaSession.playbackState = playing ? "playing" : "paused";
+    navigator.mediaSession.setActionHandler("play", () => { void playCurrent(); });
+    navigator.mediaSession.setActionHandler("pause", () => audio.current?.pause());
+    navigator.mediaSession.setActionHandler("previoustrack", () => skip(-1));
+    navigator.mediaSession.setActionHandler("nexttrack", () => skip(1));
+    navigator.mediaSession.setActionHandler("seekto", e => { if (e.seekTime !== undefined) seekTo(e.seekTime); });
+    return () => { for (const action of ["play", "pause", "previoustrack", "nexttrack", "seekto"] as MediaSessionAction[]) navigator.mediaSession.setActionHandler(action, null); };
+  }, [current, playing, queue, shuffle]);
+
+  const widgetProps = {
+    current,
+    queue,
+    playing,
+    duration,
+    liked,
+    favoritesCount: favorites.length,
+    analyser,
+    reduced,
+    eqPreset,
+    sleepRemainingSec,
+    auraTheme,
+    glassTuning,
+    isAndroid: android,
+    systemWidgetPinned,
+    onTogglePlay: togglePlay,
+    onSkip: skip,
+    onSeek: seekTo,
+    onToggleFavorite: toggleFavorite,
+    onChooseTrack: (t: Track) => choose(t, undefined, { radio: native && resolvedTrack(t) }),
+    onOpenCollection: openCollection,
+    onSelectEqPreset: selectEqPreset,
+    onSetSleepMinutes: setSleepMinutes,
+    onUpdateGlassTuning: setGlassTuning,
+    onPinSystemWidget: pinSystemWidget,
+    onOpenWidgetStudio: () => navigate("widgets"),
+    onOpenFullPlayer: () => setFullPlayer(true),
+  };
+
+  function trackRows(list: Track[], options?: { radioOnSelect?: boolean }) {
+    const startRadio = Boolean(options?.radioOnSelect);
+    return list.length ? (
+      <div className="track-table">
+        <div className="table-heading">
+          <span>#</span>
+          <span>Tiêu đề</span>
+          <span className="album-column">Album</span>
+          <span />
+          <Clock3 size={15} />
+          <span />
+        </div>
+        {list.map((track, i) => (
+          <div
+            className={`track-row ${track.id === current.id ? "current-track" : ""}`}
+            key={track.id}
+          >
+            <button
+              type="button"
+              className="row-index"
+              aria-label={`${resolvedTrack(track) ? "Phát" : "Chọn"} ${track.title}`}
+              onClick={() => choose(track, startRadio ? undefined : list, startRadio ? { radio: true } : undefined)}
+            >
+              {track.id === current.id ? (
+                <AudioLines size={17} />
+              ) : (
+                <>
+                  <span>{i + 1}</span>
+                  <Play className="hover-play" size={16} />
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              className="track-title"
+              onClick={() => choose(track, startRadio ? undefined : list, startRadio ? { radio: true } : undefined)}
+            >
+              <Artwork src={track.image} loading="lazy" />
+              <span>
+                <strong>{track.title}</strong>
+                <small>
+                  {track.artist}
+                  {track.id.startsWith("yt:")
+                    ? " · YouTube"
+                    : online(track)
+                      ? " · YouTube Music"
+                      : directAudius(track)
+                        ? " · Audius"
+                        : ""}
+                </small>
+              </span>
+            </button>
+            <span className="album-column">{track.album}</span>
+            <IconButton
+              label={
+                favorites.includes(track.id)
+                  ? `Bỏ yêu thích ${track.title}`
+                  : `Yêu thích ${track.title}`
+              }
+              active={favorites.includes(track.id)}
+              onClick={() => toggleFavorite(track.id)}
+            >
+              <Heart
+                size={16}
+                fill={favorites.includes(track.id) ? "currentColor" : "none"}
+              />
+            </IconButton>
+            <span className="track-time">
+              {track.duration ? time(track.duration) : "—"}
+            </span>
+            <div className="track-menu">
+              <button
+                type="button"
+                className="icon-button track-more-trigger"
+                aria-label={`Tùy chọn ${track.title}`}
+                aria-expanded={openTrackMenu === track.id}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setOpenTrackMenu((prev) => (prev === track.id ? null : track.id));
+                }}
+              >
+                <Ellipsis size={18} />
+              </button>
+              {openTrackMenu === track.id && (
+                <div
+                  className="track-popover-menu css-glass-widget"
+                  role="dialog"
+                  aria-label={`Menu ${track.title}`}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="track-popover-title">{track.title}</div>
+                  <div className="popover-action-list">
+                    {native && resolvedTrack(track) && (
+                      <button
+                        type="button"
+                        className="popover-action-btn"
+                        onClick={() => {
+                          setOpenTrackMenu(null);
+                          choose(track, undefined, { radio: true });
+                          showNotice("Đang tạo Radio các bài hát liên quan...");
+                        }}
+                      >
+                        <Radio size={15} /> Phát Radio liên quan
+                      </button>
+                    )}
+                    {online(track) && (
+                      <button
+                        type="button"
+                        className="popover-action-btn"
+                        onClick={() => {
+                          setOpenTrackMenu(null);
+                          void backend
+                            .open(track.id)
+                            .catch((error) => showNotice(backendMessage(error)));
+                        }}
+                      >
+                        <Play size={15} /> Mở YouTube Music
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="popover-action-btn"
+                      onClick={() => {
+                        setOpenTrackMenu(null);
+                        updateQueue([...queue, track]);
+                        showNotice("Đã thêm vào hàng đợi.");
+                      }}
+                    >
+                      <ListMusic size={15} /> Thêm vào hàng đợi
+                    </button>
+                    {playlists.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className="popover-action-btn"
+                        onClick={() => {
+                          setOpenTrackMenu(null);
+                          addToPlaylist(p.id, track);
+                        }}
+                      >
+                        <Plus size={15} />
+                        <span>Thêm vào {p.name}</span>
+                      </button>
+                    ))}
+                    {native &&
+                      activePlaylist &&
+                      ([-1, 1] as const).map((offset) => (
+                        <button
+                          key={offset}
+                          type="button"
+                          className="popover-action-btn"
+                          onClick={() => {
+                            setOpenTrackMenu(null);
+                            void changeLibrary({
+                              kind: "move",
+                              playlist: activePlaylist.id,
+                              track: track.id,
+                              offset,
+                            });
+                          }}
+                        >
+                          {offset === -1
+                            ? "Đưa lên một vị trí"
+                            : "Đưa xuống một vị trí"}
+                        </button>
+                      ))}
+                    {activePlaylist && (
+                      <button
+                        type="button"
+                        className="popover-action-btn is-danger"
+                        onClick={() => {
+                          setOpenTrackMenu(null);
+                          if (native) {
+                            void changeLibrary({
+                              kind: "remove",
+                              playlist: activePlaylist.id,
+                              track: track.id,
+                            });
+                            return;
+                          }
+                          setPlaylists((prev) =>
+                            prev.map((p) =>
+                              p.id === activePlaylist.id
+                                ? {
+                                    ...p,
+                                    ids: p.ids.filter((id) => id !== track.id),
+                                  }
+                                : p,
+                            ),
+                          );
+                        }}
+                      >
+                        <X size={15} /> Xóa khỏi playlist
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+    ) : (
+      <div className="empty-state">
+        <Music2 size={36} />
+        <h2>
+          {query ? "Chưa tìm thấy bài hát" : "Một khoảng trống cho âm nhạc"}
+        </h2>
+        <p>
+          {query
+            ? "Thử tên bài hát hoặc nghệ sĩ khác trong bộ dữ liệu mẫu."
+            : "Thêm bài hát yêu thích để tạo nên không gian của bạn."}
+        </p>
+        <button
+          type="button"
+          className="text-action"
+          onClick={() => navigate("home")}
+        >
+          Khám phá âm nhạc <ArrowRight size={16} />
+        </button>
+      </div>
+    );
+  }
+
+  function renderContent() {
+    if (native && query.trim()) {
+      const savedMatches = matching.filter((track) => !track.id.startsWith("demo-"));
+      return (
+        <>
+          <GlassTabs
+            aria-label="Nguồn nhạc"
+            value={searchSource}
+            onValueChange={setSearchSource}
+            options={[
+              { value: "youtube", label: "YouTube Music & YT" },
+              { value: "audius", label: "Audius" },
+            ]}
+          />
+          {searchSource === "audius" ? (
+            <>
+              <div className="page-title">
+                <h1>Kết quả tìm kiếm</h1>
+                <p>{query.trim()}</p>
+              </div>
+              <AudiusCatalog query={query.trim()} renderTracks={trackRows} />
+              {savedMatches.length > 0 && (
+                <section className="catalog-section">
+                  <div className="section-heading"><h2>Trong thư viện của bạn</h2></div>
+                  {trackRows(savedMatches)}
+                </section>
+              )}
+            </>
+          ) : (
+            <OnlineCatalog
+              query={query}
+              enabled={providerEnabled}
+              local={savedMatches}
+              renderTracks={trackRows}
+            />
+          )}
+        </>
+      );
+    }
+    if (query.trim() || page === "search") {
+      return (
+        <>
+          <div className="page-title">
+            <h1>{query ? "Kết quả tìm kiếm" : "Tìm giai điệu của bạn"}</h1>
+            <p>
+              {query
+                ? `${matching.length} bài hát trong bản xem trước`
+                : "Tìm nhanh qua thanh kính đa tầng hoặc khám phá bộ sưu tập theo tâm trạng."}
+            </p>
+          </div>
+          {!query && (
+            <div className="search-spotlight">
+              <GlassSearch
+                label="Tìm nhanh đa tầng"
+                placeholder="Tìm bài hát, bộ sưu tập, playlist..."
+                className="w-full max-w-xl"
+                layers={searchLayers}
+                layersAfter={900}
+                onAction={(item, layer) => {
+                  if (layer.value === "tracks") {
+                    const found = allTracks.find((t) => t.id === item.value);
+                    if (found) choose(found);
+                  } else if (layer.value === "collections") {
+                    const found = collections.find((c) => c.id === item.value);
+                    if (found) openCollection(found);
+                  } else if (layer.value === "playlists") {
+                    setSelectedPlaylist(item.value);
+                    setPage("library");
+                  }
+                }}
+              />
+            </div>
+          )}
+          {query ? (
+            trackRows(matching)
+          ) : (
+            <>
+              <h2 className="section-title">Khám phá theo cảm hứng</h2>
+              <div className="browse-grid">
+                {collections.map((c) => (
+                  <button
+                    type="button"
+                    key={c.id}
+                    className="album-card"
+                    onClick={() => openCollection(c)}
+                  >
+                    <Cover collection={c} />
+                    <strong>{c.title}</strong>
+                    <small>{c.subtitle}</small>
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+        </>
+      );
+    }
+
+    if (page === "widgets") {
+      return <WidgetStudioPage {...widgetProps} />;
+    }
+
+    if (page === "youtube") {
+      return (
+        <YouTubeView
+          accent={trackAccent}
+          onPauseAudio={pauseAudio}
+          onNotify={showNotice}
+        />
+      );
+    }
+
+    if (page === "settings") {
+      return (
+        <>
+          <div className="page-title">
+            <h1>Cài đặt</h1>
+            <p>
+              Không gian âm nhạc & quang học Liquid Glass, theo cách của bạn.
+            </p>
+          </div>
+
+          {native && !android && <div className="settings-group"><h2>Chạy nền</h2><p>Đóng cửa sổ để tiếp tục nghe. Mở lại hoặc thoát ứng dụng từ biểu tượng DMusic dưới khay hệ thống.</p><GlassButton onClick={() => void getCurrentWindow().close().catch(e => showNotice(backendMessage(e)))}>Ẩn xuống khay hệ thống</GlassButton></div>}
+          <div className="settings-group">
+            <h2>Chủ đề ánh sáng Aura</h2>
+            <p>
+              Chuyển chủ đề để kích hoạt hiệu ứng sóng khúc xạ{" "}
+              <strong>sweepPage</strong> toàn màn hình.
+            </p>
+            <div className="aura-picker-grid">
+              {AURA_THEME_LIST.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  className={`aura-theme-card ${auraTheme === t.id ? "is-active" : ""}`}
+                  onClick={(e) => changeAura(t.id, e.currentTarget)}
+                >
+                  <span className="aura-swatches">
+                    {t.swatchColors.map((hex, i) => (
+                      <i key={i} style={{ background: hex }} />
+                    ))}
+                  </span>
+                  <strong>{t.name}</strong>
+                  <small>{t.subtitle}</small>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="settings-group">
+            <h2>Giao diện & trải nghiệm</h2>
+            <div className="setting-row">
+              <span>
+                <strong>Giảm hiệu ứng</strong>
+                <small>
+                  Giảm chuyển động và chuyển sang bề mặt kính CSS tiết kiệm pin.
+                </small>
+              </span>
+              <GlassSwitch
+                label="Giảm hiệu ứng"
+                checked={reduced}
+                onChange={setReduced}
+                color={activeTheme.accent}
+                size="md"
+                theme="dark"
+              />
+            </div>
+            <div className="setting-row">
+              <span>
+                <strong>Kính động trực tiếp (Live Glass)</strong>
+                <small>Khúc xạ quang học theo thời gian thực cho các bề mặt kính.</small>
+              </span>
+              <GlassSwitch
+                label="Kính động trực tiếp (Live Glass)"
+                checked={glassTuning.liveGlass}
+                onChange={(liveGlass) =>
+                  setGlassTuning((prev) => ({ ...prev, liveGlass }))
+                }
+                color="#3cc8ff"
+                size="md"
+                theme="dark"
+              />
+            </div>
+            <div className="setting-row">
+              <span>
+                <strong>{android ? "Widget màn hình chính" : "Widget nền Desktop"}</strong>
+                <small>
+                  {android
+                    ? "Ghim mini-player DMusic trực tiếp ra màn hình chính điện thoại."
+                    : "Ghim mini-player DMusic cố định trên màn hình Desktop Windows."}
+                </small>
+              </span>
+              <GlassButton
+                size="sm"
+                material="clear"
+                icon={systemWidgetPinned && !android ? <PinOff size={15} /> : <Pin size={15} />}
+                iconPosition="start"
+                onClick={pinSystemWidget}
+              >
+                {android
+                  ? "Ghim ra màn hình chính"
+                  : systemWidgetPinned
+                    ? "Đang ghim trên Desktop"
+                    : "Ghim ra Desktop"}
+              </GlassButton>
+            </div>
+          </div>
+
+          <div className="settings-group">
+            <h2>Cập nhật ứng dụng</h2>
+            <div className="setting-row">
+              <span>
+                <strong>DMusic v{appVersion}</strong>
+                <small>
+                  {updateInfo?.available
+                    ? `Đã có phiên bản mới v${updateInfo.latestVersion}${updateInfo.notes ? ` · ${updateInfo.notes}` : ""}`
+                    : "Tự động kiểm tra và cập nhật không cần tải lại thủ công."}
+                </small>
+              </span>
+              <div className="update-actions-row">
+                <button
+                  type="button"
+                  className="secondary-action"
+                  disabled={updateChecking || updateInstalling}
+                  onClick={handleCheckUpdate}
+                >
+                  <RefreshCw size={14} className={updateChecking ? "spin" : undefined} />{" "}
+                  {updateChecking ? "Đang kiểm tra…" : "Kiểm tra cập nhật"}
+                </button>
+                {updateInfo?.available && (
+                  <GlassButton
+                    size="sm"
+                    material="tinted"
+                    className="bg-[#d83943] text-white"
+                    disabled={updateInstalling}
+                    icon={<Download size={14} />}
+                    iconPosition="start"
+                    onClick={handleInstallUpdate}
+                  >
+                    {updateInstalling
+                      ? "Đang cập nhật…"
+                      : android
+                        ? "Tải & Cài đặt APK"
+                        : "Cập nhật & Khởi động lại"}
+                  </GlassButton>
+                )}
+              </div>
+            </div>
+            {updateProgress && (
+              <div className="update-progress-wrap" role="status" aria-live="polite">
+                <div className="update-progress-bar">
+                  <span style={{ width: `${updateProgress.percent ?? 15}%` }} />
+                </div>
+                <small>
+                  {updateProgress.message}
+                  {updateProgress.percent !== null ? ` (${updateProgress.percent}%)` : ""}
+                </small>
+              </div>
+            )}
+          </div>
+
+          {native && (
+            <div className="settings-group">
+              <h2>Nguồn trực tuyến</h2>
+              <div className="setting-row">
+                <span>
+                  YouTube Music <small>Nguồn metadata thử nghiệm</small>
+                </span>
+                <GlassSwitch
+                  label="Bật nguồn YouTube Music"
+                  checked={providerEnabled}
+                  onChange={(enabled) => {
+                    void backend
+                      .setProvider(enabled)
+                      .then(() => setProviderEnabled(enabled))
+                      .catch((error) => showNotice(backendMessage(error)));
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="settings-group">
+            <h2>Dữ liệu thư viện</h2>
+            <p>
+              {native
+                ? "Sao lưu yêu thích và playlist thành JSON. Tệp nhạc trên thiết bị được giữ riêng."
+                : "Xuất dữ liệu dùng thử thành JSON."}
+            </p>
+            <GlassActionButton
+              size="md"
+              material="tinted"
+              className="bg-[#d83943] text-white"
+              pendingLabel="Đang xuất file"
+              successLabel="Đã xuất JSON"
+              resetAfter={2400}
+              icon={<ArrowDownToLine size={16} />}
+              onAction={() =>
+                exportBackup().catch((error) => {
+                  showNotice(backendMessage(error));
+                  throw error;
+                })
+              }
+            >
+              Xuất thư viện
+            </GlassActionButton>
+            {native && (
+              <button
+                className="secondary-action"
+                onClick={() => importPicker.current?.click()}
+              >
+                Gộp bản sao lưu JSON
+              </button>
+            )}
+          </div>
+        </>
+      );
+    }
+
+    if (page === "local") {
+      return (
+        <>
+          <div className="page-title title-with-action">
+            <div>
+              <h1>Nhạc trên thiết bị</h1>
+              <p>{deviceTracks.length} bài hát · Chỉ trên máy này</p>
+            </div>
+            <GlassButton
+              size="md"
+              material="clear"
+              icon={<FolderOpen size={16} />}
+              iconPosition="start"
+              onClick={() => void openLocalPicker()}
+            >
+              Mở file nhạc
+            </GlassButton>
+          </div>
+          {trackRows(deviceTracks)}
+        </>
+      );
+    }
+
+    if (page === "favorites") {
+      return (
+        <>
+          <div className="collection-hero favorite-hero">
+            <div className="large-heart">
+              <Heart size={64} fill="currentColor" />
+            </div>
+            <div>
+              <h1>Bài hát yêu thích</h1>
+              <p>Những giai điệu bạn muốn giữ lại.</p>
+              <span>
+                Thư viện của bạn <b>·</b>{" "}
+                {allTracks.filter((t) => favorites.includes(t.id)).length} bài
+                hát
+              </span>
+            </div>
+          </div>
+          {trackRows(allTracks.filter((t) => favorites.includes(t.id)))}
+        </>
+      );
+    }
+
+    if (page === "history") {
+      return (
+        <>
+          <div className="page-title">
+            <h1>Lịch sử nghe</h1>
+          </div>
+          {history.length > 0 && (
+            <button
+              className="secondary-action"
+              onClick={() => {
+                if (window.confirm("Xóa lịch sử nghe trên thiết bị?"))
+                  void backend
+                    .clearHistory()
+                    .then(() => setHistory([]))
+                    .catch((error) => showNotice(backendMessage(error)));
+              }}
+            >
+              Xóa lịch sử
+            </button>
+          )}
+          {trackRows(
+            history.flatMap((id) =>
+              allTracks.filter((track) => track.id === id),
+            ),
+          )}
+        </>
+      );
+    }
+
+    if (activePlaylist) {
+      return (
+        <>
+          <div className="collection-hero">
+            <div className="playlist-placeholder">
+              <Music2 size={64} />
+            </div>
+            <div>
+              <h1>{activePlaylist.name}</h1>
+              <p>Playlist của bạn</p>
+              <span>{activePlaylist.ids.length} bài hát</span>
+            </div>
+          </div>
+          {native && (
+            <div className="playlist-controls">
+              {playlistEdit === null && (
+                <>
+                  <button
+                    className="secondary-action"
+                    onClick={() => {
+                      setPlaylistName(activePlaylist.name);
+                      setPlaylistEdit("rename");
+                    }}
+                  >
+                    Đổi tên
+                  </button>
+                  <button
+                    className="secondary-action"
+                    onClick={() => setPlaylistEdit("delete")}
+                  >
+                    Xóa playlist
+                  </button>
+                </>
+              )}
+              {playlistEdit === "rename" && (
+                <form
+                  className="create-form"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void changeLibrary(
+                      {
+                        kind: "rename",
+                        id: activePlaylist.id,
+                        name: playlistName,
+                      },
+                      () => setPlaylistEdit(null),
+                    );
+                  }}
+                >
+                  <input
+                    aria-label="Tên playlist mới"
+                    maxLength={80}
+                    value={playlistName}
+                    onChange={(event) => setPlaylistName(event.target.value)}
+                  />
+                  <button className="secondary-action" type="submit">
+                    Lưu tên
+                  </button>
+                  <button
+                    className="secondary-action"
+                    type="button"
+                    onClick={() => setPlaylistEdit(null)}
+                  >
+                    Hủy
+                  </button>
+                </form>
+              )}
+              {playlistEdit === "delete" && (
+                <>
+                  <span>Xóa “{activePlaylist.name}”?</span>
+                  <button
+                    className="secondary-action"
+                    onClick={() =>
+                      void changeLibrary(
+                        { kind: "delete", id: activePlaylist.id },
+                        () => setSelectedPlaylist(null),
+                      )
+                    }
+                  >
+                    Xác nhận xóa
+                  </button>
+                  <button
+                    className="secondary-action"
+                    onClick={() => setPlaylistEdit(null)}
+                  >
+                    Hủy
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+          {trackRows(
+            activePlaylist.ids.flatMap((id) =>
+              allTracks.filter((track) => track.id === id),
+            ),
+          )}
+        </>
+      );
+    }
+
+    if (collection) {
+      return (
+        <>
+          <div className="collection-hero">
+            <Cover collection={collection} />
+            <div>
+              <h1>{collection.title}</h1>
+              <p>{collection.subtitle}</p>
+              <span>
+                DMusic <b>·</b> {native ? "Tuyển chọn từ YouTube Music" : "Bộ sưu tập minh họa"} <b>·</b> {native ? collectionTracks.length : tracks.length} bài
+                hát
+              </span>
+              <div className="collection-actions">
+                <GlassButton
+                  size="lg"
+                  material="tinted"
+                  className="bg-[#d83943] text-white"
+                  onClick={() => { const list = native ? collectionTracks : tracks; if (list[0]) choose(list[0], list); }}
+                  disabled={native && !collectionTracks.length}
+                  icon={<Play size={18} fill="currentColor" />}
+                  iconPosition="start"
+                >
+                  Phát bộ sưu tập
+                </GlassButton>
+                <IconButton
+                  label="Thêm bộ sưu tập vào thư viện"
+                  onClick={() => saveCollection(collection, false)}
+                >
+                  <Plus size={22} />
+                </IconButton>
+              </div>
+            </div>
+          </div>
+          {collectionLoading && <p role="status">Đang tải bộ sưu tập…</p>}
+          {collectionError && <div role="alert"><p>{collectionError}</p><button className="secondary-action" onClick={() => openCollection(collection)}>Thử lại</button></div>}
+          {trackRows(native ? collectionTracks : tracks)}
+        </>
+      );
+    }
+
+    if (page === "library") {
+      return (
+        <>
+          <div className="page-title title-with-action">
+            <div>
+              <h1>Thư viện của bạn</h1>
+              <p>Mọi giai điệu thân quen, ở một nơi.</p>
+            </div>
+            <GlassButton
+              size="md"
+              material="clear"
+              icon={<Plus size={16} />}
+              iconPosition="start"
+              onClick={() => setCreating(true)}
+            >
+              Tạo playlist
+            </GlassButton>
+          </div>
+          <div className="library-grid">
+            {native && (
+              <button
+                type="button"
+                className="library-tile album-card"
+                onClick={() => navigate("history")}
+              >
+                <div className="playlist-placeholder">
+                  <Clock3 size={44} />
+                </div>
+                <strong>Lịch sử nghe</strong>
+              </button>
+            )}
+            <button
+              type="button"
+              className="library-tile album-card"
+              onClick={() => navigate("favorites")}
+            >
+              <div className="large-heart">
+                <Heart size={44} fill="currentColor" />
+              </div>
+              <strong>Bài hát yêu thích</strong>
+              <small>{favorites.length} bài hát</small>
+            </button>
+            {playlists.map((p) => (
+              <button
+                type="button"
+                className="library-tile album-card"
+                key={p.id}
+                onClick={() => setSelectedPlaylist(p.id)}
+              >
+                <div className="playlist-placeholder">
+                  <Music2 size={44} />
+                </div>
+                <strong>{p.name}</strong>
+                <small>{p.ids.length} bài hát</small>
+              </button>
+            ))}
+          </div>
+          <h2 className="section-title">Nhạc trên thiết bị</h2>
+          {trackRows(deviceTracks)}
+        </>
+      );
+    }
+
+    return (
+      <>
+        <div className="home-toolbar">
+          <GlassTabs
+            aria-label="Lọc nội dung"
+            size="md"
+            value={filter}
+            onValueChange={setFilter}
+            highlightClassName="bg-[#f2edf0]"
+            options={[
+              { value: "all", label: "Tất cả" },
+              { value: "music", label: "Âm nhạc" },
+              { value: "chill", label: "Chill" },
+            ]}
+            className="content-tabs"
+          />
+          <button
+            type="button"
+            className="home-studio-pill"
+            onClick={() => navigate("widgets")}
+          >
+            <Sparkles size={14} /> Studio Widget
+          </button>
+        </div>
+
+        <section className="hero">
+          <img
+            className="hero-image"
+            src={art.city}
+            crossOrigin="anonymous"
+            alt="Thành phố về đêm"
+          />
+          <div
+            className="hero-overlay"
+            style={{
+              background: `linear-gradient(100deg, rgba(7,7,14,0.88) 0%, rgba(16,12,24,0.52) 48%, ${activeTheme.accent}2e 100%), linear-gradient(0deg, rgba(7,7,14,0.72) 0%, transparent 55%)`,
+            }}
+          />
+          <div className="hero-copy">
+            <div className="hero-badge-row">
+              <GlassBadge
+                tint={0.62}
+                className="bg-white/20 text-white text-[10px] font-bold tracking-wider"
+                dotColor={activeTheme.accentSoft}
+              >
+                AURA
+              </GlassBadge>
+              <span className="hero-theme-chip">{activeTheme.name}</span>
+            </div>
+            <h1>
+              {native && homeRec?.greeting ? (
+                homeRec.greeting
+              ) : (
+                <>
+                  Để âm nhạc
+                  <br />
+                  dẫn lối đêm nay.
+                </>
+              )}
+            </h1>
+            <p>
+              {native && homeRec?.subtitle
+                ? homeRec.subtitle
+                : "Bỏ lại ồn ào. Khám phá không gian âm thanh xuyên qua lớp kính lỏng."}
+            </p>
+            <div className="hero-actions">
+              <GlassButton
+                size="lg"
+                material="tinted"
+                className="bg-[#d83943] text-white"
+                icon={<Play size={17} fill="currentColor" />}
+                iconPosition="start"
+                onClick={() => {
+                  if (native)
+                    document.getElementById("nghe-truc-tiep")?.scrollIntoView();
+                  else openCollection(collections[0]);
+                }}
+              >
+                {native ? "Nghe trực tiếp" : "Khám phá ngay"}
+              </GlassButton>
+              <GlassActionButton
+                size="lg"
+                material="clear"
+                resetKey={heroSavedKey}
+                resetAfter={2600}
+                pendingLabel="Đang lưu"
+                successLabel="Đã lưu"
+                icon={<Plus size={18} />}
+                onAction={() => {
+                  if (native) return getCollectionTracks(collections[0]).then(list => changeLibrary({ kind: "create", name: collections[0].title, tracks: list.map(t => t.id) }, () => setHeroSavedKey(key => key + 1)));
+                  setPlaylists((prev) =>
+                    prev.some((p) => p.name === collections[0].title)
+                      ? prev
+                      : [
+                          ...prev,
+                          {
+                            id: crypto.randomUUID(),
+                            name: collections[0].title,
+                            ids: tracks.map((t) => t.id),
+                          },
+                        ],
+                  );
+                  setHeroSavedKey((k) => k + 1);
+                  showNotice("Đã lưu Đêm thành phố vào thư viện.");
+                  return Promise.resolve();
+                }}
+              >
+                Lưu mix
+              </GlassActionButton>
+            </div>
+          </div>
+
+          <div className="hero-float-preview" aria-hidden="true">
+            <div className="hero-float-card">
+              <Artwork src={current.image} />
+              <div className="hero-float-meta">
+                <span>Đang chọn</span>
+                <strong>{current.title}</strong>
+                <AudioSpectrum
+                  analyser={analyser}
+                  playing={playing}
+                  accent={trackAccent}
+                  bars={10}
+                  height={20}
+                  reduced={reduced}
+                />
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <HomeWidgetDeck {...widgetProps} />
+
+        {native && homeRec && homeRec.shortcuts.length > 0 && (
+          <section className="recent-section" aria-label="Nghe lại nhanh">
+            <div className="section-heading">
+              <h2>Nghe lại nhanh</h2>
+              <button
+                type="button"
+                className="section-link-btn"
+                disabled={homeRecLoading}
+                onClick={refreshHomeRecommendations}
+              >
+                <RefreshCw size={14} className={homeRecLoading ? "spin" : undefined} /> Làm mới đề xuất
+              </button>
+            </div>
+            <div className="recent-grid">
+              {homeRec.shortcuts.slice(0, 8).map((t) => (
+                <button
+                  type="button"
+                  key={`sc-${t.id}`}
+                  className="recent-item"
+                  onClick={() => choose(decorate(t), undefined, { radio: true })}
+                >
+                  <Artwork src={t.image} loading="lazy" />
+                  <span className="recent-copy">
+                    <strong>{t.title}</strong>
+                    <small>{t.artist}</small>
+                  </span>
+                  <span className="recent-play">
+                    <Play size={16} fill="currentColor" />
+                  </span>
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {native && homeRec && homeRec.discover.length > 0 && (
+          <section aria-label="Khám phá dành riêng cho bạn">
+            <div className="section-heading">
+              <div>
+                <h2>Khám phá dành riêng cho bạn</h2>
+                <p>Pha trộn từ bài hát bạn nghe nhiều và khám phá mới mỗi ngày.</p>
+              </div>
+              <div className="section-arrows">
+                <IconButton
+                  label="Đề xuất trước"
+                  onClick={() =>
+                    document
+                      .getElementById("discover-shelf")
+                      ?.scrollBy({ left: -320, behavior: "smooth" })
+                  }
+                >
+                  <ChevronLeft size={18} />
+                </IconButton>
+                <IconButton
+                  label="Đề xuất tiếp theo"
+                  onClick={() =>
+                    document
+                      .getElementById("discover-shelf")
+                      ?.scrollBy({ left: 320, behavior: "smooth" })
+                  }
+                >
+                  <ChevronRight size={18} />
+                </IconButton>
+              </div>
+            </div>
+            <div className="collection-shelf" id="discover-shelf">
+              {homeRec.discover.map((t) => (
+                <button
+                  type="button"
+                  className="album-card"
+                  key={`disc-${t.id}`}
+                  onClick={() => choose(decorate(t), undefined, { radio: true })}
+                >
+                  <div className="album-art">
+                    <Artwork src={t.image} loading="lazy" />
+                    <span className="album-play">
+                      <Play size={20} fill="currentColor" />
+                    </span>
+                  </div>
+                  <strong>{t.title}</strong>
+                  <small>{t.artist}</small>
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {native && homeRec && homeRec.newReleases.length > 0 && (
+          <section className="songs-section" aria-label="Mới phát hành">
+            <div className="section-heading">
+              <div>
+                <h2>Mới phát hành</h2>
+                <p>Từ kênh bạn theo dõi và nghệ sĩ yêu thích</p>
+              </div>
+              <span className="sample-label">28 ngày qua</span>
+            </div>
+            {trackRows(homeRec.newReleases.map(decorate), { radioOnSelect: true })}
+          </section>
+        )}
+
+        <section className="recent-section">
+          <div className="section-heading">
+            <h2>Chạm lại giai điệu quen</h2>
+            <button
+              type="button"
+              className="section-link-btn"
+              onClick={() => navigate("library")}
+            >
+              Thư viện <ArrowRight size={15} />
+            </button>
+          </div>
+          <div className="recent-grid">
+            {[
+              collections[0],
+              collections[2],
+              collections[3],
+              collections[1],
+            ].map((c) => (
+              <button
+                type="button"
+                key={c.id}
+                className="recent-item"
+                onClick={() => openCollection(c)}
+              >
+                <Cover collection={c} small />
+                <strong>{c.title}</strong>
+                <span className="recent-play">
+                  <Play size={16} fill="currentColor" />
+                </span>
+              </button>
+            ))}
+          </div>
+        </section>
+
+        {native && (
+          <>
+            <YouTubeCharts enabled={providerEnabled} renderTracks={trackRows} />
+            <AudiusCatalog renderTracks={trackRows} onTracksLoaded={selectFirstPlayable} />
+          </>
+        )}
+
+        <section>
+          <div className="section-heading">
+            <div>
+              <h2>Dành cho khoảnh khắc này</h2>
+              <p>Một chút cảm hứng cho ngày của bạn.</p>
+            </div>
+            <div className="section-arrows">
+              <IconButton
+                label="Bộ sưu tập trước"
+                onClick={() =>
+                  document
+                    .getElementById("collection-shelf")
+                    ?.scrollBy({ left: -300, behavior: "smooth" })
+                }
+              >
+                <ChevronLeft size={18} />
+              </IconButton>
+              <IconButton
+                label="Bộ sưu tập tiếp theo"
+                onClick={() =>
+                  document
+                    .getElementById("collection-shelf")
+                    ?.scrollBy({ left: 300, behavior: "smooth" })
+                }
+              >
+                <ChevronRight size={18} />
+              </IconButton>
+            </div>
+          </div>
+          <div className="collection-shelf" id="collection-shelf">
+            {filteredCollections.map((c) => (
+              <button
+                type="button"
+                className="album-card"
+                key={c.id}
+                onClick={() => openCollection(c)}
+              >
+                <div className="album-art">
+                  <Cover collection={c} />
+                  <span className="album-play">
+                    <Play size={20} fill="currentColor" />
+                  </span>
+                </div>
+                <strong>{c.title}</strong>
+                <small>{c.subtitle}</small>
+              </button>
+            ))}
+          </div>
+        </section>
+
+        <section className="songs-section">
+          <div className="section-heading">
+            <h2>Giai điệu Việt</h2>
+            <span className="sample-label">{native ? "Trong thư viện" : "Bộ sưu tập mẫu"}</span>
+          </div>
+          {trackRows((native ? libraryTracks : tracks).slice(0, 4))}
+        </section>
+      </>
+    );
+  }
+
+  const nowPlaying = (
+    <>
+      <div className="now-art">
+        <Artwork
+          src={current.image}
+          alt={`Ảnh bìa ${current.title}`}
+        />
+        <div className="art-tint" />
+        <div className="now-art-top">
+          <span className="now-art-pill">
+            <i style={{ background: trackAccent }} />
+            {playing ? "Đang phát" : "Aura"}
+          </span>
+          <span className="art-monogram">d.</span>
+        </div>
+        <div className="now-art-spectrum">
+          <AudioSpectrum
+            analyser={analyser}
+            playing={playing}
+            accent={trackAccent}
+            bars={16}
+            height={26}
+            reduced={reduced}
+          />
+        </div>
+      </div>
+
+      <div className="now-title">
+        <div>
+          <h2>{current.title}</h2>
+          <p>{current.artist}</p>
+        </div>
+        <IconButton
+          label={liked ? "Bỏ yêu thích" : "Yêu thích"}
+          active={liked}
+          onClick={() => toggleFavorite(current.id)}
+        >
+          <Heart size={21} fill={liked ? "currentColor" : "none"} />
+        </IconButton>
+      </div>
+
+      <div className="source-label">
+        <span className={current.url || resolvedTrack(current) ? "status-local" : "status-demo"} />
+        {current.id.startsWith("yt:")
+          ? "YouTube · Phát trong DMusic"
+          : online(current)
+            ? "YouTube Music · Phát trong DMusic"
+            : directAudius(current)
+              ? "Audius · Phát trong DMusic"
+              : current.url || persistentLocal(current)
+                ? "Tệp âm thanh trên thiết bị"
+                : "Bài hát minh họa"}
+      </div>
+
+      <div className="next-heading">
+        <h3>Tiếp theo</h3>
+        <button
+          type="button"
+          onClick={() => {
+            setRightTab("queue");
+            setRightOpen(true);
+          }}
+        >
+          Hàng đợi <ArrowRight size={14} />
+        </button>
+      </div>
+      <div className="next-list">
+        {queue
+          .slice(
+            Math.max(0, currentIndex + 1),
+            Math.max(0, currentIndex + 1) + 3,
+          )
+          .map((t, i) => (
+            <button
+              type="button"
+              key={`${t.id}-${i}`}
+              className="next-track"
+              onClick={() => choose(t)}
+            >
+              <Artwork src={t.image} loading="lazy" />
+              <span>
+                <strong>{t.title}</strong>
+                <small>{t.artist}</small>
+              </span>
+              <span className="next-time">
+                {t.duration ? time(t.duration) : "—"}
+              </span>
+            </button>
+          ))}
+      </div>
+
+      <button
+        type="button"
+        className="device-card"
+        onClick={pinSystemWidget}
+      >
+        <Laptop size={18} />
+        <span>
+          <strong>
+            {android
+              ? "Ghim ra màn hình chính"
+              : systemWidgetPinned
+                ? "Đang ghim trên Desktop"
+                : "Ghim ra Desktop"}
+          </strong>
+          <small>
+            {android
+              ? "Đặt widget DMusic trên màn hình chính"
+              : "Đặt mini-player trên nền Desktop Windows"}
+          </small>
+        </span>
+        {systemWidgetPinned && !android ? <PinOff size={16} /> : <Pin size={16} />}
+      </button>
+    </>
+  );
+
+  const showRightPanel = rightOpen && (page !== "youtube" || Boolean(query.trim()));
+
+  return (
+    <GlassEffectsProvider
+      reduced={reduced}
+      tuning={glassTuning}
+      tintColor={activeTheme.glassTint}
+    >
+      <div
+        className={`app-shell ${showRightPanel ? "" : "right-hidden"}`}
+        style={
+          {
+            "--accent": activeTheme.accent,
+            "--accent-soft": activeTheme.accentSoft,
+            "--track-accent": trackAccent,
+          } as CSSProperties
+        }
+      >
+        <AuroraBackdrop theme={activeTheme} current={current} />
+        <a className="skip-link" href="#main-content">
+          Đến nội dung
+        </a>
+        <input
+          type="file"
+          ref={picker}
+          accept="audio/*,.flac,.m4a"
+          multiple
+          hidden
+          onChange={(e) => addFiles(e.target.files)}
+        />
+        {native && (
+          <input
+            type="file"
+            accept=".json,application/json"
+            aria-label="File dự phòng JSON"
+            ref={importPicker}
+            hidden
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              if (file) void importBackup(file);
+              event.target.value = "";
+            }}
+          />
+        )}
+        <audio
+          ref={audio}
+          onPlay={() => setPlaying(true)}
+          onPause={() => setPlaying(false)}
+          onTimeUpdate={updatePlaybackTime}
+          onLoadedMetadata={() => {
+            const dur = Number.isFinite(audio.current?.duration)
+              ? audio.current!.duration
+              : 0;
+            setDuration(dur);
+            playbackTimeStore.setTime(audio.current?.currentTime ?? 0, dur);
+          }}
+          onEnded={() => {
+            if (repeat && audio.current) {
+              audio.current.currentTime = 0;
+              void playCurrent();
+              return;
+            }
+            flushPlayEvent(true);
+            if (currentIndex < queue.length - 1) {
+              skip(1);
+            } else if (native && resolvedTrack(current)) {
+              void backend
+                .radio(current.id, {
+                  title: current.title,
+                  artist: current.artist,
+                  excludeIds: queue.map((x) => x.id),
+                })
+                .then((related) => {
+                  if (!related.length) {
+                    setPlaying(false);
+                    return;
+                  }
+                  const decorated = related.map(decorate);
+                  const nextQueue = [...queue, ...decorated];
+                  choose(decorated[0], nextQueue);
+                })
+                .catch(() => setPlaying(false));
+            } else {
+              setPlaying(false);
+            }
+          }}
+          onError={() => {
+            if (!audio.current?.hasAttribute("src")) return;
+            setPlaying(false);
+            if (resolvedTrack(current)) {
+              setCurrent({ ...current, url: undefined });
+              showNotice(
+                directAudius(current)
+                  ? "Mất kết nối với Audius. Hãy bấm Phát để thử lại."
+                  : online(current)
+                    ? "Mất kết nối luồng YouTube. Hãy bấm Phát để thử lại."
+                    : "Không đọc được file âm thanh. Hãy chọn file khác.",
+              );
+            } else {
+              showNotice("Không đọc được file âm thanh. Hãy chọn file khác.");
+            }
+          }}
+        />
+
+        <header className="topbar">
+          <button
+            type="button"
+            className="brand"
+            onClick={() => navigate("home")}
+            aria-label="DMusic — Trang chủ"
+          >
+            <span className="brand-icon">
+              <img src="/dmusic-icon.png" alt="" className="brand-logo-img" />
+            </span>
+            <span>
+              DMusic<span className="brand-dot">.</span>
+            </span>
+          </button>
+
+          <div className="top-center">
+            <div className="desktop-nav-group">
+              <GlassButtonGroup aria-label="Điều hướng nhanh" size="md">
+                <GlassButtonGroupItem
+                  aria-label="Về trang chủ"
+                  onClick={() => navigate("home")}
+                >
+                  <Home size={18} />
+                </GlassButtonGroupItem>
+                <GlassButtonGroupItem
+                  aria-label="Mở YouTube"
+                  onClick={() => navigate("youtube")}
+                >
+                  <Tv size={18} />
+                </GlassButtonGroupItem>
+                <GlassButtonGroupItem
+                  aria-label="Mở Studio Widget"
+                  onClick={() => navigate("widgets")}
+                >
+                  <LayoutGrid size={18} />
+                </GlassButtonGroupItem>
+              </GlassButtonGroup>
+            </div>
+
+            <div className="search-field-wrap" ref={searchBoxRef}>
+              <GlassInput
+                aria-label="Tìm bài hát, nghệ sĩ"
+                size="md"
+                value={query}
+                placeholder="Bạn muốn nghe gì hôm nay?"
+                clearable
+                clearLabel="Xóa tìm kiếm"
+                start={<Search size={18} />}
+                end={<kbd className="search-kbd">Ctrl K</kbd>}
+                className="dmusic-glass-input w-full"
+                onValueChange={(next) => {
+                  setQuery(next);
+                  setCollection(null);
+                  setSelectedPlaylist(null);
+                }}
+              />
+            </div>
+          </div>
+
+          <div className="top-actions">
+            <div className="aura-quick-bar" aria-label="Chuyển màu Aura">
+              {AURA_THEME_LIST.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  title={t.name}
+                  aria-label={`Chủ đề ${t.name}`}
+                  className={`aura-dot-btn ${auraTheme === t.id ? "is-active" : ""}`}
+                  style={{ background: t.accent }}
+                  onClick={(e) => changeAura(t.id, e.currentTarget)}
+                />
+              ))}
+            </div>
+
+            <div className="desktop-only-action">
+              <IconButton
+                label={android ? "Ghim ra màn hình chính" : "Ghim widget ra Desktop"}
+                active={systemWidgetPinned && !android}
+                onClick={pinSystemWidget}
+              >
+                {systemWidgetPinned && !android ? <PinOff size={18} /> : <Pin size={18} />}
+              </IconButton>
+            </div>
+
+            <div className="desktop-only-action">
+              <GlassMenu>
+                <GlassMenuTrigger
+                  aria-label="Menu nhanh DMusic"
+                  className="topbar-menu-trigger !h-10 w-10 !px-0"
+                >
+                  <Palette size={17} />
+                </GlassMenuTrigger>
+                <GlassMenuContent align="end" side="bottom">
+                  <GlassMenuGroup>
+                    <GlassMenuLabel>Chủ đề Aura</GlassMenuLabel>
+                    <GlassMenuRadioGroup
+                      value={auraTheme}
+                      onValueChange={(val) =>
+                        changeAura(val as AuraThemeId, null)
+                      }
+                    >
+                      {AURA_THEME_LIST.map((t) => (
+                        <GlassMenuRadioItem key={t.id} value={t.id}>
+                          {t.name}
+                        </GlassMenuRadioItem>
+                      ))}
+                    </GlassMenuRadioGroup>
+                  </GlassMenuGroup>
+                  <GlassMenuSeparator />
+                  <GlassMenuItem onSelect={pinSystemWidget}>
+                    {android ? "Ghim ra màn hình chính" : "Ghim widget ra Desktop"}
+                  </GlassMenuItem>
+                  <GlassMenuItem onSelect={() => navigate("widgets")}>
+                    Mở Studio Widget
+                  </GlassMenuItem>
+                  <GlassMenuItem onSelect={() => navigate("settings")}>
+                    Cài đặt hệ thống
+                  </GlassMenuItem>
+                </GlassMenuContent>
+              </GlassMenu>
+            </div>
+
+            <button
+              type="button"
+              className="avatar"
+              aria-label="Mở cài đặt"
+              onClick={() => navigate("settings")}
+            >
+              D
+            </button>
+          </div>
+        </header>
+
+        <GlassPanel className="sidebar-glass" blur={11}>
+          <aside className="sidebar">
+            <div className="sidebar-header">
+              <span>
+                <Library size={20} /> Thư viện của bạn
+              </span>
+              <IconButton
+                label="Tạo playlist"
+                onClick={() => setCreating(!creating)}
+              >
+                <Plus size={20} />
+              </IconButton>
+            </div>
+            <nav className="main-nav" aria-label="Điều hướng">
+              <button
+                type="button"
+                className={page === "home" ? "nav-active" : ""}
+                onClick={() => navigate("home")}
+              >
+                <Home size={19} /> Trang chủ
+              </button>
+              <button
+                type="button"
+                className={page === "youtube" ? "nav-active" : ""}
+                onClick={() => navigate("youtube")}
+              >
+                <Tv size={19} /> YouTube
+              </button>
+              <button
+                type="button"
+                className={page === "search" ? "nav-active" : ""}
+                onClick={() => navigate("search")}
+              >
+                <Compass size={19} /> Khám phá
+              </button>
+              <button
+                type="button"
+                className={page === "widgets" ? "nav-active" : ""}
+                onClick={() => navigate("widgets")}
+              >
+                <LayoutGrid size={19} /> Widget
+                <span className="nav-new-pill">Mới</span>
+              </button>
+              <button
+                type="button"
+                className={page === "favorites" ? "nav-active" : ""}
+                onClick={() => navigate("favorites")}
+              >
+                <Heart size={19} /> Bài hát yêu thích{" "}
+                <small>{favorites.length}</small>
+              </button>
+              <button
+                type="button"
+                className={page === "local" ? "nav-active" : ""}
+                onClick={() => navigate("local")}
+              >
+                <FolderOpen size={19} /> Nhạc trên thiết bị
+              </button>
+            </nav>
+
+            <div className="sidebar-divider" />
+            <div className="playlist-heading">
+              <span>PLAYLIST CỦA BẠN</span>
+              <IconButton
+                label="Xem tất cả playlist"
+                onClick={() => navigate("library")}
+              >
+                <ListMusic size={16} />
+              </IconButton>
+            </div>
+            {creating && (
+              <form className="create-form" onSubmit={createPlaylist}>
+                <input
+                  aria-label="Tên playlist"
+                  placeholder="Tên playlist mới"
+                  autoFocus
+                  maxLength={80}
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  aria-label="Lưu playlist"
+                  disabled={!newName.trim()}
+                >
+                  <Check size={17} />
+                </button>
+                <IconButton
+                  label="Hủy tạo playlist"
+                  onClick={() => setCreating(false)}
+                >
+                  <X size={16} />
+                </IconButton>
+              </form>
+            )}
+            <div className="sidebar-playlists">
+              <button
+                type="button"
+                className={`playlist-entry ${page === "favorites" ? "entry-active" : ""}`}
+                onClick={() => navigate("favorites")}
+              >
+                <span className="liked-art">
+                  <Heart size={20} fill="currentColor" />
+                </span>
+                <span>
+                  <strong>Bài hát yêu thích</strong>
+                  <small>
+                    Playlist <i /> {favorites.length} bài hát
+                  </small>
+                </span>
+              </button>
+              {playlists.map((p) => (
+                <button
+                  type="button"
+                  className={`playlist-entry ${selectedPlaylist === p.id ? "entry-active" : ""}`}
+                  key={p.id}
+                  onClick={() => {
+                    navigate("library");
+                    setSelectedPlaylist(p.id);
+                  }}
+                >
+                  <span className="small-playlist-art">
+                    <Music2 size={20} />
+                  </span>
+                  <span>
+                    <strong>{p.name}</strong>
+                    <small>
+                      Playlist <i /> {p.ids.length} bài hát
+                    </small>
+                  </span>
+                </button>
+              ))}
+              {collections.slice(0, 3).map((c) => (
+                <button
+                  type="button"
+                  className="playlist-entry"
+                  key={c.id}
+                  onClick={() => openCollection(c)}
+                >
+                  <Cover collection={c} small />
+                  <span>
+                    <strong>{c.title}</strong>
+                    <small>
+                      Bộ sưu tập <i /> DMusic
+                    </small>
+                  </span>
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="add-playlist"
+              onClick={() => setCreating(true)}
+            >
+              <Plus size={17} /> Tạo playlist của riêng bạn
+            </button>
+            <div className="sidebar-bottom">
+              <button
+                type="button"
+                className="import-card"
+                onClick={() => void openLocalPicker()}
+              >
+                <span className="import-icon">
+                  <Music2 size={18} />
+                </span>
+                <span>
+                  <strong>Nhạc của bạn. Ở đây.</strong>
+                  <small>Mở file nhạc trên thiết bị</small>
+                </span>
+                <Plus size={16} />
+              </button>
+              <div className="sidebar-footer">
+                <button type="button" onClick={() => navigate("settings")}>
+                  <Settings2 size={16} /> Cài đặt
+                </button>
+                <span>DMusic v{appVersion}</span>
+              </div>
+            </div>
+          </aside>
+        </GlassPanel>
+
+        <GlassPanel className="content-glass" blur={9}>
+          <main className="main-content" id="main-content" ref={scroll}>
+            {updateInfo?.available && !updateDismissed && (
+              <div className="update-banner" role="status" aria-live="polite">
+                <div className="update-banner-copy">
+                  <Sparkles size={16} />
+                  <span>
+                    <strong>Phiên bản mới v{updateInfo.latestVersion}</strong> đã sẵn sàng
+                    {updateInfo.notes ? ` · ${updateInfo.notes}` : ""}
+                  </span>
+                </div>
+                <div className="update-banner-actions">
+                  <GlassButton
+                    size="sm"
+                    material="tinted"
+                    className="bg-[#d83943] text-white"
+                    disabled={updateInstalling}
+                    onClick={handleInstallUpdate}
+                  >
+                    {updateInstalling ? "Đang tải…" : "Cập nhật ngay"}
+                  </GlassButton>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    aria-label="Ẩn thông báo cập nhật"
+                    onClick={() => setUpdateDismissed(true)}
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+                {updateProgress && (
+                  <div className="update-progress-bar">
+                    <span style={{ width: `${updateProgress.percent ?? 15}%` }} />
+                  </div>
+                )}
+              </div>
+            )}
+            {creating && (
+              <form
+                className="create-form mobile-create"
+                onSubmit={createPlaylist}
+              >
+                <input
+                  aria-label="Tên playlist"
+                  placeholder="Tên playlist mới"
+                  autoFocus
+                  maxLength={80}
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  aria-label="Lưu playlist"
+                  disabled={!newName.trim()}
+                >
+                  <Check size={20} />
+                </button>
+                <IconButton
+                  label="Hủy tạo playlist"
+                  onClick={() => setCreating(false)}
+                >
+                  <X size={19} />
+                </IconButton>
+              </form>
+            )}
+            {(collection || selectedPlaylist) && (
+              <button
+                type="button"
+                className="back-link"
+                onClick={() => {
+                  setCollection(null);
+                  setSelectedPlaylist(null);
+                }}
+              >
+                <ArrowLeft size={16} /> Quay lại
+              </button>
+            )}
+            {renderContent()}
+            <footer className="content-footer">
+              <AudioLines size={16} />
+              <span>Không gian kính lỏng · Giai điệu của riêng bạn.</span>
+              <span>DMusic</span>
+            </footer>
+          </main>
+        </GlassPanel>
+
+        {showRightPanel && (
+          <GlassPanel
+            className={`right-glass ${rightTab === "queue" ? "queue-drawer" : ""}`}
+            blur={11}
+          >
+            <aside
+              className={`right-panel ${rightTab === "queue" ? "queue-visible" : ""}`}
+            >
+              <div className="right-header">
+                <GlassTabs
+                  aria-label="Chuyển bảng phải"
+                  size="sm"
+                  value={rightTab}
+                  onValueChange={(next) =>
+                    setRightTab(next as "playing" | "queue" | "lyrics")
+                  }
+                  highlightClassName="bg-white/90"
+                  options={[
+                    { value: "playing", label: "Đang chọn" },
+                    { value: "queue", label: "Hàng đợi" },
+                    ...(native ? [{ value: "lyrics", label: "Lời bài hát" }] : []),
+                  ]}
+                  className="right-glass-tabs"
+                />
+                <IconButton
+                  label="Đóng bảng đang phát"
+                  onClick={() => setRightOpen(false)}
+                >
+                  <X size={18} />
+                </IconButton>
+              </div>
+              {rightTab === "playing" ? (
+                nowPlaying
+              ) : rightTab === "lyrics" ? (
+                <div className="queue-content">
+                  <h2>
+                    Lời bài hát
+                    {lyricsData.result?.source && (
+                      <span>{lyricsData.result.source}</span>
+                    )}
+                  </h2>
+                  {lyricsData.loading ? (
+                    <p className="muted">Đang tìm lời bài hát…</p>
+                  ) : lyricsData.result?.syncedLyrics ? (
+                    <SyncedLyricsView
+                      syncedLyrics={lyricsData.result.syncedLyrics}
+                      onSeek={seekTo}
+                    />
+                  ) : lyricsData.result?.plainLyrics ? (
+                    <pre className="plain-lyrics-text">
+                      {lyricsData.result.plainLyrics}
+                    </pre>
+                  ) : (
+                    <p className="muted">
+                      Chưa tìm thấy lời cho "{current.title}".
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <div className="queue-content">
+                  <h2>
+                    Hàng đợi của bạn <span>{queue.length}</span>
+                  </h2>
+                  {queue.map((t, i) => (
+                    <div
+                      className={`queue-item ${t.id === current.id ? "queue-current" : ""}`}
+                      key={`${t.id}-${i}`}
+                    >
+                      <button
+                        type="button"
+                        className="next-track"
+                        onClick={() => choose(t)}
+                      >
+                        <Artwork src={t.image} loading="lazy" />
+                        <span>
+                          <strong>{t.title}</strong>
+                          <small>{t.artist}</small>
+                        </span>
+                      </button>
+                      <IconButton
+                        label={`Xóa ${t.title} khỏi hàng đợi`}
+                        onClick={() =>
+                          updateQueue(queue.filter((_, index) => index !== i))
+                        }
+                      >
+                        <X size={15} />
+                      </IconButton>
+                    </div>
+                  ))}
+                  {!queue.length && (
+                    <p className="muted">Chưa có bài hát trong hàng đợi.</p>
+                  )}
+                </div>
+              )}
+            </aside>
+          </GlassPanel>
+        )}
+
+        <GlassPanel className="player-glass" blur={12}>
+          <footer className="player">
+            <div className="player-track">
+              <button
+                type="button"
+                className="player-art"
+                onClick={() => setFullPlayer(true)}
+                aria-label="Mở màn hình bài hát"
+              >
+                <Artwork src={current.image} />
+                <Expand size={18} />
+              </button>
+              <button
+                type="button"
+                className="player-track-info"
+                onClick={() => setFullPlayer(true)}
+              >
+                <strong>{current.title}</strong>
+                <small>{current.artist}</small>
+              </button>
+              <IconButton
+                label={
+                  liked ? "Bỏ yêu thích bài hiện tại" : "Yêu thích bài hiện tại"
+                }
+                active={liked}
+                onClick={() => toggleFavorite(current.id)}
+              >
+                <Heart size={18} fill={liked ? "currentColor" : "none"} />
+              </IconButton>
+            </div>
+
+            <div className="transport">
+              <div className="transport-buttons">
+                <IconButton
+                  label={shuffle ? "Tắt phát ngẫu nhiên" : "Phát ngẫu nhiên"}
+                  active={shuffle}
+                  onClick={() => setShuffle(!shuffle)}
+                >
+                  <Shuffle size={17} />
+                </IconButton>
+                <IconButton
+                  label="Bài trước"
+                  onClick={() => skip(-1)}
+                  disabled={!queue.length}
+                >
+                  <SkipBack size={20} fill="currentColor" />
+                </IconButton>
+                <GlassButton
+                  aria-label={playing ? "Tạm dừng" : "Phát nhạc"}
+                  size="md"
+                  material="tinted"
+                  className="transport-play bg-[#f3edf0] text-[#1a121b] !px-0 w-10"
+                  onClick={togglePlay}
+                >
+                  {playing ? (
+                    <Pause size={19} fill="currentColor" />
+                  ) : (
+                    <Play size={19} fill="currentColor" />
+                  )}
+                </GlassButton>
+                <IconButton
+                  label="Bài tiếp theo"
+                  onClick={() => skip(1)}
+                  disabled={!queue.length}
+                >
+                  <SkipForward size={20} fill="currentColor" />
+                </IconButton>
+                <IconButton
+                  label={repeat ? "Tắt lặp lại" : "Lặp lại bài hát"}
+                  active={repeat}
+                  onClick={() => setRepeat(!repeat)}
+                >
+                  <Repeat2 size={18} />
+                </IconButton>
+              </div>
+              <PlayerProgressBar
+                fallbackDuration={current.duration}
+                disabled={!current.url || !duration}
+                trackAccent={trackAccent}
+                onSeek={seekTo}
+              />
+            </div>
+
+            <div className="player-extras">
+              <IconButton
+                label="Mở file nhạc"
+                onClick={() => void openLocalPicker()}
+              >
+                <FolderOpen size={17} />
+              </IconButton>
+              <GlassPopover from="top">
+                <GlassPopoverTrigger
+                  aria-label="Mở bộ EQ và hẹn giờ"
+                  className="player-eq-trigger"
+                >
+                  <SlidersHorizontal size={17} />
+                </GlassPopoverTrigger>
+                <GlassPopoverContent
+                  over="edge"
+                  side="top"
+                  align="end"
+                  className="eq-popover-content"
+                >
+                  <GlassPopoverTitle className="text-[14px] font-semibold">
+                    Equalizer & Hẹn giờ
+                  </GlassPopoverTitle>
+                  <div className="deck-chip-row">
+                    {EQ_PRESETS.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`widget-chip ${eqPreset === p.id ? "is-active" : ""}`}
+                        onClick={() => selectEqPreset(p.id)}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="eq-sliders-stack">
+                    <GlassRangeSlider
+                      label="Bass"
+                      min={-8}
+                      max={8}
+                      step={1}
+                      value={eqBands.bass}
+                      onChange={(bass) => {
+                        setEqPreset("original");
+                        setEqBands((prev) => ({ ...prev, bass }));
+                      }}
+                      size="sm"
+                      color={activeTheme.accent}
+                      theme="dark"
+                      lensScale={0.74}
+                    />
+                    <GlassRangeSlider
+                      label="Mid"
+                      min={-8}
+                      max={8}
+                      step={1}
+                      value={eqBands.mid}
+                      onChange={(mid) => {
+                        setEqPreset("original");
+                        setEqBands((prev) => ({ ...prev, mid }));
+                      }}
+                      size="sm"
+                      color="#3cc8ff"
+                      theme="dark"
+                      lensScale={0.74}
+                    />
+                    <GlassRangeSlider
+                      label="Treble"
+                      min={-8}
+                      max={8}
+                      step={1}
+                      value={eqBands.treble}
+                      onChange={(treble) => {
+                        setEqPreset("original");
+                        setEqBands((prev) => ({ ...prev, treble }));
+                      }}
+                      size="sm"
+                      color="#a855f7"
+                      theme="dark"
+                      lensScale={0.74}
+                    />
+                  </div>
+                  <div className="deck-sound-block">
+                    <span className="deck-mini-label">
+                      <Moon size={12} /> Hẹn giờ tắt nhạc
+                    </span>
+                    <div className="deck-chip-row">
+                      {[null, 15, 30, 60].map((m) => (
+                        <button
+                          key={String(m)}
+                          type="button"
+                          className={`widget-chip ${sleepMinutes === m ? "is-active" : ""}`}
+                          onClick={() => setSleepMinutes(m)}
+                        >
+                          {m === null ? "Tắt" : `${m}p`}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <GlassPopoverClose variant="solid" className="mt-1">
+                    Xong
+                  </GlassPopoverClose>
+                </GlassPopoverContent>
+              </GlassPopover>
+              <IconButton
+                label="Hiện hàng đợi"
+                active={rightOpen && rightTab === "queue"}
+                onClick={() => {
+                  if (page === "youtube" && !query.trim()) {
+                    setPage("home");
+                    setRightTab("queue");
+                    setRightOpen(true);
+                    return;
+                  }
+                  setRightOpen(!(rightOpen && rightTab === "queue"));
+                  setRightTab("queue");
+                }}
+              >
+                <ListMusic size={18} />
+              </IconButton>
+              <IconButton
+                label={volume ? "Tắt tiếng" : "Bật tiếng"}
+                onClick={() => setVolume(volume ? 0 : 0.65)}
+              >
+                {volume ? <Volume2 size={18} /> : <VolumeX size={18} />}
+              </IconButton>
+              <div className="glass-volume">
+                <GlassRangeSlider
+                  label="Âm lượng"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={volume}
+                  onChange={setVolume}
+                  showValue={false}
+                  size="sm"
+                  color="#eef0f6"
+                  theme="dark"
+                  restFrost={0.35}
+                  lensScale={0.76}
+                  dispersion={0.14}
+                  rimIntensity={0.6}
+                />
+              </div>
+              <IconButton
+                label="Mở màn hình bài hát"
+                onClick={() => setFullPlayer(true)}
+              >
+                <Maximize2 size={16} />
+              </IconButton>
+            </div>
+
+            <MobileMiniProgress fallbackDuration={current.duration} />
+
+            <IconButton
+              className="mobile-queue"
+              label="Mở hàng đợi trên điện thoại"
+              onClick={() => {
+                if (page === "youtube" && !query.trim()) {
+                  setPage("home");
+                }
+                setRightTab("queue");
+                setRightOpen(true);
+              }}
+            >
+              <ListMusic size={19} />
+            </IconButton>
+          </footer>
+        </GlassPanel>
+
+        <nav className="mobile-nav" aria-label="Điều hướng điện thoại">
+          <GlassWidgetCard
+            gpuCss
+            blur={8}
+            tint={0.36}
+            className="mobile-nav-glass rounded-full"
+          >
+            <button
+              type="button"
+              className={page === "home" ? "selected" : ""}
+              onClick={() => navigate("home")}
+            >
+              <Home size={20} />
+              <span>Trang chủ</span>
+            </button>
+            <button
+              type="button"
+              className={page === "youtube" ? "selected" : ""}
+              onClick={() => navigate("youtube")}
+            >
+              <Tv size={20} />
+              <span>YouTube</span>
+            </button>
+            <button
+              type="button"
+              className={page === "search" ? "selected" : ""}
+              onClick={() => navigate("search")}
+            >
+              <Search size={20} />
+              <span>Khám phá</span>
+            </button>
+            <button
+              type="button"
+              className={page === "widgets" ? "selected" : ""}
+              onClick={() => navigate("widgets")}
+            >
+              <LayoutGrid size={20} />
+              <span>Widget</span>
+            </button>
+            <button
+              type="button"
+              className={
+                page === "library" || page === "favorites" ? "selected" : ""
+              }
+              onClick={() => navigate("library")}
+            >
+              <Library size={20} />
+              <span>Thư viện</span>
+            </button>
+          </GlassWidgetCard>
+        </nav>
+
+        {fullPlayer && (
+          <div
+            ref={fullPlayerDialog}
+            className="full-player"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Bài hát đang chọn"
+            style={{
+              background: `radial-gradient(ellipse 80% 60% at 50% 18%, ${trackAccent}55 0%, #110d1b 58%, #07060b 100%)`,
+            }}
+          >
+            <button
+              type="button"
+              className="full-player-close"
+              autoFocus
+              aria-label="Đóng màn hình bài hát"
+              onClick={() => setFullPlayer(false)}
+            >
+              <ChevronDown size={28} />
+            </button>
+            <span className="full-player-brand">DMusic</span>
+            <div className="full-player-inner">
+              {nowPlaying}
+              {current.lyricsHint && (
+                <div className="full-player-lyrics">
+                  {current.lyricsHint.map((line, idx) => (
+                    <p key={idx} className={idx === 0 ? "is-active" : ""}>
+                      {line}
+                    </p>
+                  ))}
+                  <small>Lời cảm hứng minh họa</small>
+                </div>
+              )}
+              <FullPlayerProgress
+                fallbackDuration={current.duration}
+                disabled={!current.url || !duration}
+                trackAccent={trackAccent}
+                onSeek={seekTo}
+              />
+              <div className="full-player-controls">
+                <IconButton label="Bài trước" onClick={() => skip(-1)}>
+                  <SkipBack size={26} fill="currentColor" />
+                </IconButton>
+                <GlassButton
+                  size="xl"
+                  material="tinted"
+                  className="bg-[#d83943] text-white !px-0 w-16"
+                  aria-label={playing ? "Tạm dừng" : "Phát nhạc"}
+                  onClick={togglePlay}
+                >
+                  {playing ? (
+                    <Pause fill="currentColor" />
+                  ) : (
+                    <Play fill="currentColor" />
+                  )}
+                </GlassButton>
+                <IconButton label="Bài tiếp theo" onClick={() => skip(1)}>
+                  <SkipForward size={26} fill="currentColor" />
+                </IconButton>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <GlassToaster
+          side="bottom"
+          align="center"
+          offset={110}
+          labels={{ less: "Thu gọn", clear: "Xóa hết" }}
+        />
+
+        {notice && reduced && (
+          <div className="toast" role="status" aria-live="polite">
+            <Bell size={18} />
+            <span>{notice}</span>
+            <IconButton label="Đóng thông báo" onClick={() => setNotice("")}>
+              <X size={16} />
+            </IconButton>
+          </div>
+        )}
+      </div>
+    </GlassEffectsProvider>
+  );
+}

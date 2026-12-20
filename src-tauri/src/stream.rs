@@ -1,0 +1,1561 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    fmt::Write as _,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use reqwest::{
+    header::{HeaderMap, HeaderName, HeaderValue, RANGE},
+    Client, StatusCode,
+};
+use rustypipe::{
+    client::RustyPipe,
+    model::{AudioStream, VideoFormat, VideoStream},
+};
+use serde::Serialize;
+use serde_json::Value;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    process::Command,
+    sync::Mutex,
+};
+
+use crate::model::{valid_id, AppError, Result};
+
+const STREAM_TTL: Duration = Duration::from_secs(3 * 60 * 60);
+const VIDEO_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+const VISITOR_DATA_TTL: Duration = Duration::from_secs(30 * 60);
+const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
+const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+const VISIONOS_CLIENT_VERSION: &str = "1.02";
+
+#[derive(Clone)]
+struct CachedStream {
+    url: String,
+    headers: Vec<(String, String)>,
+    mime_type: String,
+    expires_at: Instant,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoSubtitle {
+    pub lang: String,
+    pub label: String,
+    pub url: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoPlayback {
+    pub kind: String,
+    pub url: String,
+    pub subtitles: Vec<VideoSubtitle>,
+}
+
+#[derive(Clone)]
+enum VideoSource {
+    Hls {
+        master_url: String,
+        headers: Vec<(String, String)>,
+    },
+    Dash {
+        mpd_xml: String,
+        tracks: HashMap<u32, CachedStream>,
+    },
+    Direct {
+        stream: CachedStream,
+    },
+}
+
+#[derive(Clone)]
+struct CachedVideo {
+    source: VideoSource,
+    subtitles: Vec<VideoSubtitle>,
+    expires_at: Instant,
+}
+
+struct TokenVault {
+    next_id: u64,
+    order: VecDeque<String>,
+    map: HashMap<String, (String, Vec<(String, String)>)>,
+}
+
+impl TokenVault {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            order: VecDeque::new(),
+            map: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, url: String, headers: Vec<(String, String)>) -> String {
+        let id = format!("t{}", self.next_id);
+        self.next_id = self.next_id.wrapping_add(1);
+        self.order.push_back(id.clone());
+        self.map.insert(id.clone(), (url, headers));
+        while self.order.len() > 24000 {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+        id
+    }
+
+    fn get(&self, token: &str) -> Option<(String, Vec<(String, String)>)> {
+        self.map.get(token).cloned()
+    }
+}
+
+#[derive(Clone)]
+struct ProxyState {
+    port: u16,
+    http: Client,
+    yt: RustyPipe,
+    cache: Arc<Mutex<HashMap<String, CachedStream>>>,
+    video_cache: Arc<Mutex<HashMap<String, CachedVideo>>>,
+    visitor_data: Arc<Mutex<Option<(String, Instant)>>>,
+    tokens: Arc<Mutex<TokenVault>>,
+}
+
+pub struct StreamProxy {
+    port: u16,
+    state: ProxyState,
+}
+
+impl StreamProxy {
+    pub fn start(yt: RustyPipe) -> std::io::Result<Self> {
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        std_listener.set_nonblocking(true)?;
+        let port = std_listener.local_addr()?.port();
+
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(12))
+            .read_timeout(Duration::from_secs(25))
+            .build()
+            .map_err(std::io::Error::other)?;
+
+        let state = ProxyState {
+            port,
+            http,
+            yt,
+            cache: Arc::new(Mutex::new(HashMap::new())),
+            video_cache: Arc::new(Mutex::new(HashMap::new())),
+            visitor_data: Arc::new(Mutex::new(None)),
+            tokens: Arc::new(Mutex::new(TokenVault::new())),
+        };
+
+        let task_state = state.clone();
+        tauri::async_runtime::spawn(async move {
+            let Ok(listener) = TcpListener::from_std(std_listener) else {
+                return;
+            };
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    continue;
+                };
+                let conn_state = task_state.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = handle_connection(socket, conn_state).await;
+                });
+            }
+        });
+
+        Ok(Self { port, state })
+    }
+
+    pub async fn resolve_and_url(&self, vid: &str) -> Result<String> {
+        resolve_stream(&self.state, vid, false).await?;
+        Ok(format!("http://127.0.0.1:{}/stream/{vid}", self.port))
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn lazy_audio_url(&self, vid: &str) -> String {
+        format!("http://127.0.0.1:{}/stream/{vid}", self.port)
+    }
+
+    pub async fn resolve_video_playback(&self, vid: &str) -> Result<VideoPlayback> {
+        if vid.len() != 11 || !valid_id(vid, 11) {
+            return Err(AppError::InvalidInput);
+        }
+        let resolved = resolve_video(&self.state, vid, false).await?;
+        let (kind, url) = match &resolved.source {
+            VideoSource::Hls { .. } => (
+                "hls".to_owned(),
+                format!("http://127.0.0.1:{}/video-hls/{vid}/master.m3u8", self.port),
+            ),
+            VideoSource::Dash { .. } => (
+                "dash".to_owned(),
+                format!("http://127.0.0.1:{}/video-dash/{vid}.mpd", self.port),
+            ),
+            VideoSource::Direct { .. } => (
+                "direct".to_owned(),
+                format!("http://127.0.0.1:{}/video-direct/{vid}", self.port),
+            ),
+        };
+        Ok(VideoPlayback {
+            kind,
+            url,
+            subtitles: resolved.subtitles,
+        })
+    }
+}
+
+fn guess_mime(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "m4a" | "mp4" => "audio/mp4",
+        "webm" => "audio/webm",
+        "opus" | "ogg" => "audio/ogg",
+        "mp3" => "audio/mpeg",
+        _ => "audio/mp4",
+    }
+}
+
+fn parse_headers(obj: Option<&serde_json::Map<String, Value>>) -> Vec<(String, String)> {
+    let mut headers = Vec::new();
+    if let Some(map) = obj {
+        for (k, v) in map {
+            if let Some(val) = v.as_str() {
+                headers.push((k.clone(), val.to_owned()));
+            }
+        }
+    }
+    if headers.is_empty() {
+        headers.push(("User-Agent".to_owned(), DEFAULT_UA.to_owned()));
+    }
+    headers
+}
+
+fn build_header_map(list: &[(String, String)], range_header: Option<&str>) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for (k, v) in list {
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            headers.insert(name, val);
+        }
+    }
+    if let Some(range) = range_header {
+        if let Ok(val) = HeaderValue::from_str(range) {
+            headers.insert(RANGE, val);
+        }
+    }
+    headers
+}
+
+async fn run_ytdlp_json(vid: &str, extra_args: &[&str]) -> Option<Value> {
+    let watch_url = format!("https://www.youtube.com/watch?v={vid}");
+    let mut cmd = Command::new("yt-dlp");
+    cmd.args(["--no-warnings", "--no-playlist", "--skip-download", "--no-cache-dir"]);
+    cmd.args(extra_args);
+    cmd.args(["--dump-single-json", &watch_url]);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
+}
+
+async fn resolve_via_ytdlp(vid: &str) -> Option<CachedStream> {
+    let json = run_ytdlp_json(
+        vid,
+        &["-f", "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best"],
+    )
+    .await?;
+    let mut target_url = json.get("url").and_then(Value::as_str).map(str::to_owned);
+    let mut ext = json
+        .get("ext")
+        .and_then(Value::as_str)
+        .unwrap_or("m4a")
+        .to_owned();
+    let mut headers_obj = json.get("http_headers").and_then(Value::as_object);
+
+    if target_url.is_none() {
+        if let Some(formats) = json.get("requested_formats").and_then(Value::as_array) {
+            for fmt in formats {
+                if fmt.get("acodec").and_then(Value::as_str) != Some("none") {
+                    if let Some(u) = fmt.get("url").and_then(Value::as_str) {
+                        target_url = Some(u.to_owned());
+                        if let Some(e) = fmt.get("ext").and_then(Value::as_str) {
+                            ext = e.to_owned();
+                        }
+                        if let Some(h) = fmt.get("http_headers").and_then(Value::as_object) {
+                            headers_obj = Some(h);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let url = target_url?;
+    Some(CachedStream {
+        url,
+        headers: parse_headers(headers_obj),
+        mime_type: guess_mime(&ext).to_owned(),
+        expires_at: Instant::now() + STREAM_TTL,
+    })
+}
+
+fn pick_rustypipe_audio(streams: &[AudioStream]) -> Option<&AudioStream> {
+    streams
+        .iter()
+        .filter(|s| !s.url.is_empty())
+        .max_by_key(|s| {
+            let fmt_bonus = if s.mime.contains("mp4") {
+                1_000_000_000u64
+            } else if s.mime.contains("webm") {
+                500_000_000u64
+            } else {
+                0
+            };
+            fmt_bonus + u64::from(s.bitrate)
+        })
+}
+
+async fn resolve_via_rustypipe(yt: &RustyPipe, vid: &str) -> Option<CachedStream> {
+    let player = tokio::time::timeout(Duration::from_secs(12), yt.query().player(vid))
+        .await
+        .ok()?
+        .ok()?;
+    let stream = pick_rustypipe_audio(&player.audio_streams)?;
+    let mime = if stream.mime.is_empty() {
+        "audio/mp4".to_owned()
+    } else {
+        stream.mime.clone()
+    };
+    Some(CachedStream {
+        url: stream.url.clone(),
+        headers: vec![("User-Agent".to_owned(), DEFAULT_UA.to_owned())],
+        mime_type: mime,
+        expires_at: Instant::now() + STREAM_TTL,
+    })
+}
+
+fn extract_visitor_data(html: &str) -> Option<String> {
+    for marker in [r#""VISITOR_DATA":""#, r#""visitorData":""#] {
+        if let Some(start) = html.find(marker) {
+            let rest = &html[start + marker.len()..];
+            if let Some(end) = rest.find('"') {
+                let candidate = &rest[..end];
+                if !candidate.is_empty()
+                    && candidate.len() <= 512
+                    && candidate
+                        .bytes()
+                        .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+                {
+                    return Some(candidate.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn fetch_watch_visitor_data(http: &Client, vid: &str) -> Option<String> {
+    let url = format!("https://www.youtube.com/watch?v={vid}");
+    let resp = tokio::time::timeout(
+        Duration::from_secs(10),
+        http.get(&url)
+            .header("User-Agent", DEFAULT_UA)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let html = tokio::time::timeout(Duration::from_secs(10), resp.text())
+        .await
+        .ok()?
+        .ok()?;
+    extract_visitor_data(&html)
+}
+
+async fn get_visitor_data(state: &ProxyState, vid: &str, force_refresh: bool) -> Option<String> {
+    if !force_refresh {
+        let guard = state.visitor_data.lock().await;
+        if let Some((vd, expires_at)) = guard.as_ref() {
+            if *expires_at > Instant::now() {
+                return Some(vd.clone());
+            }
+        }
+    }
+    let fresh = fetch_watch_visitor_data(&state.http, vid).await?;
+    let mut guard = state.visitor_data.lock().await;
+    *guard = Some((fresh.clone(), Instant::now() + VISITOR_DATA_TTL));
+    Some(fresh)
+}
+
+async fn probe_audio_range(http: &Client, url: &str, headers: &[(String, String)]) -> bool {
+    let hdrs = build_header_map(headers, Some("bytes=0-2047"));
+    let Ok(resp) = tokio::time::timeout(
+        Duration::from_secs(6),
+        http.get(url).headers(hdrs).send(),
+    )
+    .await
+    else {
+        return false;
+    };
+    let Ok(resp) = resp else {
+        return false;
+    };
+    resp.status().is_success() || resp.status() == StatusCode::PARTIAL_CONTENT
+}
+
+async fn resolve_via_visionos(
+    state: &ProxyState,
+    vid: &str,
+    force_refresh_visitor: bool,
+) -> Option<CachedStream> {
+    for attempt in 0..2 {
+        let refresh = force_refresh_visitor || attempt > 0;
+        let visitor_data = get_visitor_data(state, vid, refresh).await;
+
+        let body = serde_json::json!({
+            "context": {
+                "client": {
+                    "clientName": "VISIONOS",
+                    "clientVersion": VISIONOS_CLIENT_VERSION,
+                    "deviceMake": "Apple",
+                    "deviceModel": "RealityDevice17,1",
+                    "osName": "visionOS",
+                    "osVersion": "26.5.23O471",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "videoId": vid,
+            "contentCheckOk": true,
+            "racyCheckOk": true
+        });
+
+        let mut req = state
+            .http
+            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("Content-Type", "application/json")
+            .header("User-Agent", VISIONOS_UA)
+            .header("Origin", "https://www.youtube.com")
+            .header("Referer", "https://www.youtube.com/")
+            .header("X-YouTube-Client-Name", "101")
+            .header("X-YouTube-Client-Version", VISIONOS_CLIENT_VERSION);
+        if let Some(ref vd) = visitor_data {
+            req = req.header("X-Goog-Visitor-Id", vd);
+        }
+
+        let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(10), req.json(&body).send()).await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(Ok(json)) = tokio::time::timeout(Duration::from_secs(10), resp.json::<Value>()).await
+        else {
+            continue;
+        };
+
+        let status = json
+            .pointer("/playabilityStatus/status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if status != "OK" {
+            if attempt == 0 {
+                *state.visitor_data.lock().await = None;
+                continue;
+            }
+            return None;
+        }
+
+        let Some(formats) = json
+            .pointer("/streamingData/adaptiveFormats")
+            .and_then(Value::as_array)
+        else {
+            return None;
+        };
+
+        let best = formats
+            .iter()
+            .filter_map(|fmt| {
+                let url = fmt.get("url").and_then(Value::as_str)?;
+                if url.is_empty() {
+                    return None;
+                }
+                let mime_raw = fmt.get("mimeType").and_then(Value::as_str)?;
+                let lower = mime_raw.to_ascii_lowercase();
+                if !lower.starts_with("audio/") {
+                    return None;
+                }
+                let itag = fmt.get("itag").and_then(Value::as_u64).unwrap_or(0);
+                let bitrate = fmt.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
+                let fmt_bonus = if lower.starts_with("audio/mp4") {
+                    1_000_000_000u64
+                } else if lower.starts_with("audio/webm") {
+                    500_000_000u64
+                } else {
+                    0
+                };
+                let itag_bonus = if itag == 140 { 100_000_000u64 } else { 0 };
+                let mime = mime_raw
+                    .split(';')
+                    .next()
+                    .unwrap_or("audio/mp4")
+                    .trim()
+                    .to_owned();
+                Some((fmt_bonus + itag_bonus + bitrate, url.to_owned(), mime))
+            })
+            .max_by_key(|(score, _, _)| *score);
+
+        let Some((_, url, mime_type)) = best else {
+            return None;
+        };
+        let headers = vec![
+            ("User-Agent".to_owned(), VISIONOS_UA.to_owned()),
+            ("Origin".to_owned(), "https://www.youtube.com".to_owned()),
+            ("Referer".to_owned(), "https://www.youtube.com/".to_owned()),
+        ];
+        if probe_audio_range(&state.http, &url, &headers).await {
+            return Some(CachedStream {
+                url,
+                headers,
+                mime_type,
+                expires_at: Instant::now() + STREAM_TTL,
+            });
+        }
+        if attempt == 0 {
+            *state.visitor_data.lock().await = None;
+        }
+    }
+    None
+}
+
+async fn resolve_stream(
+    state: &ProxyState,
+    vid: &str,
+    force_refresh: bool,
+) -> Result<CachedStream> {
+    if !force_refresh {
+        let guard = state.cache.lock().await;
+        if let Some(entry) = guard.get(vid) {
+            if entry.expires_at > Instant::now() {
+                return Ok(entry.clone());
+            }
+        }
+    }
+
+    let mut resolved = resolve_via_visionos(state, vid, force_refresh).await;
+    #[cfg(not(target_os = "android"))]
+    if resolved.is_none() {
+        resolved = resolve_via_ytdlp(vid).await;
+    }
+    if resolved.is_none() {
+        resolved = resolve_via_rustypipe(&state.yt, vid).await;
+    }
+    let resolved = resolved.ok_or(AppError::StreamUnavailable)?;
+
+    let mut guard = state.cache.lock().await;
+    if guard.len() > 256 {
+        let now = Instant::now();
+        guard.retain(|_, v| v.expires_at > now);
+    }
+    guard.insert(vid.to_owned(), resolved.clone());
+    Ok(resolved)
+}
+
+fn extract_codecs(mime: &str, fallback: &str) -> String {
+    if let Some(rest) = mime.split("codecs=\"").nth(1) {
+        if let Some(codecs) = rest.split('"').next() {
+            if !codecs.is_empty() {
+                return codecs.to_owned();
+            }
+        }
+    }
+    fallback.to_owned()
+}
+
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn build_dash_mpd(
+    port: u16,
+    vid: &str,
+    duration_s: u32,
+    videos: &[&VideoStream],
+    audios: &[&AudioStream],
+) -> (String, HashMap<u32, CachedStream>) {
+    let mut tracks = HashMap::new();
+    let mut xml = String::new();
+    let dur = duration_s.max(1);
+    let _ = writeln!(
+        xml,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT{dur}S" minBufferTime="PT1.5S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">
+  <Period id="0" duration="PT{dur}S">"#
+    );
+
+    let mp4_videos: Vec<&&VideoStream> = videos
+        .iter()
+        .filter(|v| v.format == VideoFormat::Mp4)
+        .collect();
+    let webm_videos: Vec<&&VideoStream> = videos
+        .iter()
+        .filter(|v| v.format == VideoFormat::Webm)
+        .collect();
+
+    for (set_id, mime_type, list, fallback_codec) in [
+        ("v-mp4", "video/mp4", mp4_videos, "avc1.4d401f"),
+        ("v-webm", "video/webm", webm_videos, "vp9"),
+    ] {
+        if list.is_empty() {
+            continue;
+        }
+        let _ = writeln!(
+            xml,
+            r#"    <AdaptationSet id="{set_id}" contentType="video" mimeType="{mime_type}" subsegmentAlignment="true">"#
+        );
+        for v in list {
+            let (Some(init), Some(idx)) = (&v.init_range, &v.index_range) else {
+                continue;
+            };
+            let codecs = xml_escape(&extract_codecs(&v.mime, fallback_codec));
+            let base = format!("http://127.0.0.1:{port}/video-media/{vid}/{}", v.itag);
+            let _ = writeln!(
+                xml,
+                r#"      <Representation id="{}" bandwidth="{}" width="{}" height="{}" frameRate="{}" codecs="{}">
+        <BaseURL>{}</BaseURL>
+        <SegmentBase indexRange="{}-{}">
+          <Initialization range="{}-{}"/>
+        </SegmentBase>
+      </Representation>"#,
+                v.itag,
+                v.bitrate.max(100_000),
+                v.width,
+                v.height,
+                v.fps.max(24),
+                codecs,
+                base,
+                idx.start,
+                idx.end,
+                init.start,
+                init.end
+            );
+            tracks.insert(
+                v.itag,
+                CachedStream {
+                    url: v.url.clone(),
+                    headers: vec![("User-Agent".to_owned(), DEFAULT_UA.to_owned())],
+                    mime_type: mime_type.to_owned(),
+                    expires_at: Instant::now() + VIDEO_TTL,
+                },
+            );
+        }
+        xml.push_str("    </AdaptationSet>\n");
+    }
+
+    let mp4_audios: Vec<&&AudioStream> = audios
+        .iter()
+        .filter(|a| a.mime.contains("mp4") || a.mime.contains("m4a"))
+        .collect();
+    let webm_audios: Vec<&&AudioStream> = audios
+        .iter()
+        .filter(|a| a.mime.contains("webm"))
+        .collect();
+    let (a_mime, a_list, a_fallback) = if !mp4_audios.is_empty() {
+        ("audio/mp4", mp4_audios, "mp4a.40.2")
+    } else {
+        ("audio/webm", webm_audios, "opus")
+    };
+    if !a_list.is_empty() {
+        let _ = writeln!(
+            xml,
+            r#"    <AdaptationSet id="a-0" contentType="audio" mimeType="{a_mime}" subsegmentAlignment="true">"#
+        );
+        for a in a_list {
+            let (Some(init), Some(idx)) = (&a.init_range, &a.index_range) else {
+                continue;
+            };
+            let codecs = xml_escape(&extract_codecs(&a.mime, a_fallback));
+            let base = format!("http://127.0.0.1:{port}/video-media/{vid}/{}", a.itag);
+            let _ = writeln!(
+                xml,
+                r#"      <Representation id="{}" bandwidth="{}" codecs="{}">
+        <BaseURL>{}</BaseURL>
+        <SegmentBase indexRange="{}-{}">
+          <Initialization range="{}-{}"/>
+        </SegmentBase>
+      </Representation>"#,
+                a.itag,
+                a.bitrate.max(48_000),
+                codecs,
+                base,
+                idx.start,
+                idx.end,
+                init.start,
+                init.end
+            );
+            tracks.insert(
+                a.itag,
+                CachedStream {
+                    url: a.url.clone(),
+                    headers: vec![("User-Agent".to_owned(), DEFAULT_UA.to_owned())],
+                    mime_type: a_mime.to_owned(),
+                    expires_at: Instant::now() + VIDEO_TTL,
+                },
+            );
+        }
+        xml.push_str("    </AdaptationSet>\n");
+    }
+
+    xml.push_str("  </Period>\n</MPD>\n");
+    (xml, tracks)
+}
+
+async fn probe_ok(http: &Client, url: &str, headers: &[(String, String)], with_range: bool) -> bool {
+    let hdrs = build_header_map(headers, if with_range { Some("bytes=0-255") } else { None });
+    let Ok(resp) = tokio::time::timeout(
+        Duration::from_secs(6),
+        http.get(url).headers(hdrs).send(),
+    )
+    .await
+    else {
+        return false;
+    };
+    let Ok(resp) = resp else {
+        return false;
+    };
+    resp.status().is_success() || resp.status() == StatusCode::PARTIAL_CONTENT
+}
+
+async fn register_subtitle(
+    state: &ProxyState,
+    vid: &str,
+    url: String,
+    lang: String,
+    label: String,
+    headers: Vec<(String, String)>,
+) -> VideoSubtitle {
+    let vtt_url = if url.contains("fmt=") {
+        url
+    } else if url.contains('?') {
+        format!("{url}&fmt=vtt")
+    } else {
+        format!("{url}?fmt=vtt")
+    };
+    let token = state.tokens.lock().await.insert(vtt_url, headers);
+    VideoSubtitle {
+        lang,
+        label,
+        url: format!("http://127.0.0.1:{}/video-sub/{vid}/{token}.vtt", state.port),
+    }
+}
+
+async fn resolve_video_via_rustypipe(state: &ProxyState, vid: &str) -> Option<CachedVideo> {
+    let player = tokio::time::timeout(Duration::from_secs(9), state.yt.query().player(vid))
+        .await
+        .ok()?
+        .ok()?;
+    if player.drm.is_some() {
+        return None;
+    }
+
+    let mut subtitles = Vec::new();
+    for sub in player.subtitles.iter().take(6) {
+        if !sub.url.is_empty() {
+            subtitles.push(
+                register_subtitle(
+                    state,
+                    vid,
+                    sub.url.clone(),
+                    sub.lang.clone(),
+                    sub.lang_name.clone(),
+                    vec![("User-Agent".to_owned(), DEFAULT_UA.to_owned())],
+                )
+                .await,
+            );
+        }
+    }
+
+    if let Some(hls_url) = player.hls_manifest_url {
+        let headers = vec![("User-Agent".to_owned(), DEFAULT_UA.to_owned())];
+        if probe_ok(&state.http, &hls_url, &headers, false).await {
+            return Some(CachedVideo {
+                source: VideoSource::Hls {
+                    master_url: hls_url,
+                    headers,
+                },
+                subtitles,
+                expires_at: Instant::now() + VIDEO_TTL,
+            });
+        }
+    }
+
+    let dash_videos: Vec<&VideoStream> = player
+        .video_only_streams
+        .iter()
+        .filter(|v| {
+            !v.url.is_empty()
+                && v.init_range.is_some()
+                && v.index_range.is_some()
+                && !v.hdr
+                && v.height <= 1440
+                && matches!(v.format, VideoFormat::Mp4 | VideoFormat::Webm)
+        })
+        .collect();
+    let dash_audios: Vec<&AudioStream> = player
+        .audio_streams
+        .iter()
+        .filter(|a| !a.url.is_empty() && a.init_range.is_some() && a.index_range.is_some())
+        .collect();
+
+    if let Some(test_audio) = dash_audios.first() {
+        let headers = vec![("User-Agent".to_owned(), DEFAULT_UA.to_owned())];
+        if !dash_videos.is_empty() && probe_ok(&state.http, &test_audio.url, &headers, true).await {
+            let (mpd_xml, tracks) = build_dash_mpd(
+                state.port,
+                vid,
+                player.details.duration,
+                &dash_videos,
+                &dash_audios,
+            );
+            if !tracks.is_empty() {
+                return Some(CachedVideo {
+                    source: VideoSource::Dash { mpd_xml, tracks },
+                    subtitles,
+                    expires_at: Instant::now() + VIDEO_TTL,
+                });
+            }
+        }
+    }
+
+    if let Some(muxed) = player
+        .video_streams
+        .iter()
+        .filter(|v| !v.url.is_empty() && v.format == VideoFormat::Mp4)
+        .max_by_key(|v| (v.height, v.bitrate))
+    {
+        let headers = vec![("User-Agent".to_owned(), DEFAULT_UA.to_owned())];
+        if probe_ok(&state.http, &muxed.url, &headers, true).await {
+            return Some(CachedVideo {
+                source: VideoSource::Direct {
+                    stream: CachedStream {
+                        url: muxed.url.clone(),
+                        headers,
+                        mime_type: "video/mp4".to_owned(),
+                        expires_at: Instant::now() + VIDEO_TTL,
+                    },
+                },
+                subtitles,
+                expires_at: Instant::now() + VIDEO_TTL,
+            });
+        }
+    }
+
+    None
+}
+
+async fn resolve_video_via_ytdlp(state: &ProxyState, vid: &str) -> Option<CachedVideo> {
+    let json = run_ytdlp_json(vid, &[]).await?;
+    let formats = json.get("formats").and_then(Value::as_array)?;
+
+    let mut subtitles = Vec::new();
+    if let Some(subs_obj) = json.get("subtitles").and_then(Value::as_object) {
+        for (lang, list) in subs_obj {
+            if subtitles.len() >= 6 {
+                break;
+            }
+            if let Some(arr) = list.as_array() {
+                if let Some(vtt) = arr
+                    .iter()
+                    .find(|s| s.get("ext").and_then(Value::as_str) == Some("vtt"))
+                {
+                    if let Some(u) = vtt.get("url").and_then(Value::as_str) {
+                        let label = vtt
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or(lang)
+                            .to_owned();
+                        subtitles.push(
+                            register_subtitle(
+                                state,
+                                vid,
+                                u.to_owned(),
+                                lang.clone(),
+                                label,
+                                parse_headers(json.get("http_headers").and_then(Value::as_object)),
+                            )
+                            .await,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(hls_fmt) = formats.iter().find(|f| {
+        f.get("manifest_url")
+            .and_then(Value::as_str)
+            .is_some_and(|u| u.contains("hls_variant") || u.contains(".m3u8"))
+    }) {
+        let master_url = hls_fmt.get("manifest_url")?.as_str()?.to_owned();
+        let headers = parse_headers(
+            hls_fmt
+                .get("http_headers")
+                .and_then(Value::as_object)
+                .or_else(|| json.get("http_headers").and_then(Value::as_object)),
+        );
+        if probe_ok(&state.http, &master_url, &headers, false).await {
+            return Some(CachedVideo {
+                source: VideoSource::Hls {
+                    master_url,
+                    headers,
+                },
+                subtitles,
+                expires_at: Instant::now() + VIDEO_TTL,
+            });
+        }
+    }
+
+    let muxed = formats
+        .iter()
+        .filter(|f| {
+            f.get("vcodec").and_then(Value::as_str).is_some_and(|v| v != "none")
+                && f.get("acodec").and_then(Value::as_str).is_some_and(|a| a != "none")
+                && f.get("url").and_then(Value::as_str).is_some()
+        })
+        .max_by_key(|f| {
+            let h = f.get("height").and_then(Value::as_u64).unwrap_or(0);
+            let ext_bonus = if f.get("ext").and_then(Value::as_str) == Some("mp4") {
+                10_000
+            } else {
+                0
+            };
+            ext_bonus + h
+        })?;
+
+    let url = muxed.get("url")?.as_str()?.to_owned();
+    let headers = parse_headers(
+        muxed
+            .get("http_headers")
+            .and_then(Value::as_object)
+            .or_else(|| json.get("http_headers").and_then(Value::as_object)),
+    );
+    let ext = muxed.get("ext").and_then(Value::as_str).unwrap_or("mp4");
+    let mime_type = if ext == "webm" {
+        "video/webm".to_owned()
+    } else {
+        "video/mp4".to_owned()
+    };
+
+    Some(CachedVideo {
+        source: VideoSource::Direct {
+            stream: CachedStream {
+                url,
+                headers,
+                mime_type,
+                expires_at: Instant::now() + VIDEO_TTL,
+            },
+        },
+        subtitles,
+        expires_at: Instant::now() + VIDEO_TTL,
+    })
+}
+
+async fn resolve_video(
+    state: &ProxyState,
+    vid: &str,
+    force_refresh: bool,
+) -> Result<CachedVideo> {
+    if !force_refresh {
+        let guard = state.video_cache.lock().await;
+        if let Some(entry) = guard.get(vid) {
+            if entry.expires_at > Instant::now() {
+                return Ok(entry.clone());
+            }
+        }
+    }
+
+    let resolved = match resolve_video_via_ytdlp(state, vid).await {
+        Some(v) => Some(v),
+        None => resolve_video_via_rustypipe(state, vid).await,
+    }
+    .ok_or(AppError::StreamUnavailable)?;
+
+    let mut guard = state.video_cache.lock().await;
+    if guard.len() > 48 {
+        let now = Instant::now();
+        guard.retain(|_, v| v.expires_at > now);
+    }
+    guard.insert(vid.to_owned(), resolved.clone());
+    Ok(resolved)
+}
+
+async fn open_upstream(
+    state: &ProxyState,
+    vid: &str,
+    is_head: bool,
+    range_header: Option<&str>,
+    force_refresh: bool,
+) -> Result<(reqwest::Response, String)> {
+    let entry = resolve_stream(state, vid, force_refresh).await?;
+    let headers = build_header_map(&entry.headers, range_header);
+    let builder = if is_head {
+        state.http.head(&entry.url)
+    } else {
+        state.http.get(&entry.url)
+    };
+    let resp = builder
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|_| AppError::StreamUnavailable)?;
+    Ok((resp, entry.mime_type))
+}
+
+async fn write_simple_response(
+    socket: &mut TcpStream,
+    status_line: &str,
+    extra_headers: &str,
+) -> std::io::Result<()> {
+    let payload = format!(
+        "HTTP/1.1 {status_line}\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+         Access-Control-Allow-Headers: Range\r\n\
+         Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n\
+         {extra_headers}\
+         Connection: close\r\n\r\n"
+    );
+    socket.write_all(payload.as_bytes()).await
+}
+
+async fn write_body_response(
+    socket: &mut TcpStream,
+    status_line: &str,
+    content_type: &str,
+    body: &[u8],
+    is_head: bool,
+) -> std::io::Result<()> {
+    let hdrs = format!(
+        "Content-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n",
+        body.len()
+    );
+    write_simple_response(socket, status_line, &hdrs).await?;
+    if !is_head {
+        socket.write_all(body).await?;
+    }
+    Ok(())
+}
+
+async fn stream_reqwest_response(
+    socket: &mut TcpStream,
+    mut resp: reqwest::Response,
+    fallback_mime: &str,
+    is_head: bool,
+) -> std::io::Result<()> {
+    if !resp.status().is_success() && resp.status() != StatusCode::PARTIAL_CONTENT {
+        return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n").await;
+    }
+
+    let status_line = match resp.status() {
+        StatusCode::PARTIAL_CONTENT => "206 Partial Content",
+        _ => "200 OK",
+    };
+
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|ct| !ct.starts_with("application/octet-stream"))
+        .unwrap_or(fallback_mime)
+        .to_owned();
+
+    let mut hdrs = format!(
+        "Content-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\n"
+    );
+    if let Some(len) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+    {
+        hdrs.push_str(&format!("Content-Length: {len}\r\n"));
+    }
+    if let Some(cr) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+    {
+        hdrs.push_str(&format!("Content-Range: {cr}\r\n"));
+    }
+
+    write_simple_response(socket, status_line, &hdrs).await?;
+    if is_head {
+        return Ok(());
+    }
+
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if socket.write_all(&chunk).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn looks_like_m3u8_response(target_url: &str, content_type: Option<&str>) -> bool {
+    if let Some(ct) = content_type {
+        let lower = ct.to_ascii_lowercase();
+        if lower.contains("mpegurl") || lower.contains("m3u8") {
+            return true;
+        }
+        if lower.starts_with("video/") || lower.starts_with("audio/") || lower.contains("mp2t") {
+            return false;
+        }
+    }
+    let url_path = target_url.split('?').next().unwrap_or("");
+    url_path.ends_with(".m3u8")
+}
+
+async fn rewrite_m3u8(
+    raw: &str,
+    base_url: &str,
+    vid: &str,
+    state: &ProxyState,
+    headers: &[(String, String)],
+) -> String {
+    let base = url::Url::parse(base_url).ok();
+    let resolve = |raw_ref: &str| -> String {
+        if raw_ref.starts_with("http://") || raw_ref.starts_with("https://") {
+            raw_ref.to_owned()
+        } else if let Some(b) = &base {
+            b.join(raw_ref).map(|u| u.to_string()).unwrap_or_else(|_| raw_ref.to_owned())
+        } else {
+            raw_ref.to_owned()
+        }
+    };
+
+    let mut out = String::with_capacity(raw.len());
+    let mut vault = state.tokens.lock().await;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            out.push('\n');
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if let Some(start) = trimmed.find("URI=\"") {
+                let prefix = &trimmed[..start + 5];
+                let rest = &trimmed[start + 5..];
+                if let Some(end) = rest.find('"') {
+                    let uri = &rest[..end];
+                    let suffix = &rest[end..];
+                    let abs = resolve(uri);
+                    let token = vault.insert(abs, headers.to_vec());
+                    let _ = writeln!(
+                        out,
+                        "{prefix}http://127.0.0.1:{}/hls/{vid}/{token}{suffix}",
+                        state.port
+                    );
+                    continue;
+                }
+            }
+            out.push_str(trimmed);
+            out.push('\n');
+        } else {
+            let abs = resolve(trimmed);
+            let token = vault.insert(abs, headers.to_vec());
+            let _ = writeln!(out, "http://127.0.0.1:{}/hls/{vid}/{token}", state.port);
+        }
+    }
+    out
+}
+
+async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io::Result<()> {
+    let mut reader = BufReader::new(&mut socket);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).await? == 0 {
+        return Ok(());
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return Ok(());
+    }
+    let method = parts[0];
+    let path = parts[1].split('?').next().unwrap_or("");
+
+    let mut range_header: Option<String> = None;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("range") {
+                range_header = Some(v.trim().to_owned());
+            }
+        }
+    }
+
+    let socket = reader.into_inner();
+
+    if method.eq_ignore_ascii_case("OPTIONS") {
+        return write_simple_response(socket, "204 No Content", "Content-Length: 0\r\n").await;
+    }
+
+    let is_head = method.eq_ignore_ascii_case("HEAD");
+    if !method.eq_ignore_ascii_case("GET") && !is_head {
+        return write_simple_response(socket, "405 Method Not Allowed", "Content-Length: 0\r\n")
+            .await;
+    }
+
+    // 1. Audio stream endpoint: /stream/<vid>
+    if let Some(vid) = path.strip_prefix("/stream/") {
+        if vid.len() != 11 || !valid_id(vid, 11) {
+            return write_simple_response(socket, "400 Bad Request", "Content-Length: 0\r\n").await;
+        }
+        let mut upstream =
+            match open_upstream(&state, vid, is_head, range_header.as_deref(), false).await {
+                Ok(res) => res,
+                Err(_) => {
+                    return write_simple_response(
+                        socket,
+                        "502 Bad Gateway",
+                        "Content-Length: 0\r\n",
+                    )
+                    .await;
+                }
+            };
+        if matches!(upstream.0.status(), StatusCode::FORBIDDEN | StatusCode::GONE) {
+            state.cache.lock().await.remove(vid);
+            *state.visitor_data.lock().await = None;
+            if let Ok(retried) =
+                open_upstream(&state, vid, is_head, range_header.as_deref(), true).await
+            {
+                upstream = retried;
+            }
+        }
+        return stream_reqwest_response(socket, upstream.0, &upstream.1, is_head).await;
+    }
+
+    // 2. Video HLS master manifest: /video-hls/<vid>/master.m3u8
+    if let Some(rest) = path.strip_prefix("/video-hls/") {
+        if let Some(vid) = rest.strip_suffix("/master.m3u8") {
+            if vid.len() != 11 || !valid_id(vid, 11) {
+                return write_simple_response(socket, "400 Bad Request", "Content-Length: 0\r\n")
+                    .await;
+            }
+            let Ok(video) = resolve_video(&state, vid, false).await else {
+                return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
+                    .await;
+            };
+            let VideoSource::Hls { master_url, headers } = video.source else {
+                return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n")
+                    .await;
+            };
+            let hdrs = build_header_map(&headers, None);
+            let Ok(resp) = state.http.get(&master_url).headers(hdrs).send().await else {
+                return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
+                    .await;
+            };
+            if !resp.status().is_success() {
+                return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
+                    .await;
+            }
+            let Ok(text) = resp.text().await else {
+                return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
+                    .await;
+            };
+            let rewritten = rewrite_m3u8(&text, &master_url, vid, &state, &headers).await;
+            return write_body_response(
+                socket,
+                "200 OK",
+                "application/vnd.apple.mpegurl",
+                rewritten.as_bytes(),
+                is_head,
+            )
+            .await;
+        }
+    }
+
+    // 3. HLS nested playlist or segment proxy: /hls/<vid>/<token>
+    if let Some(rest) = path.strip_prefix("/hls/") {
+        if let Some((vid, token)) = rest.split_once('/') {
+            if vid.len() != 11 || !valid_id(vid, 11) {
+                return write_simple_response(socket, "400 Bad Request", "Content-Length: 0\r\n")
+                    .await;
+            }
+            let Some((target_url, headers)) = state.tokens.lock().await.get(token) else {
+                return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n")
+                    .await;
+            };
+            let hdrs = build_header_map(&headers, range_header.as_deref());
+            let builder = if is_head {
+                state.http.head(&target_url)
+            } else {
+                state.http.get(&target_url)
+            };
+            let Ok(resp) = builder.headers(hdrs).send().await else {
+                return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
+                    .await;
+            };
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let is_m3u8 = !is_head && looks_like_m3u8_response(&target_url, ct.as_deref());
+            if is_m3u8 && resp.status().is_success() {
+                let Ok(text) = resp.text().await else {
+                    return write_simple_response(
+                        socket,
+                        "502 Bad Gateway",
+                        "Content-Length: 0\r\n",
+                    )
+                    .await;
+                };
+                let rewritten = rewrite_m3u8(&text, &target_url, vid, &state, &headers).await;
+                return write_body_response(
+                    socket,
+                    "200 OK",
+                    "application/vnd.apple.mpegurl",
+                    rewritten.as_bytes(),
+                    false,
+                )
+                .await;
+            }
+            let fallback = if target_url.contains(".ts") {
+                "video/mp2t"
+            } else {
+                "video/mp4"
+            };
+            return stream_reqwest_response(socket, resp, fallback, is_head).await;
+        }
+    }
+
+    // 4. DASH MPD manifest: /video-dash/<vid>.mpd
+    if let Some(vid) = path
+        .strip_prefix("/video-dash/")
+        .and_then(|s| s.strip_suffix(".mpd"))
+    {
+        if vid.len() != 11 || !valid_id(vid, 11) {
+            return write_simple_response(socket, "400 Bad Request", "Content-Length: 0\r\n").await;
+        }
+        let Ok(video) = resolve_video(&state, vid, false).await else {
+            return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n").await;
+        };
+        let VideoSource::Dash { mpd_xml, .. } = video.source else {
+            return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n").await;
+        };
+        return write_body_response(
+            socket,
+            "200 OK",
+            "application/dash+xml",
+            mpd_xml.as_bytes(),
+            is_head,
+        )
+        .await;
+    }
+
+    // 5. DASH representation media: /video-media/<vid>/<itag>
+    if let Some(rest) = path.strip_prefix("/video-media/") {
+        if let Some((vid, itag_str)) = rest.split_once('/') {
+            let Ok(itag) = itag_str.parse::<u32>() else {
+                return write_simple_response(socket, "400 Bad Request", "Content-Length: 0\r\n")
+                    .await;
+            };
+            if vid.len() != 11 || !valid_id(vid, 11) {
+                return write_simple_response(socket, "400 Bad Request", "Content-Length: 0\r\n")
+                    .await;
+            }
+            let mut video = match resolve_video(&state, vid, false).await {
+                Ok(v) => v,
+                Err(_) => {
+                    return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
+                        .await;
+                }
+            };
+            let entry = match &video.source {
+                VideoSource::Dash { tracks, .. } => tracks.get(&itag).cloned(),
+                _ => return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n").await,
+            };
+            let Some(mut entry) = entry else {
+                return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n")
+                    .await;
+            };
+            let send_dash_req = |u: CachedStream| {
+                let hdrs = build_header_map(&u.headers, range_header.as_deref());
+                let builder = if is_head {
+                    state.http.head(&u.url)
+                } else {
+                    state.http.get(&u.url)
+                };
+                builder.headers(hdrs).send()
+            };
+            let Ok(mut resp) = send_dash_req(entry.clone()).await else {
+                return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
+                    .await;
+            };
+            if matches!(resp.status(), StatusCode::FORBIDDEN | StatusCode::GONE) {
+                state.video_cache.lock().await.remove(vid);
+                if let Ok(fresh) = resolve_video(&state, vid, true).await {
+                    video = fresh;
+                    if let VideoSource::Dash { tracks, .. } = &video.source {
+                        if let Some(fresh_entry) = tracks.get(&itag) {
+                            entry = fresh_entry.clone();
+                            if let Ok(retried) = send_dash_req(entry.clone()).await {
+                                resp = retried;
+                            }
+                        }
+                    }
+                }
+            }
+            return stream_reqwest_response(socket, resp, &entry.mime_type, is_head).await;
+        }
+    }
+
+    // 6. Direct muxed fallback: /video-direct/<vid>
+    if let Some(vid) = path.strip_prefix("/video-direct/") {
+        if vid.len() != 11 || !valid_id(vid, 11) {
+            return write_simple_response(socket, "400 Bad Request", "Content-Length: 0\r\n").await;
+        }
+        let mut video = match resolve_video(&state, vid, false).await {
+            Ok(v) => v,
+            Err(_) => {
+                return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
+                    .await;
+            }
+        };
+        let VideoSource::Direct { mut stream } = video.source else {
+            return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n").await;
+        };
+        let send_direct_req = |u: CachedStream| {
+            let hdrs = build_header_map(&u.headers, range_header.as_deref());
+            let builder = if is_head {
+                state.http.head(&u.url)
+            } else {
+                state.http.get(&u.url)
+            };
+            builder.headers(hdrs).send()
+        };
+        let Ok(mut resp) = send_direct_req(stream.clone()).await else {
+            return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n").await;
+        };
+        if matches!(resp.status(), StatusCode::FORBIDDEN | StatusCode::GONE) {
+            state.video_cache.lock().await.remove(vid);
+            if let Ok(fresh) = resolve_video(&state, vid, true).await {
+                video = fresh;
+                if let VideoSource::Direct { stream: fresh_stream } = video.source {
+                    stream = fresh_stream;
+                    if let Ok(retried) = send_direct_req(stream.clone()).await {
+                        resp = retried;
+                    }
+                }
+            }
+        }
+        return stream_reqwest_response(socket, resp, &stream.mime_type, is_head).await;
+    }
+
+    // 7. VTT Subtitle proxy: /video-sub/<vid>/<token>.vtt
+    if let Some(rest) = path.strip_prefix("/video-sub/") {
+        if let Some((vid, token_vtt)) = rest.split_once('/') {
+            let Some(token) = token_vtt.strip_suffix(".vtt") else {
+                return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n")
+                    .await;
+            };
+            if vid.len() != 11 || !valid_id(vid, 11) {
+                return write_simple_response(socket, "400 Bad Request", "Content-Length: 0\r\n")
+                    .await;
+            }
+            let Some((url, headers)) = state.tokens.lock().await.get(token) else {
+                return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n")
+                    .await;
+            };
+            let hdrs = build_header_map(&headers, None);
+            let Ok(resp) = state.http.get(&url).headers(hdrs).send().await else {
+                return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
+                    .await;
+            };
+            return stream_reqwest_response(socket, resp, "text/vtt; charset=utf-8", is_head).await;
+        }
+    }
+
+    write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n").await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::video_id;
+
+    #[test]
+    fn supports_ytm_and_yt_prefixes_and_mime_mapping() {
+        assert_eq!(video_id("ytm:7u4g483WTzw"), Some("7u4g483WTzw"));
+        assert_eq!(video_id("yt:zoEtcR5EW08"), Some("zoEtcR5EW08"));
+        assert_eq!(video_id("ytm:short"), None);
+        assert_eq!(guess_mime("m4a"), "audio/mp4");
+        assert_eq!(guess_mime("webm"), "audio/webm");
+        assert_eq!(guess_mime("opus"), "audio/ogg");
+    }
+
+    #[test]
+    fn extracts_codecs_from_mime_string() {
+        assert_eq!(
+            extract_codecs(r#"video/mp4; codecs="avc1.640028""#, "avc1"),
+            "avc1.640028"
+        );
+        assert_eq!(extract_codecs("audio/webm", "opus"), "opus");
+    }
+
+    #[test]
+    fn distinguishes_m3u8_playlists_from_ts_segment_urls() {
+        assert!(looks_like_m3u8_response(
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/id/abc/playlist/index.m3u8",
+            None
+        ));
+        assert!(looks_like_m3u8_response(
+            "https://example.com/hls/abc",
+            Some("application/vnd.apple.mpegurl")
+        ));
+        assert!(!looks_like_m3u8_response(
+            "https://rr5.googlevideo.com/videoplayback/id/abc/playlist/index.m3u8/govp/slices=0-100/file/seg.ts",
+            Some("video/MP2T")
+        ));
+        assert!(!looks_like_m3u8_response(
+            "https://rr5.googlevideo.com/videoplayback/id/abc/playlist/index.m3u8/govp/slices=0-100/file/seg.ts",
+            None
+        ));
+    }
+
+    #[test]
+    fn extracts_visitor_data_from_watch_html() {
+        let html = r#"<script>ytcfg.set({"VISITOR_DATA":"Cgt1234_abc-XYZ%3D%3D","HL":"en"});</script>"#;
+        assert_eq!(
+            extract_visitor_data(html).as_deref(),
+            Some("Cgt1234_abc-XYZ%3D%3D")
+        );
+        let fallback = r#"{"responseContext":{"visitorData":"Cgtabc987"}}"#;
+        assert_eq!(extract_visitor_data(fallback).as_deref(), Some("Cgtabc987"));
+        assert_eq!(extract_visitor_data(r#"{"VISITOR_DATA":""}"#), None);
+        assert_eq!(extract_visitor_data("no visitor data here"), None);
+    }
+}

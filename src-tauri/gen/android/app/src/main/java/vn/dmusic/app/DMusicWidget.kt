@@ -1,0 +1,538 @@
+package vn.dmusic.app
+
+import android.app.PendingIntent
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RadialGradient
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Shader
+import android.view.View
+import android.widget.RemoteViews
+import androidx.core.content.ContextCompat
+import androidx.media3.common.C
+import androidx.media3.common.Player
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import org.json.JSONArray
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import java.util.Collections
+import java.util.concurrent.Executors
+
+class DMusicWidget : AppWidgetProvider() {
+    override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
+        updateAll(context, null)
+    }
+
+    override fun onReceive(context: Context, intent: Intent) {
+        super.onReceive(context, intent)
+        val action = intent.action ?: return
+        if (!action.startsWith("vn.dmusic.widget.")) return
+        val pending = goAsync()
+        val appContext = context.applicationContext
+        val pickIndex = intent.getIntExtra("index", -1)
+        val future = try {
+            MediaController.Builder(
+                appContext,
+                SessionToken(appContext, ComponentName(appContext, PlaybackService::class.java))
+            ).buildAsync()
+        } catch (_: Exception) {
+            pending.finish()
+            updateAll(appContext, null)
+            return
+        }
+        future.addListener({
+            try {
+                val player = future.get()
+                when (action.substringAfterLast('.')) {
+                    "toggle" -> {
+                        if (player.isPlaying) player.pause()
+                        else {
+                            if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
+                            player.play()
+                        }
+                    }
+                    "next" -> if (player.hasNextMediaItem()) player.seekToNextMediaItem()
+                    "previous" -> player.seekToPrevious()
+                    "play_index" -> {
+                        val picks = loadPicks(appContext)
+                        val targetId = picks.getOrNull(pickIndex)?.id.orEmpty()
+                        if (targetId.isNotEmpty() && player.mediaItemCount > 0) {
+                            var match = -1
+                            for (i in 0 until player.mediaItemCount) {
+                                if (player.getMediaItemAt(i).mediaId == targetId) {
+                                    match = i
+                                    break
+                                }
+                            }
+                            if (match >= 0) {
+                                player.seekTo(match, 0L)
+                                player.play()
+                            } else {
+                                openApp(appContext)
+                            }
+                        } else {
+                            openApp(appContext)
+                        }
+                    }
+                }
+                updateAll(appContext, player)
+            } catch (_: Exception) {
+                updateAll(appContext, null)
+            } finally {
+                MediaController.releaseFuture(future)
+                pending.finish()
+            }
+        }, ContextCompat.getMainExecutor(appContext))
+    }
+
+    companion object {
+        private data class PickItem(
+            val id: String,
+            val title: String,
+            val artist: String,
+            val image: String
+        )
+
+        private val artExecutor = Executors.newSingleThreadExecutor()
+        private val inFlight = Collections.synchronizedSet(mutableSetOf<String>())
+        private val failedUrls = Collections.synchronizedSet(mutableSetOf<String>())
+        private val PICK_IDS = intArrayOf(
+            R.id.widget_pick_0,
+            R.id.widget_pick_1,
+            R.id.widget_pick_2,
+            R.id.widget_pick_3,
+            R.id.widget_pick_4
+        )
+        private const val MAX_CACHE_FILES = 30
+
+        private fun openApp(context: Context) {
+            runCatching {
+                context.startActivity(
+                    Intent(context, MainActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                )
+            }
+        }
+
+        private fun formatTime(ms: Long): String {
+            val totalSec = (ms.coerceAtLeast(0L) / 1000L).toInt()
+            val m = totalSec / 60
+            val s = totalSec % 60
+            return "$m:${s.toString().padStart(2, '0')}"
+        }
+
+        private fun loadPicks(context: Context): List<PickItem> {
+            val raw = context.getSharedPreferences("widget", Context.MODE_PRIVATE)
+                .getString("picks", null) ?: return emptyList()
+            return runCatching {
+                val arr = JSONArray(raw)
+                val out = mutableListOf<PickItem>()
+                for (i in 0 until minOf(5, arr.length())) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id", "")
+                    if (id.isBlank()) continue
+                    out.add(
+                        PickItem(
+                            id = id,
+                            title = obj.optString("title", ""),
+                            artist = obj.optString("artist", ""),
+                            image = obj.optString("image", "")
+                        )
+                    )
+                }
+                out
+            }.getOrDefault(emptyList())
+        }
+
+        private fun cacheFile(context: Context, url: String): File {
+            val dir = File(context.cacheDir, "widget_art").apply { mkdirs() }
+            val digest = MessageDigest.getInstance("SHA-256").digest(url.toByteArray())
+            val hex = digest.joinToString("") { "%02x".format(it) }
+            return File(dir, "$hex.img")
+        }
+
+        private fun decodeSampled(file: File, maxPx: Int): Bitmap? = runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (bounds.outWidth / sample > maxPx * 2 || bounds.outHeight / sample > maxPx * 2) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+        }.getOrNull()
+
+        private fun loadCachedBitmap(context: Context, url: String, maxPx: Int): Bitmap? {
+            if (!url.startsWith("https://")) return null
+            val f = cacheFile(context, url)
+            if (!f.exists() || f.length() == 0L) return null
+            return decodeSampled(f, maxPx)
+        }
+
+        private fun scheduleFetch(context: Context, urls: List<String>) {
+            val appCtx = context.applicationContext
+            val missing = urls
+                .filter { it.startsWith("https://") && !failedUrls.contains(it) && !inFlight.contains(it) }
+                .filter {
+                    val f = cacheFile(appCtx, it)
+                    !f.exists() || f.length() == 0L
+                }
+                .distinct()
+            if (missing.isEmpty()) return
+            missing.forEach { inFlight.add(it) }
+            artExecutor.execute {
+                var downloadedAny = false
+                for (url in missing) {
+                    var ok = false
+                    var conn: HttpURLConnection? = null
+                    try {
+                        conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                            connectTimeout = 6000
+                            readTimeout = 6000
+                            instanceFollowRedirects = true
+                            requestMethod = "GET"
+                        }
+                        if (conn.responseCode in 200..299) {
+                            val bytes = conn.inputStream.use { it.readBytes() }
+                            if (bytes.isNotEmpty() && bytes.size <= 3_500_000) {
+                                val f = cacheFile(appCtx, url)
+                                val tmp = File(f.parentFile, "${f.name}.tmp")
+                                tmp.writeBytes(bytes)
+                                if (tmp.renameTo(f)) {
+                                    ok = true
+                                    downloadedAny = true
+                                    pruneCache(f.parentFile)
+                                } else {
+                                    tmp.delete()
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                        ok = false
+                    } finally {
+                        conn?.disconnect()
+                        inFlight.remove(url)
+                        if (!ok) failedUrls.add(url)
+                    }
+                }
+                if (downloadedAny) {
+                    updateAll(appCtx, PlaybackService.instance?.let { null })
+                }
+            }
+        }
+
+        private fun pruneCache(dir: File?) {
+            if (dir == null) return
+            val files = dir.listFiles()?.filter { it.name.endsWith(".img") } ?: return
+            if (files.size <= MAX_CACHE_FILES) return
+            files.sortedBy { it.lastModified() }
+                .take(files.size - MAX_CACHE_FILES)
+                .forEach { runCatching { it.delete() } }
+        }
+
+        private fun extractDominantTint(bmp: Bitmap?): Int {
+            if (bmp == null) return Color.rgb(66, 42, 92)
+            return runCatching {
+                val tiny = Bitmap.createScaledBitmap(bmp, 16, 16, true)
+                var rSum = 0L
+                var gSum = 0L
+                var bSum = 0L
+                var wSum = 0L
+                val hsv = FloatArray(3)
+                for (y in 0 until 16) {
+                    for (x in 0 until 16) {
+                        val c = tiny.getPixel(x, y)
+                        Color.colorToHSV(c, hsv)
+                        // Favor saturated mid-tone pixels for a rich liquid-glass tint
+                        val weight = ((hsv[1] * 3f + 0.35f) * (1f - kotlin.math.abs(hsv[2] - 0.52f)) * 100f).toLong().coerceAtLeast(1L)
+                        rSum += Color.red(c) * weight
+                        gSum += Color.green(c) * weight
+                        bSum += Color.blue(c) * weight
+                        wSum += weight
+                    }
+                }
+                if (tiny !== bmp) tiny.recycle()
+                if (wSum == 0L) return Color.rgb(66, 42, 92)
+                Color.colorToHSV(
+                    Color.rgb((rSum / wSum).toInt(), (gSum / wSum).toInt(), (bSum / wSum).toInt()),
+                    hsv
+                )
+                hsv[1] = hsv[1].coerceIn(0.28f, 0.72f)
+                hsv[2] = hsv[2].coerceIn(0.32f, 0.62f)
+                Color.HSVToColor(hsv)
+            }.getOrDefault(Color.rgb(66, 42, 92))
+        }
+
+        private fun withAlpha(color: Int, alpha: Int): Int =
+            Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
+
+        private fun renderLiquidGlassBackground(widthPx: Int, heightPx: Int, tintColor: Int, art: Bitmap?): Bitmap {
+            val out = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(out)
+            val rect = RectF(1f, 1f, widthPx - 1f, heightPx - 1f)
+            val radius = heightPx * 0.115f
+            val clipPath = Path().apply { addRoundRect(rect, radius, radius, Path.Direction.CW) }
+
+            canvas.save()
+            canvas.clipPath(clipPath)
+
+            // 1. Soft blurred ambient album-art wash (scaled down to 18x12 then smoothly upscaled)
+            if (art != null) {
+                val blurLow = Bitmap.createScaledBitmap(art, 18, 12, true)
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                    alpha = 185
+                }
+                canvas.drawBitmap(blurLow, null, Rect(0, 0, widthPx, heightPx), paint)
+                if (blurLow !== art) blurLow.recycle()
+            }
+
+            // 2. Translucent tinted glass veil so launcher wallpaper bleeds softly through
+            val baseGrad = LinearGradient(
+                0f, 0f, widthPx.toFloat(), heightPx.toFloat(),
+                intArrayOf(withAlpha(tintColor, 186), withAlpha(Color.rgb(22, 16, 36), 198)),
+                null,
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(rect, Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = baseGrad })
+
+            // 3. Radial specular liquid-glass bloom top-left & subtle bottom-right counterweight
+            val bloom1 = RadialGradient(
+                widthPx * 0.16f, heightPx * 0.12f, widthPx * 0.62f,
+                intArrayOf(withAlpha(Color.WHITE, 64), Color.TRANSPARENT),
+                null, Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(rect, Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = bloom1 })
+
+            val bloom2 = RadialGradient(
+                widthPx * 0.88f, heightPx * 0.78f, widthPx * 0.55f,
+                intArrayOf(withAlpha(tintColor, 92), Color.TRANSPARENT),
+                null, Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(rect, Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = bloom2 })
+
+            // 4. Lower frosted shelf split band for the 5 quick-pick covers
+            val shelfTop = heightPx * 0.675f
+            canvas.drawRect(
+                0f, shelfTop, widthPx.toFloat(), heightPx.toFloat(),
+                Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(66, 10, 8, 18) }
+            )
+            canvas.drawLine(
+                0f, shelfTop, widthPx.toFloat(), shelfTop,
+                Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(62, 255, 255, 255)
+                    strokeWidth = 1.4f
+                }
+            )
+
+            // 5. Diagonal glass caustic sheen across upper edge
+            val sheen = LinearGradient(
+                0f, 0f, widthPx * 0.65f, heightPx * 0.55f,
+                intArrayOf(Color.argb(58, 255, 255, 255), Color.argb(12, 255, 255, 255), Color.TRANSPARENT),
+                floatArrayOf(0f, 0.35f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(rect, Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = sheen })
+
+            canvas.restore()
+
+            // 6. Luminous liquid-glass optical border rim
+            val rimGrad = LinearGradient(
+                0f, 0f, widthPx.toFloat(), heightPx.toFloat(),
+                intArrayOf(
+                    Color.argb(175, 255, 255, 255),
+                    Color.argb(72, 255, 255, 255),
+                    Color.argb(115, 235, 220, 255)
+                ),
+                null, Shader.TileMode.CLAMP
+            )
+            canvas.drawRoundRect(
+                rect, radius, radius,
+                Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = 2.4f
+                    shader = rimGrad
+                }
+            )
+            return out
+        }
+
+        private fun renderRoundedCover(src: Bitmap, sizePx: Int, radiusPx: Float, withBorder: Boolean): Bitmap {
+            val out = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(out)
+            val side = minOf(src.width, src.height)
+            val sx = (src.width - side) / 2
+            val sy = (src.height - side) / 2
+            val dst = RectF(0f, 0f, sizePx.toFloat(), sizePx.toFloat())
+            val path = Path().apply { addRoundRect(dst, radiusPx, radiusPx, Path.Direction.CW) }
+
+            canvas.save()
+            canvas.clipPath(path)
+            canvas.drawBitmap(
+                src,
+                Rect(sx, sy, sx + side, sy + side),
+                dst,
+                Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            )
+            canvas.restore()
+
+            if (withBorder) {
+                val inset = 1.5f
+                val borderRect = RectF(inset, inset, sizePx - inset, sizePx - inset)
+                canvas.drawRoundRect(
+                    borderRect,
+                    (radiusPx - inset).coerceAtLeast(2f),
+                    (radiusPx - inset).coerceAtLeast(2f),
+                    Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        style = Paint.Style.STROKE
+                        strokeWidth = 2.6f
+                        color = Color.argb(175, 255, 255, 255)
+                    }
+                )
+            }
+            return out
+        }
+
+        fun updateAll(context: Context, player: Player?) {
+            val prefs = context.getSharedPreferences("widget", Context.MODE_PRIVATE)
+            val durMs = if (player != null && player.duration != C.TIME_UNSET && player.duration > 0) player.duration else prefs.getLong("durMs", 0L)
+            val posMs = if (player != null) player.currentPosition.coerceAtLeast(0L) else prefs.getLong("posMs", 0L)
+            val metaArtUrl = player?.mediaMetadata?.artworkUri?.toString().orEmpty()
+            val curImageUrl = if (metaArtUrl.startsWith("https://")) metaArtUrl else prefs.getString("image", "").orEmpty()
+
+            if (player != null) {
+                val edit = prefs.edit()
+                    .putString("title", player.mediaMetadata.title?.toString() ?: "DMusic")
+                    .putString("artist", player.mediaMetadata.artist?.toString() ?: "Chọn nhạc trong DMusic")
+                    .putLong("durMs", durMs)
+                    .putLong("posMs", posMs)
+                    .putBoolean("playing", player.isPlaying)
+                if (metaArtUrl.startsWith("https://")) edit.putString("image", metaArtUrl)
+                edit.apply()
+            }
+
+            val picks = loadPicks(context)
+            val isPlaying = player?.isPlaying ?: (PlaybackService.instance != null && prefs.getBoolean("playing", false))
+            val views = RemoteViews(context.packageName, R.layout.music_widget)
+
+            views.setTextViewText(R.id.widget_title, prefs.getString("title", "DMusic"))
+            views.setTextViewText(R.id.widget_artist, prefs.getString("artist", "Chạm để mở thư viện"))
+            views.setImageViewResource(
+                R.id.widget_toggle,
+                if (isPlaying) R.drawable.ic_widget_pause else R.drawable.ic_widget_play
+            )
+            views.setTextViewText(R.id.widget_pos, formatTime(posMs))
+            views.setTextViewText(R.id.widget_dur, formatTime(durMs))
+            val pct = if (durMs > 0) ((posMs * 100L) / durMs).toInt().coerceIn(0, 100) else 0
+            views.setProgressBar(R.id.widget_progress, 100, pct, false)
+
+            // Artwork + dynamic Liquid Glass backdrop (compact sizes to stay well under 1MB Binder IPC)
+            val rawMainArt = loadCachedBitmap(context, curImageUrl, 160)
+            val tintColor = extractDominantTint(rawMainArt)
+            val bgBmp = renderLiquidGlassBackground(360, 240, tintColor, rawMainArt)
+            views.setImageViewBitmap(R.id.widget_glass_bg, bgBmp)
+
+            if (rawMainArt != null) {
+                views.setImageViewBitmap(R.id.widget_art, renderRoundedCover(rawMainArt, 144, 28f, true))
+            } else {
+                views.setImageViewResource(R.id.widget_art, R.drawable.ic_dmusic_logo)
+            }
+
+            val open = PendingIntent.getActivity(
+                context, 80,
+                Intent(context, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            for (viewId in intArrayOf(
+                R.id.widget_root,
+                R.id.widget_art,
+                R.id.widget_brand,
+                R.id.widget_meta,
+                R.id.widget_title,
+                R.id.widget_artist,
+                R.id.widget_open
+            )) {
+                views.setOnClickPendingIntent(viewId, open)
+            }
+
+            for ((id, action) in listOf(
+                R.id.widget_previous to "previous",
+                R.id.widget_toggle to "toggle",
+                R.id.widget_next to "next"
+            )) {
+                val intent = Intent(context, DMusicWidget::class.java).setAction("vn.dmusic.widget.$action")
+                views.setOnClickPendingIntent(
+                    id,
+                    if (player == null && PlaybackService.instance == null) open
+                    else PendingIntent.getBroadcast(
+                        context, id, intent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                )
+            }
+
+            // Populate 5 rounded quick-pick album tiles
+            val missingUrls = mutableListOf<String>()
+            if (curImageUrl.startsWith("https://") && rawMainArt == null) missingUrls.add(curImageUrl)
+
+            if (picks.isEmpty()) {
+                views.setViewVisibility(R.id.widget_picks_row, View.VISIBLE)
+                for (slot in PICK_IDS) {
+                    views.setImageViewResource(slot, R.drawable.ic_dmusic_logo)
+                    views.setOnClickPendingIntent(slot, open)
+                }
+            } else {
+                views.setViewVisibility(R.id.widget_picks_row, View.VISIBLE)
+                for (i in PICK_IDS.indices) {
+                    val slot = PICK_IDS[i]
+                    val item = picks.getOrNull(i)
+                    if (item == null) {
+                        views.setViewVisibility(slot, View.INVISIBLE)
+                        continue
+                    }
+                    views.setViewVisibility(slot, View.VISIBLE)
+                    val pickBmp = loadCachedBitmap(context, item.image, 96)
+                    if (pickBmp != null) {
+                        views.setImageViewBitmap(slot, renderRoundedCover(pickBmp, 88, 18f, true))
+                    } else {
+                        views.setImageViewResource(slot, R.drawable.ic_dmusic_logo)
+                        if (item.image.startsWith("https://")) missingUrls.add(item.image)
+                    }
+                    val pickIntent = Intent(context, DMusicWidget::class.java)
+                        .setAction("vn.dmusic.widget.play_index")
+                        .putExtra("index", i)
+                    views.setOnClickPendingIntent(
+                        slot,
+                        PendingIntent.getBroadcast(
+                            context, 200 + i, pickIntent,
+                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                        )
+                    )
+                }
+            }
+
+            AppWidgetManager.getInstance(context).updateAppWidget(
+                ComponentName(context, DMusicWidget::class.java),
+                views
+            )
+
+            if (missingUrls.isNotEmpty()) {
+                scheduleFetch(context, missingUrls)
+            }
+        }
+    }
+}

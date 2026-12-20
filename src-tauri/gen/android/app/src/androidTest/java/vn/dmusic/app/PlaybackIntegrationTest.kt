@@ -1,0 +1,182 @@
+package vn.dmusic.app
+
+import android.app.Activity
+import android.app.Instrumentation
+import android.appwidget.AppWidgetHost
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
+import android.content.Intent
+import android.content.IntentFilter
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebView
+import androidx.lifecycle.Lifecycle
+import androidx.core.content.FileProvider
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+@RunWith(AndroidJUnit4::class)
+class PlaybackIntegrationTest {
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val context = instrumentation.targetContext
+    private lateinit var scenario: ActivityScenario<Activity>
+    private lateinit var webView: WebView
+    private fun findWeb(view: View): WebView? {
+        if (view is WebView) return view
+        if (view is ViewGroup) for (i in 0 until view.childCount) findWeb(view.getChildAt(i))?.let { return it }
+        return null
+    }
+    private fun js(script: String): String {
+        val done = CountDownLatch(1)
+        var value = "null"
+        instrumentation.runOnMainSync { webView.evaluateJavascript(script) { value = it; done.countDown() } }
+        check(done.await(10, TimeUnit.SECONDS)) { "WebView did not respond" }
+        return value
+    }
+    private fun until(message: String, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + 30000
+        while (System.currentTimeMillis() < deadline) { if (condition()) return; Thread.sleep(200) }
+        error(message)
+    }
+    private fun call(command: String, args: JSONObject = JSONObject()): JSONObject {
+        js("window.__nativeTestResult=null; window.__TAURI_INTERNALS__.invoke(${JSONObject.quote(command)},$args).then(value=>window.__nativeTestResult=JSON.stringify({ok:true,value})).catch(error=>window.__nativeTestResult=JSON.stringify({ok:false,error}));")
+        var result = "null"
+        until("Native call timed out: $command") { result = js("window.__nativeTestResult"); result != "null" }
+        val raw = JSONArray("[$result]").getString(0)
+        val parsed = JSONObject(raw)
+        check(parsed.getBoolean("ok")) { "Native command $command failed: $parsed" }
+        return parsed.optJSONObject("value") ?: JSONObject().put("value", parsed.opt("value"))
+    }
+    private fun state() = call("native_player", JSONObject().put("action", "state"))
+    private fun action(name: String, payload: JSONObject = JSONObject()) = call("native_player", JSONObject().put("action", name).put("payload", payload))
+
+    @Test fun youtubeOnlinePlayback() {
+        scenario = ActivityScenario.launch(Intent().setComponent(ComponentName(context.packageName, "vn.dmusic.app.MainActivity")))
+        var youtube: Activity? = null
+        try {
+            until("Tauri WebView did not load") {
+                scenario.onActivity { activity -> findWeb(activity.window.decorView)?.let { webView = it } }
+                ::webView.isInitialized && js("typeof window.__TAURI_INTERNALS__") == "\"object\""
+            }
+            js("localStorage.setItem('dmusic-reduced-effects','true')")
+            instrumentation.runOnMainSync { webView.reload() }
+            until("Player UI did not load") { js("!!document.querySelector('audio')") == "true" }
+            assertTrue("Loopback HTTP is blocked by Android network configuration", android.security.NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted("127.0.0.1"))
+            val results = call("search_catalog", JSONObject().put("query", "Big Buck Bunny Blender").put("kind", "videos").put("refresh", true))
+            assertTrue("YouTube search returned no tracks", results.getJSONArray("tracks").length() > 0)
+            action("volume", JSONObject().put("volume", 0))
+            val monitor = instrumentation.addMonitor(YouTubePlayerActivity::class.java.name, null, false)
+            try {
+                call("open_youtube_player", JSONObject().put("id", "aqz-KE-bpKQ").put("title", "Big Buck Bunny").put("artist", "Blender"))
+                youtube = instrumentation.waitForMonitorWithTimeout(monitor, 15000)
+                assertNotNull("Official YouTube screen did not open", youtube)
+            } finally { instrumentation.removeMonitor(monitor) }
+            instrumentation.runOnMainSync { webView = findWeb(youtube!!.window.decorView)!! }
+            assertEquals("\"https://vn.dmusic.app\"", js("location.origin"))
+            until("Official YouTube API did not become ready") {
+                val error = js("window.__dmusicYT&&window.__dmusicYT.error")
+                check(error == "0" || error == "null") { "Official YouTube player error: $error" }
+                js("!!window.__dmusicYT&&window.__dmusicYT.ready") == "true"
+            }
+            js("player.mute();player.playVideo()")
+            until("Official YouTube video did not play") {
+                val error = js("window.__dmusicYT.error")
+                check(error == "0") { "Official YouTube player error: $error" }
+                js("window.__dmusicYT.state===1 && window.__dmusicYT.time>1") == "true"
+            }
+            val before = js("window.__dmusicYT.time").toDouble()
+            instrumentation.runOnMainSync { youtube!!.moveTaskToBack(true) }
+            Thread.sleep(1800)
+            assertEquals("YouTube must pause when leaving its visible screen", "2", js("window.__dmusicYT.state"))
+            assertTrue(js("window.__dmusicYT.time").toDouble() < before + 1.0)
+        } finally { instrumentation.runOnMainSync { youtube?.finish() }; scenario.close() }
+    }
+
+    @Test fun nativePlaybackSurvivesBackgroundAndWidgetControlsIt() {
+        scenario = ActivityScenario.launch(Intent().setComponent(ComponentName(context.packageName, "vn.dmusic.app.MainActivity")))
+        var controller: MediaController? = null
+        var host: AppWidgetHost? = null
+        var widgetId = -1
+        try {
+            until("Tauri WebView did not load") {
+                scenario.onActivity { activity -> findWeb(activity.window.decorView)?.let { webView = it } }
+                ::webView.isInitialized && js("typeof window.__TAURI_INTERNALS__") == "\"object\""
+            }
+            // Software rendering on the headless emulator must not block media assertions.
+            js("localStorage.setItem('dmusic-reduced-effects','true')")
+            instrumentation.runOnMainSync { webView.reload() }
+            until("Player UI did not load") { js("!!document.querySelector('audio')") == "true" }
+            val wav = ByteBuffer.allocate(44 + 16000 * 20 * 2).order(ByteOrder.LITTLE_ENDIAN).apply {
+                put("RIFF".toByteArray()); putInt(capacity() - 8); put("WAVEfmt ".toByteArray()); putInt(16)
+                putShort(1); putShort(1); putInt(16000); putInt(32000); putShort(2); putShort(16)
+                put("data".toByteArray()); putInt(capacity() - 44)
+            }.array()
+            val tracks = JSONArray()
+            for (i in 1..2) {
+                val file = File(context.cacheDir, "integration-$i.wav").apply { writeBytes(wav) }
+                val uri = FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file)
+                val response = Instrumentation.ActivityResult(Activity.RESULT_OK, Intent().setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                val filter = IntentFilter(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    addDataType("*/*")
+                }
+                val monitor = instrumentation.addMonitor(filter, response, true)
+                try { tracks.put(call("pick_local_files").getJSONArray("value").getJSONObject(0)) }
+                finally { instrumentation.removeMonitor(monitor) }
+            }
+            val firstId = tracks.getJSONObject(0).getString("id")
+            val secondId = tracks.getJSONObject(1).getString("id")
+            action("volume", JSONObject().put("volume", 0))
+            call("start_native_playback", JSONObject().put("tracks",tracks).put("id",firstId))
+            until("Native player did not start") { val s=state(); s.optBoolean("playing") && s.optDouble("position") > 0.2 }
+            assertEquals(20.0, state().getDouble("duration"), 0.1)
+            action("seek", JSONObject().put("position", 5))
+            until("Seek did not apply") { state().getDouble("position") >= 5 }
+            action("next")
+            until("Next track did not apply") { state().getString("id") == secondId }
+            val future = MediaController.Builder(context, SessionToken(context, ComponentName(context.packageName,"vn.dmusic.app.PlaybackService"))).buildAsync()
+            controller = future.get(15, TimeUnit.SECONDS)
+            var before = 0L
+            instrumentation.runOnMainSync { before = controller!!.currentPosition }
+            scenario.moveToState(Lifecycle.State.CREATED)
+            Thread.sleep(2500)
+            instrumentation.runOnMainSync { assertTrue("Playback stopped in background", controller!!.isPlaying); assertTrue(controller!!.currentPosition > before + 1000) }
+            val manager = AppWidgetManager.getInstance(context)
+            val component = ComponentName(context.packageName,"vn.dmusic.app.DMusicWidget")
+            assertTrue("Widget provider is missing", manager.installedProviders.any { it.provider == component })
+            host = AppWidgetHost(context, 8842)
+            widgetId = host!!.allocateAppWidgetId()
+            instrumentation.uiAutomation.adoptShellPermissionIdentity("android.permission.BIND_APPWIDGET")
+            val bound = try { manager.bindAppWidgetIdIfAllowed(widgetId, component) } finally { instrumentation.uiAutomation.dropShellPermissionIdentity() }
+            assertTrue("Widget could not be bound", bound)
+            context.sendBroadcast(Intent().setComponent(component).setAction("vn.dmusic.widget.toggle"))
+            Thread.sleep(800)
+            instrumentation.runOnMainSync { assertFalse("Widget pause failed", controller!!.isPlaying) }
+            context.sendBroadcast(Intent().setComponent(component).setAction("vn.dmusic.widget.toggle"))
+            Thread.sleep(800)
+            instrumentation.runOnMainSync { assertTrue("Widget play failed", controller!!.isPlaying) }
+            scenario.moveToState(Lifecycle.State.RESUMED)
+            action("sleep", JSONObject().put("seconds", 1))
+            scenario.moveToState(Lifecycle.State.CREATED)
+            Thread.sleep(1800)
+            instrumentation.runOnMainSync { assertFalse("Native sleep timer failed", controller!!.isPlaying) }
+        } finally {
+            instrumentation.runOnMainSync { controller?.pause(); controller?.release() }
+            if (widgetId >= 0) host?.deleteAppWidgetId(widgetId)
+            scenario.close()
+        }
+    }
+}

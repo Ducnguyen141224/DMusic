@@ -1,0 +1,1 @@
+{"desktop-controls":{"identifier":"desktop-controls","description":"Main window can close to the system tray","local":true,"windows":["main"],"permissions":["core:window:allow-close"],"platforms":["windows","macOS","linux"]},"main":{"identifier":"main","description":"DMusic main window","local":true,"windows":["main","widget"],"permissions":["core:default"]}}

@@ -1,0 +1,217 @@
+package vn.dmusic.app
+
+import android.accounts.Account
+import android.app.Activity
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.SystemClock
+import android.provider.Settings
+import androidx.activity.result.ActivityResult
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import java.io.File
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import app.tauri.annotation.ActivityCallback
+import app.tauri.annotation.Command
+import app.tauri.annotation.TauriPlugin
+import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSObject
+import app.tauri.plugin.Plugin
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.auth.api.identity.RevokeAccessRequest
+import com.google.android.gms.common.api.Scope
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+@TauriPlugin
+class DevicePlugin(private val activity: Activity) : Plugin(activity) {
+    private val executor = ContextCompat.getMainExecutor(activity)
+    private var controllerFuture: com.google.common.util.concurrent.ListenableFuture<MediaController>? = null
+    private fun withPlayer(invoke: Invoke, action: (MediaController) -> Unit) {
+        val future = controllerFuture ?: MediaController.Builder(activity, SessionToken(activity, ComponentName(activity, PlaybackService::class.java))).buildAsync().also { controllerFuture = it }
+        future.addListener({ try { action(future.get()) } catch (_: Exception) { invoke.reject("media_unavailable") } }, executor)
+    }
+    @Command
+    fun systemInsets(invoke: Invoke) {
+        var top = MainActivity.insetTopDp
+        var bottom = MainActivity.insetBottomDp
+        if (top <= 0f && bottom <= 0f) {
+            val density = activity.resources.displayMetrics.density.coerceAtLeast(1f)
+            ViewCompat.getRootWindowInsets(activity.window.decorView)?.let { insets ->
+                val topBars = insets.getInsets(
+                    WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
+                )
+                val bottomBars = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+                top = (topBars.top / density).coerceAtLeast(0f)
+                bottom = (bottomBars.bottom / density).coerceAtLeast(0f)
+                MainActivity.insetTopDp = top
+                MainActivity.insetBottomDp = bottom
+            }
+        }
+        invoke.resolve(JSObject().put("top", top.toDouble()).put("bottom", bottom.toDouble()))
+    }
+    @Command
+    fun pinWidget(invoke: Invoke) {
+        val manager = AppWidgetManager.getInstance(activity)
+        val supported = Build.VERSION.SDK_INT >= 26 && manager.isRequestPinAppWidgetSupported
+        var pinned = false
+        if (supported) {
+            DMusicWidget.updateAll(activity, null)
+            pinned = manager.requestPinAppWidget(ComponentName(activity, DMusicWidget::class.java), null, null)
+        }
+        invoke.resolve(JSObject().put("supported", supported && pinned))
+    }
+    @Command
+    fun installApk(invoke: Invoke) {
+        try {
+            val rawPath = invoke.getArgs().optString("path", "")
+            if (rawPath.isBlank()) { invoke.reject("invalid_input"); return }
+            val allowedDir = File(activity.cacheDir, "updates").canonicalFile
+            val file = File(rawPath).canonicalFile
+            if (!file.exists() || !file.path.startsWith(allowedDir.path + File.separator) || !file.name.endsWith(".apk")) {
+                invoke.reject("invalid_input")
+                return
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
+                val permIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                activity.startActivity(permIntent)
+                invoke.resolve(JSObject().put("needsPermission", true))
+                return
+            }
+            val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
+            val intent = Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            activity.startActivity(intent)
+            invoke.resolve(JSObject().put("started", true))
+        } catch (_: Exception) {
+            invoke.reject("media_unavailable")
+        }
+    }
+    @Command
+    fun authorizeGoogle(invoke: Invoke) {
+        val intent = Intent(activity, GoogleAuthorizationActivity::class.java)
+            .putExtra("switchAccount", invoke.getArgs().optBoolean("switchAccount", false))
+        startActivityForResult(invoke, intent, "googleResult")
+    }
+    @ActivityCallback
+    fun googleResult(invoke: Invoke, result: ActivityResult) {
+        val token = result.data?.getStringExtra("accessToken")
+        val email = result.data?.getStringExtra("email") ?: ""
+        if (result.resultCode != Activity.RESULT_OK || token.isNullOrEmpty()) invoke.reject("auth_denied")
+        else invoke.resolve(JSObject().put("accessToken", token).put("email", email))
+    }
+    @Command
+    fun disconnectGoogle(invoke: Invoke) {
+        val request = RevokeAccessRequest.builder().setScopes(listOf(Scope("https://www.googleapis.com/auth/youtube.readonly")))
+        activity.getSharedPreferences("google_account", Activity.MODE_PRIVATE).getString("name", null)?.let { request.setAccount(Account(it, "com.google")) }
+        Identity.getAuthorizationClient(activity).revokeAccess(request.build())
+            .addOnSuccessListener { activity.getSharedPreferences("google_account", Activity.MODE_PRIVATE).edit().clear().apply(); invoke.resolve() }
+            .addOnFailureListener { invoke.reject("auth_required") }
+    }
+    @Command
+    fun openYouTube(invoke: Invoke) {
+        val args = invoke.getArgs()
+        val id = args.optString("id")
+        if (!id.matches(Regex("[A-Za-z0-9_-]{11}"))) { invoke.reject("invalid_input"); return }
+        withPlayer(invoke) { player ->
+            player.pause()
+            player.clearMediaItems()
+            PlaybackService.lastError = ""
+            activity.startActivity(Intent(activity, YouTubePlayerActivity::class.java)
+                .putExtra("videoId", id).putExtra("title", args.optString("title"))
+                .putExtra("artist", args.optString("artist")))
+            invoke.resolve()
+        }
+    }
+    @Command
+    fun startPlayback(invoke: Invoke) {
+        val args = invoke.getArgs()
+        val array = args.getJSONArray("items")
+        val id = args.getString("id")
+        val items = (0 until array.length()).map { i ->
+            val t = array.getJSONObject(i)
+            val meta = MediaMetadata.Builder()
+                .setTitle(t.getString("title"))
+                .setArtist(t.getString("artist"))
+            val image = t.optString("image", "")
+            if (image.startsWith("https://")) {
+                meta.setArtworkUri(Uri.parse(image))
+            }
+            MediaItem.Builder().setMediaId(t.getString("id")).setUri(t.getString("url"))
+                .setMediaMetadata(meta.build()).build()
+        }
+        withPlayer(invoke) { player ->
+            PlaybackService.lastError = ""
+            val update = args.optBoolean("update", false)
+            val target = if (update) player.currentMediaItem?.mediaId ?: id else id
+            val position = if (update) player.currentPosition else 0L
+            val playing = !update || player.playWhenReady
+            val startIndex = items.indexOfFirst { it.mediaId == target }.coerceAtLeast(0)
+            // Persist current artwork + up to 5 quick-pick items for the home screen widget
+            val picks = org.json.JSONArray()
+            val curObj = array.optJSONObject(startIndex)
+            val curImage = curObj?.optString("image", "") ?: ""
+            val pickOrder = mutableListOf<Int>()
+            for (offset in 1 until array.length()) {
+                pickOrder.add((startIndex + offset) % array.length())
+                if (pickOrder.size >= 5) break
+            }
+            if (pickOrder.isEmpty() && array.length() > 0) pickOrder.add(0)
+            for (idx in pickOrder) {
+                val obj = array.optJSONObject(idx) ?: continue
+                picks.put(
+                    org.json.JSONObject()
+                        .put("id", obj.optString("id", ""))
+                        .put("title", obj.optString("title", ""))
+                        .put("artist", obj.optString("artist", ""))
+                        .put("image", obj.optString("image", ""))
+                )
+            }
+            activity.getSharedPreferences("widget", android.content.Context.MODE_PRIVATE).edit()
+                .putString("image", curImage)
+                .putString("picks", picks.toString())
+                .apply()
+            player.setMediaItems(items, startIndex, position)
+            player.prepare()
+            player.playWhenReady = playing
+            DMusicWidget.updateAll(activity, player)
+            invoke.resolve()
+        }
+    }
+    @Command
+    fun player(invoke: Invoke) {
+        val args = invoke.getArgs()
+        val payload = args.optJSONObject("payload") ?: org.json.JSONObject()
+        withPlayer(invoke) { player ->
+            when (args.getString("action")) {
+                "play" -> { if (player.playbackState == Player.STATE_IDLE) player.prepare(); if (player.playbackState == Player.STATE_ENDED) player.seekTo(0); player.play() }
+                "pause" -> player.pause()
+                "seek" -> player.seekTo((payload.optDouble("position", 0.0).coerceAtLeast(0.0) * 1000).toLong())
+                "next" -> if (player.hasNextMediaItem()) player.seekToNextMediaItem()
+                "previous" -> player.seekToPrevious()
+                "volume" -> player.volume = payload.optDouble("volume", 0.65).toFloat().coerceIn(0f, 1f)
+                "options" -> { player.shuffleModeEnabled = payload.optBoolean("shuffle"); player.repeatMode = if (payload.optBoolean("repeat")) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF }
+                "sleep" -> PlaybackService.instance?.setSleep(payload.optLong("seconds", 0).coerceIn(0, 86400))
+                "equalizer" -> PlaybackService.instance?.setEqualizer(payload.optDouble("bass"), payload.optDouble("mid"), payload.optDouble("treble"))
+            }
+            invoke.resolve(JSObject().put("id", player.currentMediaItem?.mediaId ?: "")
+                .put("title", player.mediaMetadata.title?.toString() ?: "")
+                .put("artist", player.mediaMetadata.artist?.toString() ?: "")
+                .put("playing", player.isPlaying).put("position", player.currentPosition.coerceAtLeast(0) / 1000.0)
+                .put("duration", if (player.duration == C.TIME_UNSET) 0 else player.duration.coerceAtLeast(0) / 1000.0)
+                .put("sleepRemaining", ((PlaybackService.sleepUntil - SystemClock.elapsedRealtime()).coerceAtLeast(0) / 1000))
+                .put("error", PlaybackService.lastError))
+        }
+    }
+}

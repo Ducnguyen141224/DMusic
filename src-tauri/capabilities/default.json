@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "DMusic main window",
+  "windows": ["main", "widget"],
+  "permissions": ["core:default"]
+}

@@ -1,0 +1,674 @@
+mod audius;
+mod device;
+mod catalog;
+mod model;
+mod oauth;
+mod recommend;
+mod store;
+mod stream;
+mod updater;
+mod youtube;
+
+use std::path::{Path, PathBuf};
+
+use audius::{Audius, AudiusResults};
+use catalog::{Catalog, Detail, Kind, LyricsResult, Results};
+use model::{audius_id, remote_track_id, video_id, AppError, Library, Result, Subscription, Track};
+use oauth::{load_config, save_config, sync_youtube_subscriptions, GoogleOAuthConfig};
+use serde::Serialize;
+use store::{Backup, LibraryAction, Store};
+use stream::{StreamProxy, VideoPlayback};
+use tauri::{AppHandle, Manager, State};
+use youtube::{
+    parse_subscriptions_csv, SponsorSegment, YouTube, YtChannelPage, YtFeedResult, YtSearchKind,
+    YtWatchDetail,
+};
+use tauri_plugin_dialog::DialogExt;
+#[cfg(target_os = "android")]
+use tauri_plugin_fs::{FsExt, OpenOptions};
+use tauri_plugin_opener::OpenerExt;
+
+fn provider_enabled(store: &Store) -> Result<bool> {
+    Ok(store
+        .setting("youtube_music")?
+        .and_then(|value| value.as_bool())
+        .unwrap_or(true))
+}
+
+fn require_provider(store: &Store) -> Result<()> {
+    if provider_enabled(store)? {
+        Ok(())
+    } else {
+        Err(AppError::ProviderDisabled)
+    }
+}
+
+#[tauri::command]
+async fn list_audius(
+    audius: State<'_, Audius>,
+    store: State<'_, Store>,
+    query: String,
+    refresh: bool,
+) -> Result<AudiusResults> {
+    audius.list(&store, query, refresh).await
+}
+
+#[tauri::command]
+async fn search_catalog(
+    catalog: State<'_, Catalog>,
+    store: State<'_, Store>,
+    query: String,
+    kind: Kind,
+    refresh: bool,
+) -> Result<Results> {
+    require_provider(&store)?;
+    catalog.search(&store, query, kind, refresh).await
+}
+
+#[tauri::command]
+async fn more_results(
+    catalog: State<'_, Catalog>,
+    store: State<'_, Store>,
+    cursor: String,
+) -> Result<Results> {
+    require_provider(&store)?;
+    catalog.more(&store, cursor).await
+}
+
+#[tauri::command]
+async fn catalog_detail(
+    catalog: State<'_, Catalog>,
+    store: State<'_, Store>,
+    id: String,
+    kind: Kind,
+    refresh: Option<bool>,
+) -> Result<Detail> {
+    require_provider(&store)?;
+    catalog
+        .detail(&store, id, kind, refresh.unwrap_or(false))
+        .await
+}
+
+#[tauri::command]
+async fn catalog_charts(
+    catalog: State<'_, Catalog>,
+    store: State<'_, Store>,
+    refresh: Option<bool>,
+) -> Result<Results> {
+    require_provider(&store)?;
+    catalog.charts(&store, refresh.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn catalog_radio(
+    catalog: State<'_, Catalog>,
+    audius: State<'_, Audius>,
+    store: State<'_, Store>,
+    id: String,
+    title: Option<String>,
+    artist: Option<String>,
+    exclude_ids: Option<Vec<String>>,
+) -> Result<Vec<Track>> {
+    let enabled = provider_enabled(&store)?;
+    recommend::related_tracks(
+        &catalog,
+        &audius,
+        &store,
+        &id,
+        title.as_deref(),
+        artist.as_deref(),
+        exclude_ids.as_deref().unwrap_or(&[]),
+        enabled,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn get_home_recommendations(
+    catalog: State<'_, Catalog>,
+    audius: State<'_, Audius>,
+    yt: State<'_, YouTube>,
+    store: State<'_, Store>,
+    local_hour: u8,
+    refresh: Option<bool>,
+) -> Result<recommend::HomeRecommendations> {
+    let enabled = provider_enabled(&store)?;
+    recommend::home_recommendations(
+        &catalog,
+        &audius,
+        &yt,
+        &store,
+        local_hour,
+        enabled,
+        refresh.unwrap_or(false),
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn record_play_event(
+    store: State<'_, Store>,
+    track: Option<Track>,
+    id: String,
+    listened_sec: u32,
+    duration_sec: u32,
+    completed: bool,
+    early_skip: bool,
+    hour_bucket: u8,
+) -> Result<()> {
+    store.record_play_event(
+        track.as_ref(),
+        &id,
+        listened_sec,
+        duration_sec,
+        completed,
+        early_skip,
+        hour_bucket,
+    )
+}
+
+#[tauri::command]
+async fn get_lyrics(
+    catalog: State<'_, Catalog>,
+    title: String,
+    artist: String,
+    duration: u32,
+    id: String,
+) -> Result<LyricsResult> {
+    let vid = video_id(&id);
+    Ok(catalog.lyrics(&title, &artist, duration, vid).await)
+}
+
+#[tauri::command]
+async fn youtube_trending(
+    yt: State<'_, YouTube>,
+    store: State<'_, Store>,
+    refresh: Option<bool>,
+) -> Result<YtFeedResult> {
+    yt.trending(&store, refresh.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn youtube_subscriptions_feed(
+    yt: State<'_, YouTube>,
+    store: State<'_, Store>,
+    refresh: Option<bool>,
+) -> Result<YtFeedResult> {
+    yt.subscriptions_feed(&store, refresh.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn youtube_search(
+    yt: State<'_, YouTube>,
+    store: State<'_, Store>,
+    query: String,
+    kind: YtSearchKind,
+    refresh: Option<bool>,
+) -> Result<YtFeedResult> {
+    yt.search(&store, query, kind, refresh.unwrap_or(false))
+        .await
+}
+
+#[tauri::command]
+async fn youtube_channel(
+    yt: State<'_, YouTube>,
+    store: State<'_, Store>,
+    id_or_url: String,
+    refresh: Option<bool>,
+) -> Result<YtChannelPage> {
+    yt.channel(&store, id_or_url, refresh.unwrap_or(false))
+        .await
+}
+
+#[tauri::command]
+async fn youtube_watch(
+    yt: State<'_, YouTube>,
+    store: State<'_, Store>,
+    id: String,
+    refresh: Option<bool>,
+) -> Result<YtWatchDetail> {
+    yt.watch(&store, &id, refresh.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn youtube_sponsor_segments(yt: State<'_, YouTube>, id: String) -> Result<Vec<SponsorSegment>> {
+    Ok(yt.sponsor_segments(&id).await)
+}
+
+#[tauri::command]
+fn list_subscriptions(store: State<'_, Store>) -> Result<Vec<Subscription>> {
+    store.list_subscriptions()
+}
+
+#[tauri::command]
+fn subscribe_channel(
+    store: State<'_, Store>,
+    subscription: Subscription,
+) -> Result<Vec<Subscription>> {
+    store.subscribe(&subscription)
+}
+
+#[tauri::command]
+fn unsubscribe_channel(store: State<'_, Store>, channel_id: String) -> Result<Vec<Subscription>> {
+    store.unsubscribe(&channel_id)
+}
+
+#[tauri::command]
+fn import_subscriptions_csv(store: State<'_, Store>, csv: String) -> Result<Vec<Subscription>> {
+    let subs = parse_subscriptions_csv(&csv)?;
+    store.import_subscriptions(&subs)
+}
+
+#[tauri::command]
+async fn request_video_playback(
+    stream_proxy: State<'_, StreamProxy>,
+    id: String,
+) -> Result<VideoPlayback> {
+    stream_proxy.resolve_video_playback(&id).await
+}
+
+#[tauri::command]
+fn get_google_oauth_config(store: State<'_, Store>) -> Result<Option<GoogleOAuthConfig>> {
+    Ok(load_config(&store)?.map(|mut c| { c.client_secret.clear(); c }))
+}
+
+#[tauri::command]
+fn set_google_oauth_config(store: State<'_, Store>, config: GoogleOAuthConfig) -> Result<()> {
+    save_config(&store, &config)
+}
+
+#[tauri::command]
+async fn sync_google_subscriptions(
+    app: AppHandle,
+    store: State<'_, Store>,
+    config: Option<GoogleOAuthConfig>,
+    switch_account: Option<bool>,
+    oauth_lock: State<'_, OAuthLock>,
+) -> Result<Vec<Subscription>> {
+    let _guard = oauth_lock.0.try_lock().map_err(|_| AppError::RateLimited)?;
+    sync_youtube_subscriptions(&app, &store, config, switch_account.unwrap_or(false)).await
+}
+
+#[derive(Default)]
+struct OAuthLock(tokio::sync::Mutex<()>);
+
+#[tauri::command]
+async fn google_oauth_status(store: State<'_, Store>) -> Result<oauth::OAuthStatus> {
+    oauth::status_with_profile(&store).await
+}
+
+#[tauri::command]
+async fn disconnect_google(app: AppHandle, store: State<'_, Store>, lock: State<'_, OAuthLock>) -> Result<()> {
+    let _guard = lock.0.try_lock().map_err(|_| AppError::RateLimited)?;
+    oauth::disconnect(&app, &store).await
+}
+
+#[tauri::command]
+async fn youtube_home(yt: State<'_, YouTube>, store: State<'_, Store>, refresh: Option<bool>) -> Result<YtFeedResult> {
+    if store.list_subscriptions()?.is_empty() { yt.trending(&store, refresh.unwrap_or(false)).await }
+    else { yt.subscriptions_feed(&store, refresh.unwrap_or(false)).await }
+}
+
+#[tauri::command]
+fn get_library(store: State<'_, Store>) -> Result<Library> {
+    store.library()
+}
+
+#[tauri::command]
+fn change_library(store: State<'_, Store>, action: LibraryAction) -> Result<Library> {
+    store.change(action)
+}
+
+#[tauri::command]
+fn export_library(store: State<'_, Store>) -> Result<Backup> {
+    store.export()
+}
+
+#[tauri::command]
+async fn save_library_backup(app: AppHandle, store: State<'_, Store>) -> Result<bool> {
+    let document = serde_json::to_vec_pretty(&store.export()?).map_err(|_| AppError::Storage)?;
+    let (send, recv) = tokio::sync::oneshot::channel();
+    app.dialog().file().set_file_name("dmusic-backup.json").add_filter("JSON", &["json"]).save_file(move |file| { let _ = send.send(file); });
+    let Some(file) = recv.await.map_err(|_| AppError::Storage)? else { return Ok(false); };
+    #[cfg(target_os = "android")]
+    {
+        use std::io::Write;
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        app.fs().open(file, options).map_err(|_| AppError::Storage)?.write_all(&document).map_err(|_| AppError::Storage)?;
+    }
+    #[cfg(not(target_os = "android"))]
+    { std::fs::write(file.into_path().map_err(|_| AppError::Storage)?, document).map_err(|_| AppError::Storage)?; }
+    Ok(true)
+}
+
+#[tauri::command]
+fn import_library(store: State<'_, Store>, document: String) -> Result<Library> {
+    store.import(&document)
+}
+
+#[tauri::command]
+fn get_history(store: State<'_, Store>) -> Result<Vec<String>> {
+    store.history()
+}
+
+#[tauri::command]
+fn clear_history(store: State<'_, Store>) -> Result<()> {
+    store.clear_history()
+}
+
+#[tauri::command]
+fn record_play(store: State<'_, Store>, id: String) -> Result<()> {
+    if !id.starts_with("local:") && !remote_track_id(&id) {
+        return Err(AppError::InvalidInput);
+    }
+    store.record_play(&id)
+}
+
+#[tauri::command]
+fn get_provider_enabled(store: State<'_, Store>) -> Result<bool> {
+    provider_enabled(&store)
+}
+
+#[tauri::command]
+fn set_provider_enabled(store: State<'_, Store>, enabled: bool) -> Result<()> {
+    store.set_setting("youtube_music", &enabled.into())
+}
+
+#[tauri::command]
+fn get_preferences(store: State<'_, Store>) -> Result<Option<serde_json::Value>> {
+    store.setting("preferences")
+}
+
+#[tauri::command]
+fn set_preferences(store: State<'_, Store>, preferences: serde_json::Value) -> Result<()> {
+    if !preferences.is_object() || preferences.to_string().len() > 4096 {
+        return Err(AppError::InvalidInput);
+    }
+    store.set_setting("preferences", &preferences)
+}
+
+const AUDIO_EXTENSIONS: &[&str] = &["mp3", "wav", "ogg", "m4a", "flac", "aac", "opus", "webm"];
+
+fn audio_path(path: &Path) -> Result<PathBuf> {
+    let path = path
+        .canonicalize()
+        .map_err(|_| AppError::MediaUnavailable)?;
+    if !path.is_file()
+        || !path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| AUDIO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+    {
+        return Err(AppError::MediaUnavailable);
+    }
+    Ok(path)
+}
+
+#[tauri::command]
+async fn pick_local_files(app: AppHandle) -> Result<Vec<Track>> {
+    let (send, recv) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .add_filter("Âm thanh", AUDIO_EXTENSIONS)
+        .pick_files(|paths| {
+            let _ = send.send(paths.unwrap_or_default());
+        });
+    let files = recv.await.map_err(|_| AppError::MediaUnavailable)?;
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let state = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = state.state::<Store>();
+        let mut tracks = Vec::new();
+        for file in files.into_iter().take(100) {
+            #[cfg(target_os = "android")]
+            let track = copy_android_audio(&state, &store, file);
+            #[cfg(not(target_os = "android"))]
+            let track = file
+                .into_path()
+                .map_err(|_| AppError::MediaUnavailable)
+                .and_then(|path| {
+                    let path = audio_path(&path)?;
+                    let title = path
+                        .file_stem()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("Tệp âm thanh");
+                    store.register_local(path.to_str().ok_or(AppError::MediaUnavailable)?, title)
+                });
+            if let Ok(track) = track {
+                tracks.push(track);
+            }
+        }
+        if tracks.is_empty() {
+            return Err(AppError::MediaUnavailable);
+        }
+        Ok(tracks)
+    })
+    .await
+    .map_err(|_| AppError::MediaUnavailable)?
+}
+
+#[cfg(target_os = "android")]
+fn copy_android_audio(
+    app: &AppHandle,
+    store: &Store,
+    file: tauri_plugin_dialog::FilePath,
+) -> Result<Track> {
+    use std::io::{Read, Write};
+    const MAX_BYTES: u64 = 150 * 1024 * 1024;
+    let name = file.to_string();
+    let name = name.rsplit('/').next().unwrap_or("Audio");
+    let decoded = urlencoding::decode(name).map_err(|_| AppError::MediaUnavailable)?;
+    let title = Path::new(decoded.as_ref())
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Tệp âm thanh");
+    let mut options = OpenOptions::new();
+    options.read(true);
+    let input = app
+        .fs()
+        .open(file, options)
+        .map_err(|_| AppError::MediaUnavailable)?;
+    let mut input = input.take(MAX_BYTES + 1);
+    let mut header = Vec::new();
+    (&mut input)
+        .take(8192)
+        .read_to_end(&mut header)
+        .map_err(|_| AppError::MediaUnavailable)?;
+    let ext = infer::get(&header)
+        .filter(|kind| kind.mime_type().starts_with("audio/") || kind.extension() == "ogg")
+        .map(|kind| kind.extension())
+        .ok_or(AppError::MediaUnavailable)?;
+    if !AUDIO_EXTENSIONS.contains(&ext) {
+        return Err(AppError::MediaUnavailable);
+    }
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| AppError::Storage)?
+        .join("audio");
+    std::fs::create_dir_all(&dir).map_err(|_| AppError::Storage)?;
+    let path = dir.join(format!("{}.{}", uuid::Uuid::new_v4(), ext));
+    let result = (|| {
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|_| AppError::Storage)?;
+        output.write_all(&header).map_err(|_| AppError::Storage)?;
+        let copied = std::io::copy(&mut input, &mut output).map_err(|_| AppError::Storage)?;
+        if copied + header.len() as u64 > MAX_BYTES {
+            return Err(AppError::InvalidInput);
+        }
+        drop(output);
+        let path = audio_path(&path)?;
+        store.register_local(path.to_str().ok_or(AppError::MediaUnavailable)?, title)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&path);
+    }
+    result
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Playback {
+    Local { path: String },
+    Stream { url: String },
+    Unavailable,
+}
+
+#[tauri::command]
+async fn request_playback(
+    app: AppHandle,
+    store: State<'_, Store>,
+    audius: State<'_, Audius>,
+    stream_proxy: State<'_, StreamProxy>,
+    id: String,
+) -> Result<Playback> {
+    if let Some(id) = audius_id(&id) {
+        let url = audius.playback(id).await?;
+        return Ok(Playback::Stream { url });
+    }
+    if let Some(vid) = video_id(&id) {
+        let url = stream_proxy.resolve_and_url(vid).await?;
+        return Ok(Playback::Stream { url });
+    }
+    if !id.starts_with("local:") {
+        return Ok(Playback::Unavailable);
+    }
+    let saved = store.local_file(&id)?;
+    let path = audio_path(Path::new(&saved))?;
+    if path != Path::new(&saved) {
+        return Err(AppError::MediaUnavailable);
+    }
+    app.asset_protocol_scope()
+        .allow_file(&path)
+        .map_err(|_| AppError::MediaUnavailable)?;
+    Ok(Playback::Local {
+        path: path.to_str().ok_or(AppError::MediaUnavailable)?.to_owned(),
+    })
+}
+
+#[tauri::command]
+fn open_source(app: AppHandle, id: String) -> Result<()> {
+    let url = if let Some(vid) = video_id(&id) {
+        format!("https://music.youtube.com/watch?v={vid}")
+    } else if id.len() == 11 && model::valid_id(&id, 11) {
+        format!("https://www.youtube.com/watch?v={id}")
+    } else {
+        return Err(AppError::InvalidInput);
+    };
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|_| AppError::MediaUnavailable)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let builder = tauri::Builder::default()
+        .manage(OAuthLock::default())
+        .manage(device::WidgetState::default())
+        .plugin(device::init())
+        .on_window_event(|window, event| {
+            #[cfg(desktop)]
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event { api.prevent_close(); let _ = window.hide(); }
+            }
+            let _ = (window, event);
+        })
+        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init());
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    builder
+        .setup(|app| {
+            let dir = app.path().app_data_dir()?;
+            #[cfg(all(debug_assertions, desktop))]
+            let dir = std::env::var_os("DMUSIC_TEST_DATA_DIR")
+                .map(PathBuf::from)
+                .unwrap_or(dir);
+            std::fs::create_dir_all(dir.join("catalog"))?;
+            let store = Store::open(&dir.join("dmusic.sqlite3")).map_err(|e| {
+                std::io::Error::other(format!("Could not open DMusic SQLite: {e:?}"))
+            })?;
+            let catalog = Catalog::new(&dir.join("catalog")).map_err(|e| {
+                std::io::Error::other(format!("Could not initialize catalog: {e:?}"))
+            })?;
+            let stream_proxy = StreamProxy::start(catalog.raw_client()).map_err(|e| {
+                std::io::Error::other(format!("Could not start local stream proxy: {e:?}"))
+            })?;
+            let youtube = YouTube::new(catalog.raw_client())?;
+            app.manage(store);
+            app.manage(catalog);
+            app.manage(stream_proxy);
+            app.manage(youtube);
+            app.manage(Audius::new()?);
+            #[cfg(desktop)]
+            device::setup_desktop(app.handle())?;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_audius,
+            search_catalog,
+            more_results,
+            catalog_detail,
+            catalog_charts,
+            catalog_radio,
+            get_home_recommendations,
+            record_play_event,
+            get_lyrics,
+            get_library,
+            change_library,
+            export_library,
+            save_library_backup,
+            import_library,
+            get_history,
+            clear_history,
+            record_play,
+            get_provider_enabled,
+            set_provider_enabled,
+            get_preferences,
+            set_preferences,
+            pick_local_files,
+            request_playback,
+            open_source,
+            youtube_trending,
+            youtube_subscriptions_feed,
+            youtube_search,
+            youtube_channel,
+            youtube_watch,
+            youtube_sponsor_segments,
+            list_subscriptions,
+            subscribe_channel,
+            unsubscribe_channel,
+            import_subscriptions_csv,
+            request_video_playback,
+            get_google_oauth_config,
+            set_google_oauth_config,
+            sync_google_subscriptions,
+            google_oauth_status,
+            disconnect_google,
+            youtube_home,
+            device::system_insets,
+            device::pin_system_widget,
+            device::widget_pinned,
+            device::publish_widget_state,
+            device::widget_state,
+            device::widget_action,
+            device::widget_seek,
+            device::widget_play_track,
+            device::native_player,
+            device::open_youtube_player,
+            device::start_native_playback,
+            updater::get_app_version,
+            updater::check_app_update,
+            updater::install_app_update
+        ])
+        .run(tauri::generate_context!())
+        .expect("failed to run DMusic");
+}
