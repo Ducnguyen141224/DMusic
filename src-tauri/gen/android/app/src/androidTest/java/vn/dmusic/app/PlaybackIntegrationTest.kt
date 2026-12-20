@@ -62,6 +62,11 @@ class PlaybackIntegrationTest {
     }
     private fun state() = call("native_player", JSONObject().put("action", "state"))
     private fun action(name: String, payload: JSONObject = JSONObject()) = call("native_player", JSONObject().put("action", name).put("payload", payload))
+    private fun liveScreenshot(name: String) {
+        android.os.ParcelFileDescriptor.AutoCloseInputStream(
+            instrumentation.uiAutomation.executeShellCommand("screencap -p /sdcard/Download/DMusic-$name")
+        ).use { it.readBytes() }
+    }
 
     // Host fixture: DMUSIC_LIVE_FIXTURE_ONLY=1, DMUSIC_LIVE_FIXTURE_PORT=17643,
     // node scripts/test-live-playback.mjs; adb reverse tcp:17643 tcp:17643.
@@ -148,6 +153,9 @@ class PlaybackIntegrationTest {
         }
     }
 
+    // Inspect the captured frames as well as media time. The API 37 emulator
+    // used here needs -gpu swiftshader -feature -HardwareDecoder: its host
+    // decoder corrupts 854x480 frames even while playback time advances.
     @Test fun realLivestreamPlayback() {
         scenario = ActivityScenario.launch(Intent().setComponent(ComponentName(context.packageName, "vn.dmusic.app.MainActivity")))
         try {
@@ -184,6 +192,14 @@ class PlaybackIntegrationTest {
                 Thread.sleep(500)
             }
             assertTrue("Real live failed: " + js("JSON.stringify({error:document.querySelector('.yt-player-error')?.textContent,video:[...document.querySelectorAll('video')].map(v=>({ready:v.readyState,time:v.currentTime,error:v.error?.message,src:v.currentSrc}))})"), started)
+            js("document.querySelector('[aria-label=\"Cài đặt trình phát\"]').click()")
+            until("Quality selector did not open") { js("!!document.querySelector('[aria-label=\"Chất lượng video\"]')") == "true" }
+            assertEquals("Live 480p rendition is missing", "true", js("(()=>{const s=document.querySelector('[aria-label=\"Chất lượng video\"]'),o=[...s.options].find(o=>o.textContent==='480p');if(!o)return false;s.value=o.value;s.dispatchEvent(new Event('change',{bubbles:true}));return true})()"))
+            js("document.querySelector('[aria-label=\"Cài đặt trình phát\"]').click()")
+            until("Selected 480p rendition did not decode") { js("document.querySelector('video').videoWidth===854 && document.querySelector('video').videoHeight===480 && !document.querySelector('video').paused") == "true" }
+            Thread.sleep(2000)
+            liveScreenshot("live-start.png")
+            android.util.Log.i("DMusicLiveTest", "VIDEO=" + js("(()=>{const v=document.querySelector('video'),q=v.getVideoPlaybackQuality();return JSON.stringify({width:v.videoWidth,height:v.videoHeight,frames:q.totalVideoFrames,dropped:q.droppedVideoFrames})})()"))
             val before = js("document.querySelector('video').currentTime").toDouble()
             Thread.sleep(60000)
             assertTrue("Real live stalled", js("document.querySelector('video').currentTime").toDouble() > before + 50)
@@ -196,9 +212,9 @@ class PlaybackIntegrationTest {
             until("Real live did not return to live edge") {
                 js("(()=>{const v=document.querySelector('video');return v.seekable.length>0&&!v.seeking&&v.seekable.end(v.seekable.length-1)-v.currentTime<30})()") == "true"
             }
-            android.os.ParcelFileDescriptor.AutoCloseInputStream(
-                instrumentation.uiAutomation.executeShellCommand("screencap -p /sdcard/Download/DMusic-phone-real-livestream.png")
-            ).use { it.readBytes() }
+            Thread.sleep(5000)
+            assertEquals("Live quality changed unexpectedly", "true", js("document.querySelector('video').videoWidth===854 && document.querySelector('video').videoHeight===480"))
+            liveScreenshot("phone-real-livestream.png")
             android.util.Log.i("DMusicLiveTest", "REAL_LIVESTREAM_ANDROID_OK")
         } finally {
             if (::webView.isInitialized) runCatching {
