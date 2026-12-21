@@ -200,6 +200,7 @@ class DMusicWidget : AppWidgetProvider() {
             R.id.widget_pick_4
         )
         private const val MAX_CACHE_FILES = 30
+        private const val MAX_CACHE_BYTES = 16L * 1024L * 1024L
         private val widgetHandler = Handler(Looper.getMainLooper())
         private var pendingWidgetPlayer: Player? = null
         private var widgetUpdatePosted = false
@@ -331,11 +332,23 @@ class DMusicWidget : AppWidgetProvider() {
 
         private fun pruneCache(dir: File?) {
             if (dir == null) return
-            val files = dir.listFiles()?.filter { it.name.endsWith(".img") } ?: return
-            if (files.size <= MAX_CACHE_FILES) return
-            files.sortedBy { it.lastModified() }
-                .take(files.size - MAX_CACHE_FILES)
+            val entries = dir.listFiles() ?: return
+            val now = System.currentTimeMillis()
+            entries
+                .filter { it.name.endsWith(".tmp") && now - it.lastModified() > 5 * 60_000L }
                 .forEach { runCatching { it.delete() } }
+            val files = entries.filter { it.name.endsWith(".img") }
+            var totalBytes = files.sumOf { it.length() }
+            var remaining = files.size
+            if (remaining <= MAX_CACHE_FILES && totalBytes <= MAX_CACHE_BYTES) return
+            for (file in files.sortedBy { it.lastModified() }) {
+                if (remaining <= MAX_CACHE_FILES && totalBytes <= MAX_CACHE_BYTES) break
+                val size = file.length()
+                if (runCatching { file.delete() }.getOrDefault(false)) {
+                    remaining--
+                    totalBytes -= size
+                }
+            }
         }
 
         internal fun extractDominantTint(bmp: Bitmap?): Int {
