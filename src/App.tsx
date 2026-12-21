@@ -89,6 +89,13 @@ import { AudioSpectrum } from "./components/AudioSpectrum";
 import { Artwork } from "./components/Artwork";
 import { playbackTimeStore, usePlaybackTime } from "./playbackTime";
 import {
+  configureLimiterNode,
+  getMusicRoutingMode,
+  MUSIC_LIMITER_CONFIG,
+  type EqBands,
+  type MusicRoutingMode,
+} from "./audioPipeline";
+import {
   advanceNext,
   appendManualTrack,
   appendRadioTracks,
@@ -497,7 +504,7 @@ export default function App() {
   const [openTrackMenu, setOpenTrackMenu] = useState<string | null>(null);
   const [homeRec, setHomeRec] = useState<HomeRecommendations | null>(null);
   const [homeRecLoading, setHomeRecLoading] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.5.3");
+  const [appVersion, setAppVersion] = useState("0.5.4");
   const [ytMiniActive, setYtMiniActive] = useState(false);
   const [ytWatchOpen, setYtWatchOpen] = useState(false);
   const [ytPauseSignal, setYtPauseSignal] = useState(0);
@@ -521,6 +528,8 @@ export default function App() {
       treble: clampEqBand(stored.treble),
     };
   });
+  const eqBandsRef = useRef<EqBands>(eqBands);
+  eqBandsRef.current = eqBands;
   const [sleepMinutes, setSleepMinutesState] = useState<number | null>(null);
   const [sleepRevision, setSleepRevision] = useState(0);
   const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(
@@ -608,10 +617,15 @@ export default function App() {
     A: { gain: GainNode } | null;
     B: { gain: GainNode } | null;
   }>({ A: null, B: null });
-  const eqFiltersRef = useRef<{
+  const audioGraphRef = useRef<{
+    bus: GainNode;
     bass: BiquadFilterNode;
     mid: BiquadFilterNode;
     treble: BiquadFilterNode;
+    limiter: DynamicsCompressorNode;
+    postTrim: GainNode;
+    analyser: AnalyserNode;
+    mode: MusicRoutingMode | null;
   } | null>(null);
 
   const activeTheme = useMemo(
@@ -988,64 +1002,112 @@ export default function App() {
     if (android) void backend.player("pause").catch(() => {});
   }, []);
 
+  function syncMusicEqGraph(bands: EqBands) {
+    const graph = audioGraphRef.current;
+    if (!graph) return;
+    graph.bass.gain.value = bands.bass;
+    graph.mid.gain.value = bands.mid;
+    graph.treble.gain.value = bands.treble;
+    const nextMode = getMusicRoutingMode(bands);
+    if (graph.mode === nextMode) return;
+    for (const node of [
+      graph.bus,
+      graph.bass,
+      graph.mid,
+      graph.treble,
+      graph.limiter,
+      graph.postTrim,
+    ]) {
+      try {
+        node.disconnect();
+      } catch {
+        // ignore if node has no active downstream connection
+      }
+    }
+    if (nextMode === "bypass") {
+      graph.bus.connect(graph.analyser);
+    } else if (nextMode === "eq-cut") {
+      graph.bus.connect(graph.bass);
+      graph.bass.connect(graph.mid);
+      graph.mid.connect(graph.treble);
+      graph.treble.connect(graph.analyser);
+    } else {
+      configureLimiterNode(graph.limiter, graph.postTrim, MUSIC_LIMITER_CONFIG);
+      graph.bus.connect(graph.bass);
+      graph.bass.connect(graph.mid);
+      graph.mid.connect(graph.treble);
+      graph.treble.connect(graph.limiter);
+      graph.limiter.connect(graph.postTrim);
+      graph.postTrim.connect(graph.analyser);
+    }
+    graph.mode = nextMode;
+  }
+
   function ensureWebAudio(targetDeck: "A" | "B" = activeDeckRef.current) {
     if (android) return;
     const targetEl = getDeckEl(targetDeck);
     if (!targetEl) return;
     try {
       let ctx = audioCtxRef.current;
-      let bass = eqFiltersRef.current?.bass;
-      if (!ctx || !bass) {
+      let graph = audioGraphRef.current;
+      if (!ctx || !graph) {
         const AudioCtx =
           window.AudioContext ||
           (window as unknown as { webkitAudioContext: typeof AudioContext })
             .webkitAudioContext;
         if (!AudioCtx) return;
         ctx = new AudioCtx();
-        bass = ctx.createBiquadFilter();
+        const bus = ctx.createGain();
+        bus.gain.value = 1;
+
+        const bass = ctx.createBiquadFilter();
         bass.type = "lowshelf";
         bass.frequency.value = 120;
-        bass.gain.value = eqBands.bass;
+        bass.gain.value = eqBandsRef.current.bass;
 
         const mid = ctx.createBiquadFilter();
         mid.type = "peaking";
         mid.frequency.value = 1200;
         mid.Q.value = 0.9;
-        mid.gain.value = eqBands.mid;
+        mid.gain.value = eqBandsRef.current.mid;
 
         const treble = ctx.createBiquadFilter();
         treble.type = "highshelf";
         treble.frequency.value = 7200;
-        treble.gain.value = eqBands.treble;
+        treble.gain.value = eqBandsRef.current.treble;
 
         const limiter = ctx.createDynamicsCompressor();
-        limiter.threshold.value = -3;
-        limiter.knee.value = 12;
-        limiter.ratio.value = 4;
-        limiter.attack.value = 0.005;
-        limiter.release.value = 0.12;
+        const postTrim = ctx.createGain();
+        configureLimiterNode(limiter, postTrim, MUSIC_LIMITER_CONFIG);
 
         const node = ctx.createAnalyser();
         node.fftSize = 128;
         node.smoothingTimeConstant = 0.78;
-
-        bass.connect(mid);
-        mid.connect(treble);
-        treble.connect(limiter);
-        limiter.connect(node);
         node.connect(ctx.destination);
 
+        graph = {
+          bus,
+          bass,
+          mid,
+          treble,
+          limiter,
+          postTrim,
+          analyser: node,
+          mode: null,
+        };
         audioCtxRef.current = ctx;
-        eqFiltersRef.current = { bass, mid, treble };
+        audioGraphRef.current = graph;
         setAnalyser(node);
       }
+
+      syncMusicEqGraph(eqBandsRef.current);
 
       if (targetDeck === "A" && !deckNodesRef.current.A && audio.current) {
         const srcA = ctx.createMediaElementSource(audio.current);
         const gainA = ctx.createGain();
         gainA.gain.value = 1;
         srcA.connect(gainA);
-        gainA.connect(bass);
+        gainA.connect(graph.bus);
         deckNodesRef.current.A = { gain: gainA };
       } else if (targetDeck === "B" && !deckNodesRef.current.B) {
         const deckBEl = getDeckEl("B");
@@ -1054,7 +1116,7 @@ export default function App() {
           const gainB = ctx.createGain();
           gainB.gain.value = 1;
           srcB.connect(gainB);
-          gainB.connect(bass);
+          gainB.connect(graph.bus);
           deckNodesRef.current.B = { gain: gainB };
         }
       }
@@ -1105,11 +1167,7 @@ export default function App() {
     localStorage.setItem("dmusic-eq-bands", JSON.stringify(eqBands));
   }, [eqBands]);
   useEffect(() => {
-    const f = eqFiltersRef.current;
-    if (!f) return;
-    f.bass.gain.value = eqBands.bass;
-    f.mid.gain.value = eqBands.mid;
-    f.treble.gain.value = eqBands.treble;
+    syncMusicEqGraph(eqBands);
   }, [eqBands]);
   useEffect(() => {
     if (android) return;
@@ -1177,6 +1235,7 @@ export default function App() {
     const urls = objectUrls.current;
     return () => {
       urls.forEach(URL.revokeObjectURL);
+      audioGraphRef.current = null;
       void audioCtxRef.current?.close();
     };
   }, []);

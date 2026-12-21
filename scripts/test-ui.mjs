@@ -143,6 +143,10 @@ try {
   });
   await page.locator(".yt-thumb-btn").first().click();
   await expect(page.locator(".yt-watch-page")).toBeVisible();
+  await page.getByRole("button", { name: "Cài đặt trình phát" }).first().click();
+  await expect(page.locator(".yt-player-menu")).toBeVisible();
+  await expect(page.locator(".yt-player-menu").getByLabel("Âm lượng ổn định")).not.toBeChecked();
+  await page.locator(".yt-player-menu").getByRole("button", { name: "Đóng" }).click();
   await expect
     .poll(() => page.locator(".main-content").evaluate((el) => Math.round(el.scrollTop)))
     .toBe(0);

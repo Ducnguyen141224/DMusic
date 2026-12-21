@@ -825,10 +825,18 @@ async fn fetch_visionos_player(
 }
 
 fn extract_loudness_db(json: &Value) -> Option<f64> {
-    json.pointer("/playerConfig/audioConfig/perceptualLoudnessDb")
-        .or_else(|| json.pointer("/playerConfig/audioConfig/loudnessDb"))
+    if let Some(lufs) = json
+        .pointer("/playerConfig/audioConfig/perceptualLoudnessDb")
         .and_then(Value::as_f64)
-        .filter(|v| v.is_finite())
+        .filter(|v| v.is_finite() && (-70.0..=5.0).contains(v))
+    {
+        return Some(lufs);
+    }
+
+    let rel_db = json
+        .pointer("/playerConfig/audioConfig/loudnessDb")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && (-50.0..=30.0).contains(v))
         .or_else(|| {
             json.pointer("/streamingData/adaptiveFormats")
                 .and_then(Value::as_array)
@@ -836,13 +844,17 @@ fn extract_loudness_db(json: &Value) -> Option<f64> {
                     arr.iter().find_map(|f| {
                         let mime = f.get("mimeType").and_then(Value::as_str).unwrap_or("");
                         if mime.starts_with("audio/") {
-                            f.get("loudnessDb").and_then(Value::as_f64).filter(|v| v.is_finite())
+                            f.get("loudnessDb")
+                                .and_then(Value::as_f64)
+                                .filter(|v| v.is_finite() && (-50.0..=30.0).contains(v))
                         } else {
                             None
                         }
                     })
                 })
-        })
+        })?;
+
+    Some((-14.0 + rel_db).clamp(-70.0, 5.0))
 }
 
 async fn resolve_via_visionos(
@@ -2399,5 +2411,52 @@ https://example.com/v450_aaclc.m3u8
         assert!(!out.contains("v224_lowaudio.m3u8"));
         assert!(out.contains(r#"GROUP-ID="234""#));
         assert!(out.contains("v450_aaclc.m3u8"));
+    }
+
+    #[test]
+    fn extracts_perceptual_loudness_directly() {
+        let json = serde_json::json!({
+            "playerConfig": {
+                "audioConfig": {
+                    "perceptualLoudnessDb": -16.5,
+                    "loudnessDb": 2.5
+                }
+            }
+        });
+        assert_eq!(extract_loudness_db(&json), Some(-16.5));
+    }
+
+    #[test]
+    fn converts_relative_audio_config_loudness_to_lufs() {
+        let json = serde_json::json!({
+            "playerConfig": {
+                "audioConfig": {
+                    "loudnessDb": 3.5
+                }
+            }
+        });
+        assert_eq!(extract_loudness_db(&json), Some(-10.5));
+    }
+
+    #[test]
+    fn converts_relative_adaptive_format_loudness_to_lufs() {
+        let json = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    { "mimeType": "video/mp4; codecs=\"avc1.640028\"" },
+                    { "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "loudnessDb": -4.0 }
+                ]
+            }
+        });
+        assert_eq!(extract_loudness_db(&json), Some(-18.0));
+    }
+
+    #[test]
+    fn returns_none_when_loudness_missing() {
+        let json = serde_json::json!({
+            "playerConfig": {},
+            "streamingData": { "adaptiveFormats": [] }
+        });
+        assert_eq!(extract_loudness_db(&json), None);
     }
 }

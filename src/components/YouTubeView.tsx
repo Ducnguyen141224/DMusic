@@ -58,6 +58,11 @@ import {
 } from "../backend";
 import { art, time } from "../data";
 import {
+  computeStableVolumeGain,
+  configureLimiterNode,
+  YOUTUBE_LIMITER_CONFIG,
+} from "../audioPipeline";
+import {
   GlassButton,
   GlassPopover,
   GlassPopoverClose,
@@ -1922,7 +1927,7 @@ function ShakaVideoPlayer({
   upNextRef.current = upNext;
 
   const [stableVolume, setStableVolume] = useState(() =>
-    readBoolPref("dmusic-yt-stable-volume", true),
+    readBoolPref("dmusic-yt-stable-volume", false),
   );
   const [swipeDragY, setSwipeDragY] = useState(0);
   const [isSwipingDown, setIsSwipingDown] = useState(false);
@@ -1938,8 +1943,11 @@ function ShakaVideoPlayer({
   const swipeEndTsRef = useRef(0);
   const ytAudioRef = useRef<{
     ctx: AudioContext;
-    comp: DynamicsCompressorNode;
+    source: MediaElementAudioSourceNode;
     gain: GainNode;
+    limiter: DynamicsCompressorNode;
+    postTrim: GainNode;
+    mode: "bypass" | "stable" | null;
   } | null>(null);
 
   const speedRef = useRef(1);
@@ -2230,6 +2238,10 @@ function ShakaVideoPlayer({
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       if (rippleTimerRef.current) window.clearTimeout(rippleTimerRef.current);
       if (tapTimerRef.current) window.clearTimeout(tapTimerRef.current);
+      if (ytAudioRef.current) {
+        void ytAudioRef.current.ctx.close().catch(() => {});
+        ytAudioRef.current = null;
+      }
       document.documentElement.classList.remove("yt-is-fullscreen");
       if (android) void backend.setVideoFullscreen(false).catch(() => {});
     };
@@ -2254,29 +2266,48 @@ function ShakaVideoPlayer({
   const applyStableVolumeNode = useCallback(() => {
     const nodes = ytAudioRef.current;
     if (!nodes) return;
+    const disconnectAll = () => {
+      for (const n of [nodes.source, nodes.gain, nodes.limiter, nodes.postTrim]) {
+        try {
+          n.disconnect();
+        } catch {
+          // ignore if not connected
+        }
+      }
+    };
     if (!stableVolume) {
-      nodes.comp.threshold.value = 0;
-      nodes.comp.ratio.value = 1;
-      nodes.gain.gain.value = 1;
+      if (nodes.mode !== "bypass") {
+        disconnectAll();
+        nodes.source.connect(nodes.ctx.destination);
+        nodes.mode = "bypass";
+      }
+      if (nodes.ctx.state === "suspended") {
+        void nodes.ctx.resume().catch(() => {});
+      }
       return;
     }
-    nodes.comp.threshold.value = -20;
-    nodes.comp.knee.value = 18;
-    nodes.comp.ratio.value = 3.5;
-    nodes.comp.attack.value = 0.008;
-    nodes.comp.release.value = 0.18;
-    const rawLoudness = playback?.loudnessDb;
-    let boost = 1.45;
-    if (typeof rawLoudness === "number" && Number.isFinite(rawLoudness)) {
-      const targetGainDb = Math.max(0, Math.min(5.2, -12 - rawLoudness));
-      boost = Math.max(1, Math.min(1.85, Math.pow(10, targetGainDb / 20)));
+    if (nodes.mode !== "stable") {
+      disconnectAll();
+      nodes.source.connect(nodes.gain);
+      nodes.gain.connect(nodes.limiter);
+      nodes.limiter.connect(nodes.postTrim);
+      nodes.postTrim.connect(nodes.ctx.destination);
+      nodes.mode = "stable";
     }
-    nodes.gain.gain.value = boost;
+    configureLimiterNode(nodes.limiter, nodes.postTrim, YOUTUBE_LIMITER_CONFIG);
+    nodes.gain.gain.value = computeStableVolumeGain(playback?.loudnessDb);
+    if (nodes.ctx.state === "suspended") {
+      void nodes.ctx.resume().catch(() => {});
+    }
   }, [stableVolume, playback?.loudnessDb]);
 
   const ensureYtAudioProcessing = useCallback(() => {
     const el = videoRef.current;
     if (!native || !el) return;
+    if (!stableVolume) {
+      if (ytAudioRef.current) applyStableVolumeNode();
+      return;
+    }
     if (!ytAudioRef.current) {
       try {
         const AudioCtx =
@@ -2286,25 +2317,31 @@ function ShakaVideoPlayer({
         if (!AudioCtx) return;
         const ctx = new AudioCtx();
         const source = ctx.createMediaElementSource(el);
-        const comp = ctx.createDynamicsCompressor();
         const gain = ctx.createGain();
-        source.connect(comp);
-        comp.connect(gain);
-        gain.connect(ctx.destination);
-        ytAudioRef.current = { ctx, comp, gain };
+        const limiter = ctx.createDynamicsCompressor();
+        const postTrim = ctx.createGain();
+        ytAudioRef.current = {
+          ctx,
+          source,
+          gain,
+          limiter,
+          postTrim,
+          mode: null,
+        };
       } catch {
         return;
       }
     }
     applyStableVolumeNode();
-    if (ytAudioRef.current.ctx.state === "suspended") {
-      void ytAudioRef.current.ctx.resume().catch(() => {});
-    }
-  }, [applyStableVolumeNode]);
+  }, [stableVolume, applyStableVolumeNode]);
 
   useEffect(() => {
-    applyStableVolumeNode();
-  }, [applyStableVolumeNode]);
+    if (stableVolume) {
+      ensureYtAudioProcessing();
+    } else {
+      applyStableVolumeNode();
+    }
+  }, [stableVolume, ensureYtAudioProcessing, applyStableVolumeNode]);
 
   // Keyboard shortcuts (Desktop)
   useEffect(() => {
