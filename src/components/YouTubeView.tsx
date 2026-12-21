@@ -1,3 +1,5 @@
+import { createPortal } from "react-dom";
+import { YouTubeLiveChat } from "./YouTubeLiveChat";
 import { useBackHandler } from "../backNavigation";
 import {
   memo,
@@ -120,17 +122,17 @@ const DEMO_VIDEOS: YtVideo[] = [
   },
   {
     id: "jNQXAC9IVRw",
-    title: "Ánh Đèn Thành Phố Về Đêm · Chill Lofi Mix 4K",
+    title: "Livestream Giao Lưu Cùng Anh Em · Tui Tên Bô Live",
     channelId: "UC_x5XG1OV2P6uZZ5FSM9Ttw",
-    channelName: "DMusic Visuals",
+    channelName: "Tui Tên Bô",
     channelAvatar: art.night,
-    channelVerified: false,
+    channelVerified: true,
     thumbnail: art.night,
-    duration: 1420,
-    viewCount: 380000,
-    publishedAt: 1764500000,
-    publishedText: "1 tháng trước",
-    isLive: false,
+    duration: 0,
+    viewCount: 17510,
+    publishedAt: 1765200000,
+    publishedText: "Đang phát trực tiếp",
+    isLive: true,
   },
   {
     id: "dQw4w9WgXcQ",
@@ -248,17 +250,27 @@ function loadDemoSubs(): Subscription[] {
 }
 
 export const YouTubeView = memo(function YouTubeView({
+  activeTab = true,
+  pauseSignal = 0,
   accent,
   onPauseAudio,
   onNotify,
   onScrollToTop,
   onRegisterRefresh,
+  onRestoreTab,
+  onMiniStateChange,
+  onWatchOpenChange,
 }: {
+  activeTab?: boolean;
+  pauseSignal?: number;
   accent: string;
   onPauseAudio: () => void;
   onNotify: (msg: string) => void;
   onScrollToTop: () => void;
   onRegisterRefresh?: (handler: (() => Promise<void>) | null) => void;
+  onRestoreTab?: () => void;
+  onMiniStateChange?: (active: boolean) => void;
+  onWatchOpenChange?: (openFullWatch: boolean) => void;
 }) {
   const [tab, setTab] = useState<YtTab>("home");
   const [searchInput, setSearchInput] = useState("");
@@ -285,6 +297,40 @@ export const YouTubeView = memo(function YouTubeView({
   const [watching, setWatching] = useState<YtVideo | null>(null);
   const [watchDetail, setWatchDetail] = useState<YtWatchDetail | null>(null);
   const [descExpanded, setDescExpanded] = useState(false);
+  const [minimized, setMinimized] = useState(false);
+  const [playerFullscreen, setPlayerFullscreen] = useState(false);
+  const [slotRect, setSlotRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    clipTop: number;
+    clipBottom: number;
+  } | null>(null);
+  const [miniCorner, setMiniCorner] = useState<"br" | "bl" | "tr" | "tl">("br");
+  const [miniDragPos, setMiniDragPos] = useState<{ x: number; y: number } | null>(null);
+  const playerSlotRef = useRef<HTMLDivElement>(null);
+  const playerCtrlRef = useRef<{ seek: (sec: number) => void } | null>(null);
+  const miniDragRef = useRef<{
+    active: boolean;
+    dragging: boolean;
+    startX: number;
+    startY: number;
+    originLeft: number;
+    originTop: number;
+    width: number;
+    height: number;
+  }>({
+    active: false,
+    dragging: false,
+    startX: 0,
+    startY: 0,
+    originLeft: 0,
+    originTop: 0,
+    width: 0,
+    height: 0,
+  });
+  const miniSuppressExpandRef = useRef(0);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -529,10 +575,8 @@ export const YouTubeView = memo(function YouTubeView({
     if (!channelIdOrUrl) return;
     onScrollToTop();
     const request = ++channelReqRef.current;
-    watchReqRef.current++;
     setOpeningChannel(true);
-    setWatching(null);
-    setWatchDetail(null);
+    if (watching) setMinimized(true);
     setError("");
     setLoading(true);
     if (!native) {
@@ -617,7 +661,13 @@ export const YouTubeView = memo(function YouTubeView({
       watchHistoryRef.current = [];
       setHasPrevVideo(false);
     }
+    if (tab !== "home") {
+      setTab("home");
+      setSearchQuery("");
+      setSearchInput("");
+    }
     setWatching(video);
+    setMinimized(false);
     setWatchDetail(null);
     setDescExpanded(false);
     const req = ++watchReqRef.current;
@@ -732,6 +782,10 @@ export const YouTubeView = memo(function YouTubeView({
   function closeWatch() {
     watchReqRef.current++;
     setWatching(null);
+    setMinimized(false);
+    setPlayerFullscreen(false);
+    setSlotRect(null);
+    setMiniDragPos(null);
     setWatchDetail(null);
     watchHistoryRef.current = [];
     setHasPrevVideo(false);
@@ -739,11 +793,88 @@ export const YouTubeView = memo(function YouTubeView({
     if (android) void backend.setVideoFullscreen(false).catch(() => {});
   }
 
+  useEffect(() => {
+    onMiniStateChange?.(Boolean(watching && minimized));
+  }, [watching, minimized, onMiniStateChange]);
+
+  useEffect(() => {
+    onWatchOpenChange?.(Boolean(watching && !minimized && activeTab));
+  }, [watching, minimized, activeTab, onWatchOpenChange]);
+
+  useEffect(() => {
+    if (!activeTab && watching && !minimized) {
+      setMinimized(true);
+    }
+  }, [activeTab, watching, minimized]);
+
+  useEffect(() => {
+    return () => {
+      onMiniStateChange?.(false);
+      onWatchOpenChange?.(false);
+    };
+  }, [onMiniStateChange, onWatchOpenChange]);
+
+  useEffect(() => {
+    if (!watching || minimized || !activeTab) return;
+    const slotEl = playerSlotRef.current;
+    if (!slotEl) return;
+    let rafId = 0;
+
+    const measure = () => {
+      rafId = 0;
+      const r = slotEl.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return;
+      const mainRect = document
+        .getElementById("main-content")
+        ?.getBoundingClientRect();
+      const clipTop = mainRect ? Math.max(0, mainRect.top - r.top) : 0;
+      const clipBottom = mainRect ? Math.max(0, r.bottom - mainRect.bottom) : 0;
+      setSlotRect((prev) => {
+        if (
+          prev &&
+          Math.abs(prev.left - r.left) < 0.5 &&
+          Math.abs(prev.top - r.top) < 0.5 &&
+          Math.abs(prev.width - r.width) < 0.5 &&
+          Math.abs(prev.height - r.height) < 0.5 &&
+          Math.abs(prev.clipTop - clipTop) < 0.5 &&
+          Math.abs(prev.clipBottom - clipBottom) < 0.5
+        ) {
+          return prev;
+        }
+        return {
+          left: r.left,
+          top: r.top,
+          width: r.width,
+          height: r.height,
+          clipTop,
+          clipBottom,
+        };
+      });
+    };
+
+    const schedule = () => {
+      if (!rafId) rafId = window.requestAnimationFrame(measure);
+    };
+
+    measure();
+    const ro =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(schedule) : null;
+    ro?.observe(slotEl);
+    const mainEl = document.getElementById("main-content");
+    mainEl?.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule, { passive: true });
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      ro?.disconnect();
+      mainEl?.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
+    };
+  }, [watching?.id, minimized, activeTab, playerFullscreen]);
+
   useBackHandler(() => {
     if (oauthOpen) { setOauthOpen(false); return true; }
-    if (watching) {
-      if (watchHistoryRef.current.length) playPreviousVideo();
-      else closeWatch();
+    if (watching && !minimized) {
+      setMinimized(true);
       return true;
     }
     if (channelPage || openingChannel) { closeChannel(); return true; }
@@ -855,21 +986,37 @@ export const YouTubeView = memo(function YouTubeView({
     return list;
   }, [activeFeed, tab, searchQuery, selectedChannelId, channelPillCache]);
 
-  // 1. Watch View (YouTube 2-column layout)
-  if (watching) {
-    const channelId = watchDetail?.channelId || watching.channelId;
-    const channelName = watchDetail?.channelName || watching.channelName;
-    const channelAvatar = watchDetail?.channelAvatar || watching.channelAvatar;
-    const isSub = subIds.has(channelId);
-    const upNext =
-      watchDetail?.recommended && watchDetail.recommended.length > 0
-        ? watchDetail.recommended
-        : (tab === "home" ? trending?.videos : subsFeed?.videos)?.filter(
-            (v) => v.id !== watching.id,
-          ) ?? [];
-    const likeLabel = formatCompactCount(watchDetail?.likeCount);
-
+  const watchChannelId = watchDetail?.channelId || watching?.channelId || "";
+  const watchChannelName = watchDetail?.channelName || watching?.channelName || "";
+  const watchChannelAvatar =
+    watchDetail?.channelAvatar || watching?.channelAvatar || "";
+  const watchUpNext = useMemo(() => {
+    if (!watching) return [];
+    if (watchDetail?.recommended && watchDetail.recommended.length > 0) {
+      return watchDetail.recommended;
+    }
     return (
+      (tab === "home" ? trending?.videos : subsFeed?.videos)?.filter(
+        (v) => v.id !== watching.id,
+      ) ?? []
+    );
+  }, [watching, watchDetail, tab, trending, subsFeed]);
+  const watchLikeLabel = formatCompactCount(watchDetail?.likeCount);
+
+  let pageContent: React.ReactNode;
+
+  // 1. Watch View (YouTube 2-column layout + Live Chat + Slot Player)
+  if (watching && !minimized) {
+    const channelId = watchChannelId;
+    const channelName = watchChannelName;
+    const channelAvatar = watchChannelAvatar;
+    const isSub = subIds.has(channelId);
+    const upNext = watchUpNext;
+    const likeLabel = watchLikeLabel;
+    const chapters = watchDetail?.chapters ?? [];
+    const liveStreamNow = Boolean(watching.isLive || watchDetail?.isLive);
+
+    pageContent = (
       <div className="yt-watch-page">
         <div className="yt-watch-topbar">
           <button
@@ -879,36 +1026,37 @@ export const YouTubeView = memo(function YouTubeView({
           >
             <ArrowLeft size={16} /> Quay lại
           </button>
+          <button
+            type="button"
+            className="yt-minimize-btn"
+            onClick={() => setMinimized(true)}
+          >
+            <ChevronDown size={15} /> Thu nhỏ
+          </button>
         </div>
 
         <div className="yt-watch-layout">
           <div className="yt-watch-main">
-            <ShakaVideoPlayer
-              video={watching}
-              title={watchDetail?.title || watching.title}
-              channelName={channelName}
-              accent={accent}
-              chapters={watchDetail?.chapters ?? []}
-              upNext={upNext}
-              likeLabel={likeLabel}
-              isSubscribed={isSub}
-              hasPreviousVideo={hasPrevVideo}
-              onBack={closeWatch}
-              onSelectVideo={(v) => openWatch(v)}
-              onPreviousVideo={playPreviousVideo}
-              onToggleSubscribe={
-                channelId
-                  ? () =>
-                      void toggleSubscribe({
-                        channelId,
-                        name: channelName,
-                        avatar: channelAvatar,
-                      })
-                  : undefined
-              }
-              onPauseAudio={onPauseAudio}
-              onNotify={onNotify}
-            />
+            <div className="yt-player-wrap">
+              <div ref={playerSlotRef} className="yt-player-slot" />
+              {chapters.length > 0 && (
+                <div className="yt-chapters-strip" aria-label="Chương">
+                  {chapters.map((ch, idx) => (
+                    <button
+                      key={`${ch.position}-${idx}`}
+                      type="button"
+                      className="widget-chip"
+                      onClick={() => playerCtrlRef.current?.seek(ch.position)}
+                    >
+                      <span className="tabular-nums opacity-75">
+                        {time(ch.position)}
+                      </span>
+                      <span>{ch.name}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
 
             <h1 className="yt-watch-title">
               {watchDetail?.title || watching.title}
@@ -1027,6 +1175,9 @@ export const YouTubeView = memo(function YouTubeView({
           </div>
 
           <aside className="yt-watch-sidebar" aria-label="Tiếp theo">
+            {liveStreamNow && (
+              <YouTubeLiveChat videoId={watching.id} isLive={liveStreamNow} />
+            )}
             <div className="yt-next-list">
               {upNext.map((item) => (
                 <button
@@ -1061,13 +1212,11 @@ export const YouTubeView = memo(function YouTubeView({
         </div>
       </div>
     );
-  }
-
-  // 2. Channel Page View
-  if (channelPage) {
+  } else if (channelPage) {
+    // 2. Channel Page View
     const ch = channelPage.channel;
     const isSub = subIds.has(ch.id);
-    return (
+    pageContent = (
       <div className="yt-channel-page">
         <button
           type="button"
@@ -1134,11 +1283,10 @@ export const YouTubeView = memo(function YouTubeView({
         </div>
       </div>
     );
-  }
-
-  // 3. Main YouTube Feed (Trang chủ | Kênh đăng ký)
-  return (
-    <div className="yt-shell">
+  } else {
+    // 3. Main YouTube Feed (Trang chủ | Kênh đăng ký)
+    pageContent = (
+      <div className="yt-shell">
       <div className="yt-topbar">
         <div className="yt-tabs-wrap">
           <GlassTabs
@@ -1528,6 +1676,183 @@ export const YouTubeView = memo(function YouTubeView({
           <p className="muted my-6">Không có video nào.</p>
         )}
     </div>
+    );
+  }
+
+  const portalStyle: React.CSSProperties = playerFullscreen
+    ? {}
+    : minimized
+      ? miniDragPos
+        ? {
+            left: `${miniDragPos.x}px`,
+            top: `${miniDragPos.y}px`,
+            right: "auto",
+            bottom: "auto",
+          }
+        : {}
+      : slotRect
+        ? {
+            left: `${slotRect.left}px`,
+            top: `${slotRect.top}px`,
+            width: `${slotRect.width}px`,
+            height: `${slotRect.height}px`,
+            clipPath:
+              slotRect.clipTop > 0.5 || slotRect.clipBottom > 0.5
+                ? `inset(${slotRect.clipTop}px 0px ${slotRect.clipBottom}px 0px)`
+                : undefined,
+          }
+        : { visibility: "hidden", pointerEvents: "none" };
+
+  return (
+    <>
+      {pageContent}
+      {watching &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            className={`yt-player-portal-host ${minimized ? "is-minimized" : "is-full"} ${miniDragPos ? "is-dragging" : ""} ${playerFullscreen ? "is-fs" : ""}`}
+            data-corner={minimized && !miniDragPos ? miniCorner : undefined}
+            style={portalStyle}
+            onClick={
+              minimized
+                ? (e) => {
+                    if (
+                      Date.now() - miniSuppressExpandRef.current < 260 ||
+                      (e.target as HTMLElement).closest(".yt-ctrl-interactive")
+                    ) {
+                      return;
+                    }
+                    setMinimized(false);
+                    onRestoreTab?.();
+                    onScrollToTop();
+                  }
+                : undefined
+            }
+            onPointerDown={
+              minimized
+                ? (e) => {
+                    if (
+                      e.button !== 0 ||
+                      (e.target as HTMLElement).closest(".yt-ctrl-interactive")
+                    ) {
+                      return;
+                    }
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    miniDragRef.current = {
+                      active: true,
+                      dragging: false,
+                      startX: e.clientX,
+                      startY: e.clientY,
+                      originLeft: rect.left,
+                      originTop: rect.top,
+                      width: rect.width,
+                      height: rect.height,
+                    };
+                  }
+                : undefined
+            }
+            onPointerMove={
+              minimized
+                ? (e) => {
+                    const st = miniDragRef.current;
+                    if (!st.active) return;
+                    const dx = e.clientX - st.startX;
+                    const dy = e.clientY - st.startY;
+                    if (!st.dragging && Math.hypot(dx, dy) > 8) {
+                      st.dragging = true;
+                      try {
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                      } catch {
+                        // ignore
+                      }
+                    }
+                    if (!st.dragging) return;
+                    const nextX = Math.max(
+                      8,
+                      Math.min(window.innerWidth - st.width - 8, st.originLeft + dx),
+                    );
+                    const nextY = Math.max(
+                      8,
+                      Math.min(window.innerHeight - st.height - 8, st.originTop + dy),
+                    );
+                    setMiniDragPos({ x: nextX, y: nextY });
+                  }
+                : undefined
+            }
+            onPointerUp={
+              minimized
+                ? (e) => {
+                    const st = miniDragRef.current;
+                    if (!st.active) return;
+                    st.active = false;
+                    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                      e.currentTarget.releasePointerCapture(e.pointerId);
+                    }
+                    if (st.dragging) {
+                      st.dragging = false;
+                      miniSuppressExpandRef.current = Date.now();
+                      const r = e.currentTarget.getBoundingClientRect();
+                      const cx = r.left + r.width / 2;
+                      const cy = r.top + r.height / 2;
+                      const horiz = cx < window.innerWidth / 2 ? "l" : "r";
+                      const vert = cy < window.innerHeight / 2 ? "t" : "b";
+                      setMiniCorner(`${vert}${horiz}` as "br" | "bl" | "tr" | "tl");
+                      setMiniDragPos(null);
+                    }
+                  }
+                : undefined
+            }
+            onPointerCancel={
+              minimized
+                ? () => {
+                    miniDragRef.current.active = false;
+                    miniDragRef.current.dragging = false;
+                    setMiniDragPos(null);
+                  }
+                : undefined
+            }
+          >
+            <ShakaVideoPlayer
+              video={watching}
+              title={watchDetail?.title || watching.title}
+              channelName={watchChannelName}
+              accent={accent}
+              chapters={watchDetail?.chapters ?? []}
+              upNext={watchUpNext}
+              likeLabel={watchLikeLabel}
+              isSubscribed={subIds.has(watchChannelId)}
+              hasPreviousVideo={hasPrevVideo}
+              minimized={minimized}
+              pauseSignal={pauseSignal}
+              controlRef={playerCtrlRef}
+              onBack={closeWatch}
+              onMinimize={() => setMinimized(true)}
+              onExpand={() => {
+                if (Date.now() - miniSuppressExpandRef.current < 260) return;
+                setMinimized(false);
+                onRestoreTab?.();
+                onScrollToTop();
+              }}
+              onFullscreenChange={setPlayerFullscreen}
+              onSelectVideo={(v) => openWatch(v)}
+              onPreviousVideo={playPreviousVideo}
+              onToggleSubscribe={
+                watchChannelId
+                  ? () =>
+                      void toggleSubscribe({
+                        channelId: watchChannelId,
+                        name: watchChannelName,
+                        avatar: watchChannelAvatar,
+                      })
+                  : undefined
+              }
+              onPauseAudio={onPauseAudio}
+              onNotify={onNotify}
+            />
+          </div>,
+          document.body,
+        )}
+    </>
   );
 });
 
@@ -1541,7 +1866,13 @@ function ShakaVideoPlayer({
   likeLabel,
   isSubscribed,
   hasPreviousVideo,
+  minimized,
+  pauseSignal,
+  controlRef,
   onBack,
+  onMinimize,
+  onExpand,
+  onFullscreenChange,
   onSelectVideo,
   onPreviousVideo,
   onToggleSubscribe,
@@ -1557,7 +1888,13 @@ function ShakaVideoPlayer({
   likeLabel: string;
   isSubscribed: boolean;
   hasPreviousVideo: boolean;
+  minimized: boolean;
+  pauseSignal: number;
+  controlRef: React.MutableRefObject<{ seek: (sec: number) => void } | null>;
   onBack: () => void;
+  onMinimize: () => void;
+  onExpand: () => void;
+  onFullscreenChange?: (fs: boolean) => void;
   onSelectVideo: (v: YtVideo) => void;
   onPreviousVideo: () => void;
   onToggleSubscribe?: () => void;
@@ -1571,12 +1908,39 @@ function ShakaVideoPlayer({
   const onNotifyRef = useRef(onNotify);
   const onSelectVideoRef = useRef(onSelectVideo);
   const onBackRef = useRef(onBack);
+  const onMinimizeRef = useRef(onMinimize);
+  const onExpandRef = useRef(onExpand);
+  const onFullscreenChangeRef = useRef(onFullscreenChange);
   const upNextRef = useRef(upNext);
   onPauseAudioRef.current = onPauseAudio;
   onNotifyRef.current = onNotify;
   onSelectVideoRef.current = onSelectVideo;
   onBackRef.current = onBack;
+  onMinimizeRef.current = onMinimize;
+  onExpandRef.current = onExpand;
+  onFullscreenChangeRef.current = onFullscreenChange;
   upNextRef.current = upNext;
+
+  const [stableVolume, setStableVolume] = useState(() =>
+    readBoolPref("dmusic-yt-stable-volume", true),
+  );
+  const [swipeDragY, setSwipeDragY] = useState(0);
+  const [isSwipingDown, setIsSwipingDown] = useState(false);
+  const minimizedRef = useRef(minimized);
+  minimizedRef.current = minimized;
+  const swipeRef = useRef<{
+    active: boolean;
+    dragging: boolean;
+    startX: number;
+    startY: number;
+    startTs: number;
+  }>({ active: false, dragging: false, startX: 0, startY: 0, startTs: 0 });
+  const swipeEndTsRef = useRef(0);
+  const ytAudioRef = useRef<{
+    ctx: AudioContext;
+    comp: DynamicsCompressorNode;
+    gain: GainNode;
+  } | null>(null);
 
   const speedRef = useRef(1);
   const liveRef = useRef(video.isLive);
@@ -1766,6 +2130,7 @@ function ShakaVideoPlayer({
         manualExitTsRef.current = Date.now();
       }
       setIsFullscreen(next);
+      onFullscreenChangeRef.current?.(next);
       setMoreOpen(false);
       setMenuOpen(false);
       setControlsVisible(true);
@@ -1813,6 +2178,7 @@ function ShakaVideoPlayer({
     const onNativeExit = () => {
       manualExitTsRef.current = Date.now();
       setIsFullscreen(false);
+      onFullscreenChangeRef.current?.(false);
       setMoreOpen(false);
       setMenuOpen(false);
       setZoomScale(1);
@@ -1822,6 +2188,7 @@ function ShakaVideoPlayer({
       if (!android) {
         const active = Boolean(document.fullscreenElement);
         setIsFullscreen(active);
+        onFullscreenChangeRef.current?.(active);
         document.documentElement.classList.toggle("yt-is-fullscreen", active);
         if (!active) {
           setZoomScale(1);
@@ -1868,6 +2235,77 @@ function ShakaVideoPlayer({
     };
   }, [clearHideTimer]);
 
+  useEffect(() => {
+    if (pauseSignal > 0) {
+      videoRef.current?.pause();
+    }
+  }, [pauseSignal]);
+
+  useEffect(() => {
+    if (minimized) {
+      setMenuOpen(false);
+      setMoreOpen(false);
+      setSwipeDragY(0);
+      setIsSwipingDown(false);
+      if (isFullscreen) applyFullscreen(false, true);
+    }
+  }, [minimized, isFullscreen, applyFullscreen]);
+
+  const applyStableVolumeNode = useCallback(() => {
+    const nodes = ytAudioRef.current;
+    if (!nodes) return;
+    if (!stableVolume) {
+      nodes.comp.threshold.value = 0;
+      nodes.comp.ratio.value = 1;
+      nodes.gain.gain.value = 1;
+      return;
+    }
+    nodes.comp.threshold.value = -20;
+    nodes.comp.knee.value = 18;
+    nodes.comp.ratio.value = 3.5;
+    nodes.comp.attack.value = 0.008;
+    nodes.comp.release.value = 0.18;
+    const rawLoudness = playback?.loudnessDb;
+    let boost = 1.45;
+    if (typeof rawLoudness === "number" && Number.isFinite(rawLoudness)) {
+      const targetGainDb = Math.max(0, Math.min(5.2, -12 - rawLoudness));
+      boost = Math.max(1, Math.min(1.85, Math.pow(10, targetGainDb / 20)));
+    }
+    nodes.gain.gain.value = boost;
+  }, [stableVolume, playback?.loudnessDb]);
+
+  const ensureYtAudioProcessing = useCallback(() => {
+    const el = videoRef.current;
+    if (!native || !el) return;
+    if (!ytAudioRef.current) {
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext })
+            .webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const source = ctx.createMediaElementSource(el);
+        const comp = ctx.createDynamicsCompressor();
+        const gain = ctx.createGain();
+        source.connect(comp);
+        comp.connect(gain);
+        gain.connect(ctx.destination);
+        ytAudioRef.current = { ctx, comp, gain };
+      } catch {
+        return;
+      }
+    }
+    applyStableVolumeNode();
+    if (ytAudioRef.current.ctx.state === "suspended") {
+      void ytAudioRef.current.ctx.resume().catch(() => {});
+    }
+  }, [applyStableVolumeNode]);
+
+  useEffect(() => {
+    applyStableVolumeNode();
+  }, [applyStableVolumeNode]);
+
   // Keyboard shortcuts (Desktop)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1878,6 +2316,12 @@ function ShakaVideoPlayer({
         if (menuOpen) setMenuOpen(false);
         else if (moreOpen) setMoreOpen(false);
         else if (isFullscreen) applyFullscreen(false, true);
+        return;
+      }
+      if (e.key.toLowerCase() === "i" && !isFullscreen) {
+        e.preventDefault();
+        if (minimizedRef.current) onExpandRef.current();
+        else onMinimizeRef.current();
         return;
       }
       if (e.key.toLowerCase() === "f") {
@@ -2059,6 +2503,7 @@ function ShakaVideoPlayer({
             backBufferLength: 30,
             fragLoadingMaxRetry: 4,
             manifestLoadingMaxRetry: 4,
+            audioPreference: { audioCodec: "mp4a.40.2" },
             ...(liveRef.current ? liveConfig : {}),
           });
           hlsRef.current = hls as unknown as typeof hlsRef.current;
@@ -2450,6 +2895,7 @@ function ShakaVideoPlayer({
     }
     setCurrentTime(clamped);
   }
+  controlRef.current = { seek: seekTo };
 
   function triggerDoubleTapSeek(side: "left" | "right") {
     const delta = side === "left" ? -10 : 10;
@@ -2468,7 +2914,12 @@ function ShakaVideoPlayer({
   }
 
   function handleSurfaceTouchStart(e: React.TouchEvent<HTMLDivElement>) {
+    if (minimizedRef.current) return;
     if (e.touches.length === 2) {
+      swipeRef.current.active = false;
+      swipeRef.current.dragging = false;
+      setSwipeDragY(0);
+      setIsSwipingDown(false);
       const dx = e.touches[0].clientX - e.touches[1].clientX;
       const dy = e.touches[0].clientY - e.touches[1].clientY;
       pinchRef.current = {
@@ -2481,45 +2932,152 @@ function ShakaVideoPlayer({
         window.clearTimeout(tapTimerRef.current);
         tapTimerRef.current = null;
       }
+      return;
+    }
+    if (
+      e.touches.length === 1 &&
+      !(e.target as HTMLElement).closest(".yt-ctrl-interactive")
+    ) {
+      swipeRef.current = {
+        active: true,
+        dragging: false,
+        startX: e.touches[0].clientX,
+        startY: e.touches[0].clientY,
+        startTs: Date.now(),
+      };
     }
   }
 
   function handleSurfaceTouchMove(e: React.TouchEvent<HTMLDivElement>) {
-    if (!pinchRef.current.active || e.touches.length !== 2) return;
-    const dx = e.touches[0].clientX - e.touches[1].clientX;
-    const dy = e.touches[0].clientY - e.touches[1].clientY;
-    const dist = Math.hypot(dx, dy);
-    const ratio = dist / pinchRef.current.startDist;
-    const next = Math.max(0.95, Math.min(3.0, pinchRef.current.startScale * ratio));
-    setZoomScale(next);
+    if (pinchRef.current.active && e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.hypot(dx, dy);
+      const ratio = dist / pinchRef.current.startDist;
+      const next = Math.max(0.95, Math.min(3.0, pinchRef.current.startScale * ratio));
+      setZoomScale(next);
+      return;
+    }
+    if (swipeRef.current.active && e.touches.length === 1 && !minimizedRef.current) {
+      const dx = e.touches[0].clientX - swipeRef.current.startX;
+      const dy = e.touches[0].clientY - swipeRef.current.startY;
+      if (!swipeRef.current.dragging) {
+        if (dy > 14 && Math.abs(dy) > Math.abs(dx) * 1.4) {
+          swipeRef.current.dragging = true;
+          setIsSwipingDown(true);
+          if (tapTimerRef.current) {
+            window.clearTimeout(tapTimerRef.current);
+            tapTimerRef.current = null;
+          }
+        } else if (dy < -12 || Math.abs(dx) > Math.abs(dy) * 1.2) {
+          swipeRef.current.active = false;
+        }
+      }
+      if (swipeRef.current.dragging) {
+        setSwipeDragY(Math.min(220, Math.max(0, dy)));
+      }
+    }
   }
 
   function handleSurfaceTouchEnd() {
-    if (!pinchRef.current.active) return;
-    pinchRef.current.active = false;
-    setIsPinching(false);
-    setZoomScale((cur) => {
-      if (cur < 1.08) {
-        setZoomFillPref(false);
-        writeBoolPref("dmusic-yt-zoom-fill", false);
-        showZoomToast("Bản gốc");
-        return 1;
-      }
-      if (fillScale > 1.05 && cur <= fillScale + 0.15) {
+    if (pinchRef.current.active) {
+      pinchRef.current.active = false;
+      setIsPinching(false);
+      setZoomScale((cur) => {
+        if (cur < 1.08) {
+          setZoomFillPref(false);
+          writeBoolPref("dmusic-yt-zoom-fill", false);
+          showZoomToast("Bản gốc");
+          return 1;
+        }
+        if (fillScale > 1.05 && cur <= fillScale + 0.15) {
+          setZoomFillPref(true);
+          writeBoolPref("dmusic-yt-zoom-fill", true);
+          showZoomToast("Đã thu phóng để lấp đầy");
+          return fillScale;
+        }
         setZoomFillPref(true);
         writeBoolPref("dmusic-yt-zoom-fill", true);
-        showZoomToast("Đã thu phóng để lấp đầy");
-        return fillScale;
+        showZoomToast(`${cur.toFixed(1)}x`);
+        return cur;
+      });
+    }
+    if (swipeRef.current.active) {
+      const wasDragging = swipeRef.current.dragging;
+      const elapsed = Math.max(1, Date.now() - swipeRef.current.startTs);
+      swipeRef.current.active = false;
+      swipeRef.current.dragging = false;
+      setIsSwipingDown(false);
+      if (wasDragging) {
+        swipeEndTsRef.current = Date.now();
+        const vel = swipeDragY / elapsed;
+        setSwipeDragY(0);
+        if (swipeDragY >= 72 || vel >= 0.45) {
+          if (isFullscreen) applyFullscreen(false, true);
+          else onMinimizeRef.current();
+        }
       }
-      setZoomFillPref(true);
-      writeBoolPref("dmusic-yt-zoom-fill", true);
-      showZoomToast(`${cur.toFixed(1)}x`);
-      return cur;
-    });
+    }
+  }
+
+  function handleSurfaceMouseDown(e: React.MouseEvent<HTMLDivElement>) {
+    if (
+      e.button !== 0 ||
+      minimizedRef.current ||
+      (e.target as HTMLElement).closest(".yt-ctrl-interactive")
+    ) {
+      return;
+    }
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startTs = Date.now();
+    let dragging = false;
+    let latestDy = 0;
+
+    const onMove = (ev: MouseEvent) => {
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (!dragging) {
+        if (dy > 16 && Math.abs(dy) > Math.abs(dx) * 1.4) {
+          dragging = true;
+          setIsSwipingDown(true);
+        } else if (dy < -12 || Math.abs(dx) > Math.abs(dy) * 1.2) {
+          cleanup();
+          return;
+        }
+      }
+      if (dragging) {
+        latestDy = Math.min(220, Math.max(0, dy));
+        setSwipeDragY(latestDy);
+      }
+    };
+    const cleanup = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    const onUp = () => {
+      cleanup();
+      if (!dragging) return;
+      swipeEndTsRef.current = Date.now();
+      const vel = latestDy / Math.max(1, Date.now() - startTs);
+      setIsSwipingDown(false);
+      setSwipeDragY(0);
+      if (latestDy >= 72 || vel >= 0.45) {
+        if (isFullscreen) applyFullscreen(false, true);
+        else onMinimizeRef.current();
+      }
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
   }
 
   function handleSurfaceClick(e: React.MouseEvent<HTMLDivElement>) {
+    if (Date.now() - swipeEndTsRef.current < 260) return;
     if ((e.target as HTMLElement).closest(".yt-ctrl-interactive")) return;
+    if (minimizedRef.current) {
+      onExpandRef.current();
+      return;
+    }
     if (menuOpen) {
       setMenuOpen(false);
       return;
@@ -2576,34 +3134,49 @@ function ShakaVideoPlayer({
   const isZoomed = zoomScale > 1.04;
   const handleBackBtn = () => {
     if (isFullscreen) applyFullscreen(false, true);
-    else onBackRef.current();
+    else onMinimizeRef.current();
   };
 
   return (
-    <div className="yt-player-wrap">
+    <div className={`yt-player-wrap ${minimized ? "is-minimized" : ""}`}>
       <div
         ref={stageRef}
-        className={`yt-player-stage ${isFullscreen ? "is-fullscreen" : ""} ${controlsVisible || menuOpen || moreOpen || error ? "controls-shown" : ""}`}
-        style={!isFullscreen ? { borderColor: `${accent}26` } : undefined}
+        className={`yt-player-stage ${isFullscreen ? "is-fullscreen" : ""} ${minimized ? "is-minimized" : ""} ${isSwipingDown ? "is-swiping" : ""} ${controlsVisible || menuOpen || moreOpen || error ? "controls-shown" : ""}`}
+        style={
+          isFullscreen
+            ? undefined
+            : {
+                borderColor: `${accent}26`,
+                ...(swipeDragY > 0
+                  ? {
+                      transform: `translateY(${swipeDragY}px) scale(${Math.max(0.86, 1 - swipeDragY / 900)})`,
+                    }
+                  : undefined),
+              }
+        }
         onClick={handleSurfaceClick}
+        onMouseDown={handleSurfaceMouseDown}
         onTouchStart={handleSurfaceTouchStart}
         onTouchMove={handleSurfaceTouchMove}
         onTouchEnd={handleSurfaceTouchEnd}
         onTouchCancel={handleSurfaceTouchEnd}
         onMouseMove={() => {
-          if (!android && !controlsVisible) setControlsVisible(true);
-          else if (!android) scheduleHideControls();
+          if (!android && !minimized && !controlsVisible) setControlsVisible(true);
+          else if (!android && !minimized) scheduleHideControls();
         }}
       >
         {native ? (
           <video
             ref={videoRef}
+            crossOrigin="anonymous"
             className={`yt-video-el ${isPinching ? "is-pinching" : ""}`}
             style={{ transform: `scale(${zoomScale})` }}
             playsInline
             poster={video.thumbnail}
             onLoadedMetadata={(e) => {
               const el = e.currentTarget;
+              el.volume = muted ? 0 : volume;
+              el.muted = muted;
               if (el.videoWidth > 0 && el.videoHeight > 0) {
                 setVideoAspect(el.videoWidth / el.videoHeight);
               }
@@ -2617,6 +3190,7 @@ function ShakaVideoPlayer({
             }}
             onPlay={() => {
               onPauseAudioRef.current();
+              ensureYtAudioProcessing();
               setPlaying(true);
               setBuffering(false);
             }}
@@ -2711,8 +3285,45 @@ function ShakaVideoPlayer({
           </div>
         )}
 
+        {/* Compact Floating Miniplayer Overlay (matches YouTube miniplayer) */}
+        {minimized && (
+          <div className="yt-mini-overlay">
+            <div className="yt-mini-top">
+              <button
+                type="button"
+                className="yt-mini-btn yt-ctrl-interactive"
+                aria-label={playing ? "Tạm dừng video thu nhỏ" : "Phát video thu nhỏ"}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  togglePlayPause();
+                }}
+              >
+                {playing ? (
+                  <Pause size={18} fill="currentColor" />
+                ) : (
+                  <Play size={18} fill="currentColor" />
+                )}
+              </button>
+              <button
+                type="button"
+                className="yt-mini-btn yt-ctrl-interactive"
+                aria-label="Đóng trình phát thu nhỏ"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onBackRef.current();
+                }}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="yt-mini-progress" aria-hidden="true">
+              <span style={{ width: `${isLive ? 100 : playedPct}%` }} />
+            </div>
+          </div>
+        )}
+
         {/* Real YouTube Mobile Overlay */}
-        {!error && (
+        {!error && !minimized && (
           <div
             className={`yt-overlay ${controlsVisible || menuOpen || moreOpen ? "is-visible" : ""}`}
           >
@@ -3206,6 +3817,23 @@ function ShakaVideoPlayer({
                     onChange={(e) => setSponsorEnabled(e.target.checked)}
                   />
                 </label>
+                <label>
+                  <span>Âm lượng ổn định</span>
+                  <input
+                    type="checkbox"
+                    checked={stableVolume}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setStableVolume(next);
+                      writeBoolPref("dmusic-yt-stable-volume", next);
+                      showZoomToast(
+                        next
+                          ? "Đã bật âm lượng ổn định"
+                          : "Đã tắt âm lượng ổn định",
+                      );
+                    }}
+                  />
+                </label>
               </div>
             )}
 
@@ -3300,24 +3928,6 @@ function ShakaVideoPlayer({
           </div>
         )}
       </div>
-
-      {chapters.length > 0 && !isFullscreen && (
-        <div className="yt-chapters-strip" aria-label="Chương">
-          {chapters.map((ch, idx) => (
-            <button
-              key={`${ch.position}-${idx}`}
-              type="button"
-              className="widget-chip"
-              onClick={() => seekTo(ch.position)}
-            >
-              <span className="tabular-nums opacity-75">
-                {time(ch.position)}
-              </span>
-              <span>{ch.name}</span>
-            </button>
-          ))}
-        </div>
-      )}
     </div>
   );
 }

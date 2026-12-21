@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt::Write as _,
     sync::Arc,
     time::{Duration, Instant},
@@ -54,6 +54,8 @@ pub struct VideoPlayback {
     pub kind: String,
     pub url: String,
     pub subtitles: Vec<VideoSubtitle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loudness_db: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -75,6 +77,7 @@ enum VideoSource {
 struct CachedVideo {
     source: VideoSource,
     subtitles: Vec<VideoSubtitle>,
+    loudness_db: Option<f64>,
     expires_at: Instant,
 }
 
@@ -206,6 +209,7 @@ impl StreamProxy {
             kind,
             url,
             subtitles: resolved.subtitles,
+            loudness_db: resolved.loudness_db,
         })
     }
 }
@@ -317,19 +321,33 @@ async fn resolve_via_ytdlp(vid: &str) -> Option<CachedStream> {
     })
 }
 
+fn score_audio_format(itag: u64, mime_lower: &str, bitrate: u64, audio_prio: u64) -> u64 {
+    let lang_bonus = audio_prio.saturating_mul(10_000_000_000u64);
+    let codec_bonus = if itag == 251
+        || (mime_lower.starts_with("audio/webm") && mime_lower.contains("opus") && bitrate >= 110_000)
+    {
+        2_000_000_000u64
+    } else if itag == 140
+        || (mime_lower.starts_with("audio/mp4") && mime_lower.contains("mp4a.40.2") && bitrate >= 100_000)
+    {
+        1_500_000_000u64
+    } else if mime_lower.starts_with("audio/webm") {
+        800_000_000u64
+    } else if mime_lower.starts_with("audio/mp4") {
+        600_000_000u64
+    } else {
+        0
+    };
+    lang_bonus + codec_bonus + bitrate
+}
+
 fn pick_rustypipe_audio(streams: &[AudioStream]) -> Option<&AudioStream> {
     streams
         .iter()
         .filter(|s| !s.url.is_empty())
         .max_by_key(|s| {
-            let fmt_bonus = if s.mime.contains("mp4") {
-                1_000_000_000u64
-            } else if s.mime.contains("webm") {
-                500_000_000u64
-            } else {
-                0
-            };
-            fmt_bonus + u64::from(s.bitrate)
+            let lower = s.mime.to_ascii_lowercase();
+            score_audio_format(s.itag as u64, &lower, u64::from(s.bitrate), 100)
         })
 }
 
@@ -649,11 +667,17 @@ fn build_visionos_dash_mpd(
             return list;
         };
         list.retain(|a| a.audio_prio == max_prio);
+        if list.iter().any(|a| a.bitrate >= 100_000) {
+            list.retain(|a| a.bitrate >= 80_000);
+        }
         list
     };
     mp4_audios = filter_best_audio(mp4_audios);
     webm_audios = filter_best_audio(webm_audios);
-    let (a_mime, a_list) = if !mp4_audios.is_empty() {
+    let has_hi_opus = webm_audios.iter().any(|a| a.bitrate >= 110_000);
+    let (a_mime, a_list) = if has_hi_opus {
+        ("audio/webm", webm_audios)
+    } else if !mp4_audios.is_empty() {
         ("audio/mp4", mp4_audios)
     } else if !webm_audios.is_empty() {
         ("audio/webm", webm_audios)
@@ -800,6 +824,27 @@ async fn fetch_visionos_player(
     Some((json, visionos_headers()))
 }
 
+fn extract_loudness_db(json: &Value) -> Option<f64> {
+    json.pointer("/playerConfig/audioConfig/perceptualLoudnessDb")
+        .or_else(|| json.pointer("/playerConfig/audioConfig/loudnessDb"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .or_else(|| {
+            json.pointer("/streamingData/adaptiveFormats")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter().find_map(|f| {
+                        let mime = f.get("mimeType").and_then(Value::as_str).unwrap_or("");
+                        if mime.starts_with("audio/") {
+                            f.get("loudnessDb").and_then(Value::as_f64).filter(|v| v.is_finite())
+                        } else {
+                            None
+                        }
+                    })
+                })
+        })
+}
+
 async fn resolve_via_visionos(
     state: &ProxyState,
     vid: &str,
@@ -832,22 +877,14 @@ async fn resolve_via_visionos(
                 }
                 let itag = fmt.get("itag").and_then(Value::as_u64).unwrap_or(0);
                 let bitrate = fmt.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
-                let fmt_bonus = if lower.starts_with("audio/mp4") {
-                    1_000_000_000u64
-                } else if lower.starts_with("audio/webm") {
-                    500_000_000u64
-                } else {
-                    0
-                };
-                let itag_bonus = if itag == 140 { 100_000_000u64 } else { 0 };
-                let lang_bonus = audio_track_priority(fmt) * 10_000_000_000u64;
+                let score = score_audio_format(itag, &lower, bitrate, audio_track_priority(fmt));
                 let mime = mime_raw
                     .split(';')
                     .next()
                     .unwrap_or("audio/mp4")
                     .trim()
                     .to_owned();
-                Some((lang_bonus + fmt_bonus + itag_bonus + bitrate, url.to_owned(), mime))
+                Some((score, url.to_owned(), mime))
             })
             .max_by_key(|(score, _, _)| *score);
 
@@ -880,6 +917,7 @@ async fn resolve_video_via_visionos(
             continue;
         };
 
+        let loudness_db = extract_loudness_db(&json);
         let mut subtitles = Vec::new();
         for (url, lang, label) in parse_visionos_captions(&json) {
             subtitles.push(register_subtitle(state, vid, url, lang, label, headers.clone()).await);
@@ -897,6 +935,7 @@ async fn resolve_video_via_visionos(
                         headers,
                     },
                     subtitles,
+                    loudness_db,
                     expires_at: Instant::now() + VIDEO_TTL,
                 });
             }
@@ -917,6 +956,7 @@ async fn resolve_video_via_visionos(
                     return Some(CachedVideo {
                         source: VideoSource::Dash { mpd_xml, tracks },
                         subtitles,
+                        loudness_db,
                         expires_at: Instant::now() + VIDEO_TTL,
                     });
                 }
@@ -1066,11 +1106,17 @@ fn build_dash_mpd(
         .iter()
         .filter(|a| a.mime.contains("webm"))
         .collect();
-    let (a_mime, a_list, a_fallback) = if !mp4_audios.is_empty() {
+    let has_hi_opus = webm_audios.iter().any(|a| a.bitrate >= 110_000);
+    let (a_mime, mut a_list, a_fallback) = if has_hi_opus {
+        ("audio/webm", webm_audios, "opus")
+    } else if !mp4_audios.is_empty() {
         ("audio/mp4", mp4_audios, "mp4a.40.2")
     } else {
         ("audio/webm", webm_audios, "opus")
     };
+    if a_list.iter().any(|a| a.bitrate >= 100_000) {
+        a_list.retain(|a| a.bitrate >= 80_000);
+    }
     if !a_list.is_empty() {
         let _ = writeln!(
             xml,
@@ -1190,6 +1236,7 @@ async fn resolve_video_via_rustypipe(state: &ProxyState, vid: &str) -> Option<Ca
                     headers,
                 },
                 subtitles,
+                loudness_db: None,
                 expires_at: Instant::now() + VIDEO_TTL,
             });
         }
@@ -1227,6 +1274,7 @@ async fn resolve_video_via_rustypipe(state: &ProxyState, vid: &str) -> Option<Ca
                 return Some(CachedVideo {
                     source: VideoSource::Dash { mpd_xml, tracks },
                     subtitles,
+                    loudness_db: None,
                     expires_at: Instant::now() + VIDEO_TTL,
                 });
             }
@@ -1251,6 +1299,7 @@ async fn resolve_video_via_rustypipe(state: &ProxyState, vid: &str) -> Option<Ca
                     },
                 },
                 subtitles,
+                loudness_db: None,
                 expires_at: Instant::now() + VIDEO_TTL,
             });
         }
@@ -1316,6 +1365,7 @@ async fn resolve_video_via_ytdlp(state: &ProxyState, vid: &str) -> Option<Cached
                     headers,
                 },
                 subtitles,
+                loudness_db: None,
                 expires_at: Instant::now() + VIDEO_TTL,
             });
         }
@@ -1362,6 +1412,7 @@ async fn resolve_video_via_ytdlp(state: &ProxyState, vid: &str) -> Option<Cached
             },
         },
         subtitles,
+        loudness_db: None,
         expires_at: Instant::now() + VIDEO_TTL,
     })
 }
@@ -1604,8 +1655,64 @@ fn set_m3u8_bool_attr(line: &str, key: &str, yes: bool) -> String {
     format!("{line},{key}={val}")
 }
 
+fn prefer_aac_lc_hls_variants(lines: Vec<String>) -> Vec<String> {
+    let has_aac_lc = lines.iter().any(|l| {
+        let t = l.trim();
+        t.starts_with("#EXT-X-STREAM-INF:") && t.contains("mp4a.40.2")
+    });
+    if !has_aac_lc {
+        return lines;
+    }
+
+    let mut kept_audio_groups: HashSet<String> = HashSet::new();
+    let mut dropped_audio_groups: HashSet<String> = HashSet::new();
+    let mut stage1 = Vec::with_capacity(lines.len());
+    let mut skip_next_uri = false;
+
+    for line in lines {
+        if skip_next_uri {
+            skip_next_uri = false;
+            if !line.trim().starts_with('#') {
+                continue;
+            }
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with("#EXT-X-STREAM-INF:") {
+            let audio_group = extract_m3u8_attr(trimmed, "AUDIO").map(str::to_owned);
+            if trimmed.contains("mp4a.40.5") && !trimmed.contains("mp4a.40.2") {
+                if let Some(g) = audio_group {
+                    dropped_audio_groups.insert(g);
+                }
+                skip_next_uri = true;
+                continue;
+            }
+            if let Some(g) = audio_group {
+                kept_audio_groups.insert(g);
+            }
+        }
+        stage1.push(line);
+    }
+
+    stage1
+        .into_iter()
+        .filter(|line| {
+            let trimmed = line.trim();
+            if trimmed.starts_with("#EXT-X-MEDIA:")
+                && extract_m3u8_attr(trimmed, "TYPE") == Some("AUDIO")
+            {
+                if let Some(gid) = extract_m3u8_attr(trimmed, "GROUP-ID") {
+                    if dropped_audio_groups.contains(gid) && !kept_audio_groups.contains(gid) {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+        .collect()
+}
+
 fn normalize_hls_audio_lines(raw: &str) -> Vec<String> {
-    let lines: Vec<String> = raw.lines().map(str::to_owned).collect();
+    let lines: Vec<String> = prefer_aac_lc_hls_variants(raw.lines().map(str::to_owned).collect());
     let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
@@ -2264,5 +2371,33 @@ https://example.com/v.m3u8
         assert!(!xml.contains("/140"));
         assert_eq!(tracks.len(), 2);
         assert_eq!(probe, "https://rr1.googlevideo.com/a_vi_orig");
+    }
+
+    #[test]
+    fn audio_scoring_prefers_opus_251_over_aac_140_and_low_he_aac() {
+        let he_aac = score_audio_format(139, "audio/mp4; codecs=\"mp4a.40.5\"", 50_161, 100);
+        let aac_lc = score_audio_format(140, "audio/mp4; codecs=\"mp4a.40.2\"", 130_618, 100);
+        let opus_hi = score_audio_format(251, "audio/webm; codecs=\"opus\"", 168_287, 100);
+        let dubbed_opus = score_audio_format(251, "audio/webm; codecs=\"opus\"", 168_287, 10);
+        assert!(opus_hi > aac_lc);
+        assert!(aac_lc > he_aac);
+        assert!(aac_lc > dubbed_opus);
+    }
+
+    #[test]
+    fn hls_master_drops_he_aac_233_when_aac_lc_234_is_present() {
+        let manifest = r#"#EXTM3U
+#EXT-X-MEDIA:URI="https://example.com/a233.m3u8",TYPE=AUDIO,GROUP-ID="233",NAME="Default",DEFAULT=YES,AUTOSELECT=YES
+#EXT-X-MEDIA:URI="https://example.com/a234.m3u8",TYPE=AUDIO,GROUP-ID="234",NAME="Default",DEFAULT=YES,AUTOSELECT=YES
+#EXT-X-STREAM-INF:BANDWIDTH=247672,CODECS="avc1.4D400D,mp4a.40.5",RESOLUTION=426x224,AUDIO="233"
+https://example.com/v224_lowaudio.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=729331,CODECS="avc1.4D401E,mp4a.40.2",RESOLUTION=854x450,AUDIO="234"
+https://example.com/v450_aaclc.m3u8
+"#;
+        let out = normalize_hls_audio_lines(manifest).join("\n");
+        assert!(!out.contains(r#"GROUP-ID="233""#));
+        assert!(!out.contains("v224_lowaudio.m3u8"));
+        assert!(out.contains(r#"GROUP-ID="234""#));
+        assert!(out.contains("v450_aaclc.m3u8"));
     }
 }

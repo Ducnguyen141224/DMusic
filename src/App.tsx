@@ -328,7 +328,7 @@ export default function App() {
   const [queue, setQueue] = useState<Track[]>(native ? [] : tracks);
   const [playing, setPlaying] = useState(false);
   const [duration, setDuration] = useState(0);
-  const [volume, setVolume] = useState(0.65);
+  const [volume, setVolume] = useState(1);
   const [shuffle, setShuffle] = useState(false);
   const [repeat, setRepeat] = useState(false);
   const [rightOpen, setRightOpen] = useState(true);
@@ -418,7 +418,10 @@ export default function App() {
   const [openTrackMenu, setOpenTrackMenu] = useState<string | null>(null);
   const [homeRec, setHomeRec] = useState<HomeRecommendations | null>(null);
   const [homeRecLoading, setHomeRecLoading] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.5.1");
+  const [appVersion, setAppVersion] = useState("0.5.2");
+  const [ytMiniActive, setYtMiniActive] = useState(false);
+  const [ytWatchOpen, setYtWatchOpen] = useState(false);
+  const [ytPauseSignal, setYtPauseSignal] = useState(0);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [updateChecking, setUpdateChecking] = useState(false);
@@ -616,12 +619,22 @@ export default function App() {
                 : DEFAULT_WIDGET_APPEARANCE.showSpectrum,
           });
         }
-        if (
+        if (android) {
+          setVolume(1);
+        } else if (
           typeof prefs?.volume === "number" &&
           prefs.volume >= 0 &&
           prefs.volume <= 1
-        )
-          setVolume(prefs.volume);
+        ) {
+          const migrated = localStorage.getItem("dmusic-vol-v2");
+          if (!migrated && Math.abs(prefs.volume - 0.65) < 0.005) {
+            localStorage.setItem("dmusic-vol-v2", "1");
+            setVolume(1);
+          } else {
+            if (!migrated) localStorage.setItem("dmusic-vol-v2", "1");
+            setVolume(prefs.volume);
+          }
+        }
         if (prefs?.eqPreset && EQ_PRESETS.some((p) => p.id === prefs.eqPreset))
           setEqPreset(prefs.eqPreset);
         if (prefs?.eqBands && typeof prefs.eqBands === "object")
@@ -766,6 +779,13 @@ export default function App() {
       treble.frequency.value = 7200;
       treble.gain.value = eqBands.treble;
 
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -3;
+      limiter.knee.value = 12;
+      limiter.ratio.value = 4;
+      limiter.attack.value = 0.005;
+      limiter.release.value = 0.12;
+
       const node = ctx.createAnalyser();
       node.fftSize = 128;
       node.smoothingTimeConstant = 0.78;
@@ -773,7 +793,8 @@ export default function App() {
       source.connect(bass);
       bass.connect(mid);
       mid.connect(treble);
-      treble.connect(node);
+      treble.connect(limiter);
+      limiter.connect(node);
       node.connect(ctx.destination);
 
       audioCtxRef.current = ctx;
@@ -1289,6 +1310,7 @@ export default function App() {
   }
 
   function choose(track: Track, list?: Track[], options?: { radio?: boolean }) {
+    setYtPauseSignal((n) => n + 1);
     if (current.id !== track.id) {
       flushPlayEvent(false);
     }
@@ -2513,15 +2535,7 @@ export default function App() {
     }
 
     if (page === "youtube") {
-      return (
-        <YouTubeView
-          accent={trackAccent}
-          onPauseAudio={pauseAudio}
-          onNotify={showNotice}
-          onScrollToTop={scrollToTop}
-          onRegisterRefresh={registerYtRefresh}
-        />
-      );
+      return null;
     }
 
     if (page === "settings") {
@@ -3414,7 +3428,11 @@ export default function App() {
         )}
         <audio
           ref={audio}
-          onPlay={() => setPlaying(true)}
+          crossOrigin="anonymous"
+          onPlay={() => {
+            setYtPauseSignal((n) => n + 1);
+            setPlaying(true);
+          }}
           onPause={() => setPlaying(false)}
           onTimeUpdate={updatePlaybackTime}
           onLoadedMetadata={() => {
@@ -3790,7 +3808,7 @@ export default function App() {
           <main className="main-content" id="main-content" ref={scroll}>
             <PullToRefresh
               scrollRef={scroll}
-              enabled={page === "youtube" || page === "home"}
+              enabled={(page === "youtube" && !ytWatchOpen) || page === "home"}
               onRefresh={handlePullToRefresh}
             />
             {updateInfo?.available && !updateDismissed && (
@@ -3864,6 +3882,22 @@ export default function App() {
               >
                 <ArrowLeft size={16} /> Quay lại
               </button>
+            )}
+            {(page === "youtube" || ytMiniActive) && (
+              <div style={page === "youtube" ? undefined : { display: "none" }}>
+                <YouTubeView
+                  activeTab={page === "youtube"}
+                  pauseSignal={ytPauseSignal}
+                  accent={trackAccent}
+                  onPauseAudio={pauseAudio}
+                  onNotify={showNotice}
+                  onScrollToTop={scrollToTop}
+                  onRegisterRefresh={registerYtRefresh}
+                  onRestoreTab={() => setPage("youtube")}
+                  onMiniStateChange={setYtMiniActive}
+                  onWatchOpenChange={setYtWatchOpen}
+                />
+              </div>
             )}
             {renderContent()}
             <footer className="content-footer">
@@ -4189,7 +4223,7 @@ export default function App() {
               </IconButton>
               <IconButton
                 label={volume ? "Tắt tiếng" : "Bật tiếng"}
-                onClick={() => setVolume(volume ? 0 : 0.65)}
+                onClick={() => setVolume(volume ? 0 : 1)}
               >
                 {volume ? <Volume2 size={18} /> : <VolumeX size={18} />}
               </IconButton>

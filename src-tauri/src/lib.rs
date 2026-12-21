@@ -21,8 +21,8 @@ use store::{Backup, LibraryAction, Store};
 use stream::{StreamProxy, VideoPlayback};
 use tauri::{AppHandle, Manager, State};
 use youtube::{
-    parse_subscriptions_csv, SponsorSegment, YouTube, YtChannelPage, YtFeedResult, YtSearchKind,
-    YtWatchDetail,
+    parse_subscriptions_csv, SponsorSegment, YouTube, YtChannelPage, YtFeedResult,
+    YtLiveChatResponse, YtSearchKind, YtWatchDetail,
 };
 use tauri_plugin_dialog::DialogExt;
 #[cfg(target_os = "android")]
@@ -236,6 +236,16 @@ async fn youtube_watch(
 #[tauri::command]
 async fn youtube_sponsor_segments(yt: State<'_, YouTube>, id: String) -> Result<Vec<SponsorSegment>> {
     Ok(yt.sponsor_segments(&id).await)
+}
+
+#[tauri::command]
+async fn youtube_live_chat(
+    yt: State<'_, YouTube>,
+    id: String,
+    continuation: Option<String>,
+    mode: Option<String>,
+) -> Result<YtLiveChatResponse> {
+    yt.live_chat(&id, continuation, mode).await
 }
 
 #[tauri::command]
@@ -573,7 +583,16 @@ fn open_source(app: AppHandle, id: String) -> Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }));
+    let builder = builder
         .manage(OAuthLock::default())
         .manage(device::WidgetState::default())
         .plugin(device::init())
@@ -647,6 +666,7 @@ pub fn run() {
             youtube_channel,
             youtube_watch,
             youtube_sponsor_segments,
+            youtube_live_chat,
             list_subscriptions,
             subscribe_channel,
             unsubscribe_channel,

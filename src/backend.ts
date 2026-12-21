@@ -172,6 +172,40 @@ export type VideoPlayback = {
   kind: "hls" | "dash" | "direct";
   url: string;
   subtitles: VideoSubtitle[];
+  loudnessDb?: number | null;
+};
+
+export type YtChatRun =
+  | { kind: "text"; text: string }
+  | { kind: "emoji"; url: string; alt: string };
+
+export type YtChatBadge = {
+  label: string;
+  iconUrl: string;
+  kind: "owner" | "moderator" | "member" | "verified" | "other";
+};
+
+export type YtLiveChatMessage = {
+  id: string;
+  kind: "text" | "superchat" | "membership" | "system";
+  authorName: string;
+  authorAvatar: string;
+  badges: YtChatBadge[];
+  runs: YtChatRun[];
+  amount?: string | null;
+  accentColor?: string | null;
+  timestampText: string;
+};
+
+export type YtLiveChatResponse = {
+  available: boolean;
+  isReplay: boolean;
+  mode: string;
+  continuation?: string | null;
+  topContinuation?: string | null;
+  liveContinuation?: string | null;
+  pollMs: number;
+  messages: YtLiveChatMessage[];
 };
 
 export type GoogleOAuthConfig = {
@@ -296,6 +330,16 @@ export const backend = {
     invoke<YtWatchDetail>("youtube_watch", { id, refresh }),
   ytSponsorSegments: (id: string) =>
     invoke<SponsorSegment[]>("youtube_sponsor_segments", { id }),
+  ytLiveChat: (
+    id: string,
+    continuation?: string | null,
+    mode?: "top" | "live",
+  ) =>
+    invoke<YtLiveChatResponse>("youtube_live_chat", {
+      id,
+      continuation: continuation ?? null,
+      mode: mode ?? null,
+    }),
   subscriptions: () => invoke<Subscription[]>("list_subscriptions"),
   subscribe: (subscription: Subscription) =>
     invoke<Subscription[]>("subscribe_channel", { subscription }),

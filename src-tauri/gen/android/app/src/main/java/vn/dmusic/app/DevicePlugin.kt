@@ -222,6 +222,7 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                 .putString("picks", picks.toString())
                 .apply()
             player.setMediaItems(items, startIndex, position)
+            player.volume = 1.0f
             player.prepare()
             player.playWhenReady = playing
             DMusicWidget.updateAll(activity, player)
@@ -239,7 +240,7 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                 "seek" -> player.seekTo((payload.optDouble("position", 0.0).coerceAtLeast(0.0) * 1000).toLong())
                 "next" -> if (player.hasNextMediaItem()) player.seekToNextMediaItem()
                 "previous" -> player.seekToPrevious()
-                "volume" -> player.volume = payload.optDouble("volume", 0.65).toFloat().coerceIn(0f, 1f)
+                "volume" -> player.volume = payload.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f)
                 "options" -> { player.shuffleModeEnabled = payload.optBoolean("shuffle"); player.repeatMode = if (payload.optBoolean("repeat")) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF }
                 "sleep" -> PlaybackService.instance?.setSleep(payload.optLong("seconds", 0).coerceIn(0, 86400))
                 "equalizer" -> PlaybackService.instance?.setEqualizer(payload.optDouble("bass"), payload.optDouble("mid"), payload.optDouble("treble"))

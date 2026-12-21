@@ -190,6 +190,14 @@ class PlaybackService : MediaSessionService() {
     }
     private fun applyEqualizer(audioSessionId: Int) {
         if (audioSessionId == C.AUDIO_SESSION_ID_UNSET) return
+        if (gains.all { kotlin.math.abs(it) < 0.05 }) {
+            runCatching {
+                equalizer?.enabled = false
+                equalizer?.release()
+            }
+            equalizer = null
+            return
+        }
         runCatching {
             equalizer?.release()
             equalizer = Equalizer(0, audioSessionId).apply {

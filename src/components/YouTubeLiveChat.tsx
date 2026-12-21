@@ -1,0 +1,396 @@
+import {
+  ChevronDown,
+  ChevronUp,
+  Crown,
+  MessageSquare,
+  ShieldCheck,
+  Sparkles,
+} from "lucide-react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { backend, native, type YtLiveChatMessage } from "../backend";
+
+const DEMO_CHAT_MESSAGES: YtLiveChatMessage[] = [
+  {
+    id: "demo-chat-1",
+    kind: "system",
+    authorName: "YouTube",
+    authorAvatar: "",
+    badges: [],
+    runs: [
+      {
+        kind: "text",
+        text: "Chào mừng bạn đến với trò chuyện trực tiếp! Hãy giữ phép lịch sự khi trò chuyện.",
+      },
+    ],
+    timestampText: "",
+  },
+  {
+    id: "demo-chat-2",
+    kind: "text",
+    authorName: "Tui Tên Bô",
+    authorAvatar: "",
+    badges: [{ label: "Chủ kênh", iconUrl: "", kind: "owner" }],
+    runs: [
+      {
+        kind: "text",
+        text: "Anh em đang nghe rõ âm thanh chưa, vô bình luận giao lưu nha!",
+      },
+    ],
+    timestampText: "20:28",
+  },
+  {
+    id: "demo-chat-3",
+    kind: "membership",
+    authorName: "@MinhHoang",
+    authorAvatar: "",
+    badges: [{ label: "Hội viên", iconUrl: "", kind: "member" }],
+    runs: [{ kind: "text", text: "Hội viên mới tháng 3 — chào cả phòng live!" }],
+    timestampText: "20:29",
+  },
+  {
+    id: "demo-chat-4",
+    kind: "superchat",
+    authorName: "@RamConNe",
+    authorAvatar: "",
+    badges: [{ label: "Hội viên", iconUrl: "", kind: "member" }],
+    amount: "50.000 ₫",
+    accentColor: "#e65100",
+    runs: [{ kind: "text", text: "Ủng hộ Bô pha xử lý quá cháy!" }],
+    timestampText: "20:30",
+  },
+  {
+    id: "demo-chat-5",
+    kind: "text",
+    authorName: "@KhanhLinh",
+    authorAvatar: "",
+    badges: [],
+    runs: [{ kind: "text", text: "Âm thanh nay trong với to rõ hơn hẳn luôn" }],
+    timestampText: "20:31",
+  },
+];
+
+export const YouTubeLiveChat = memo(function YouTubeLiveChat({
+  videoId,
+  isLive,
+  defaultOpen = true,
+}: {
+  videoId: string;
+  isLive: boolean;
+  defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  const [mode, setMode] = useState<"top" | "live">("top");
+  const [messages, setMessages] = useState<YtLiveChatMessage[]>(() =>
+    native ? [] : DEMO_CHAT_MESSAGES,
+  );
+  const [available, setAvailable] = useState(!native || isLive);
+  const [loading, setLoading] = useState(native);
+  const [hasUnread, setHasUnread] = useState(false);
+
+  const listRef = useRef<HTMLDivElement>(null);
+  const pinnedToBottomRef = useRef(true);
+  const contRef = useRef<string | null>(null);
+  const modeContsRef = useRef<{ top?: string | null; live?: string | null }>({});
+  const pollMsRef = useRef(3000);
+  const seenIdsRef = useRef(new Set<string>());
+
+  const scrollToBottom = useCallback(() => {
+    const el = listRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    pinnedToBottomRef.current = true;
+    setHasUnread(false);
+  }, []);
+
+  useEffect(() => {
+    seenIdsRef.current.clear();
+    contRef.current = null;
+    modeContsRef.current = {};
+    pollMsRef.current = 3000;
+    pinnedToBottomRef.current = true;
+    setHasUnread(false);
+    if (!native) {
+      setMessages(isLive ? DEMO_CHAT_MESSAGES : []);
+      setAvailable(isLive);
+      setLoading(false);
+      return;
+    }
+    setMessages([]);
+    setAvailable(isLive);
+    setLoading(true);
+  }, [videoId, isLive]);
+
+  useEffect(() => {
+    if (!native || !open) return;
+
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const appendBatch = (incoming: YtLiveChatMessage[]) => {
+      if (!incoming.length) return;
+      const fresh: YtLiveChatMessage[] = [];
+      for (const m of incoming) {
+        if (!seenIdsRef.current.has(m.id)) {
+          seenIdsRef.current.add(m.id);
+          fresh.push(m);
+        }
+      }
+      if (!fresh.length) return;
+      setMessages((prev) => {
+        const merged = [...prev, ...fresh];
+        if (merged.length > 150) {
+          const trimmed = merged.slice(merged.length - 150);
+          seenIdsRef.current = new Set(trimmed.map((x) => x.id));
+          return trimmed;
+        }
+        return merged;
+      });
+      if (pinnedToBottomRef.current) {
+        requestAnimationFrame(scrollToBottom);
+      } else {
+        setHasUnread(true);
+      }
+    };
+
+    const poll = async (initialForMode: boolean) => {
+      if (cancelled) return;
+      try {
+        const token = initialForMode
+          ? (mode === "live"
+              ? modeContsRef.current.live
+              : modeContsRef.current.top) ?? null
+          : contRef.current;
+        const res = await backend.ytLiveChat(videoId, token, mode);
+        if (cancelled) return;
+        setLoading(false);
+        if (!res.available) {
+          if (messages.length === 0 && !isLive) {
+            setAvailable(false);
+          }
+          return;
+        }
+        setAvailable(true);
+        if (res.topContinuation) modeContsRef.current.top = res.topContinuation;
+        if (res.liveContinuation) modeContsRef.current.live = res.liveContinuation;
+        contRef.current = res.continuation ?? null;
+        pollMsRef.current = Math.max(1500, Math.min(10_000, res.pollMs || 3000));
+        appendBatch(res.messages);
+        if (contRef.current && !res.isReplay) {
+          timer = setTimeout(() => void poll(false), pollMsRef.current);
+        }
+      } catch {
+        if (cancelled) return;
+        setLoading(false);
+        if (isLive) {
+          timer = setTimeout(() => void poll(!contRef.current), 5000);
+        }
+      }
+    };
+
+    void poll(!contRef.current);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [videoId, isLive, open, mode, scrollToBottom]);
+
+  if (!available) return null;
+
+  return (
+    <section
+      className={`yt-live-chat ${open ? "is-open" : "is-collapsed"}`}
+      aria-label="Trò chuyện trực tiếp"
+    >
+      <div className="yt-chat-head">
+        <div className="yt-chat-title">
+          <span className="yt-chat-live-dot" aria-hidden="true" />
+          <MessageSquare size={15} />
+          <strong>Trò chuyện trực tiếp</strong>
+        </div>
+
+        <div className="yt-chat-head-actions">
+          {open && (
+            <div className="yt-chat-mode-switch" role="group" aria-label="Chế độ tin nhắn">
+              <button
+                type="button"
+                className={mode === "top" ? "is-active" : ""}
+                onClick={() => {
+                  if (mode !== "top") {
+                    contRef.current = null;
+                    seenIdsRef.current.clear();
+                    if (native) setMessages([]);
+                    setMode("top");
+                  }
+                }}
+              >
+                Hàng đầu
+              </button>
+              <button
+                type="button"
+                className={mode === "live" ? "is-active" : ""}
+                onClick={() => {
+                  if (mode !== "live") {
+                    contRef.current = null;
+                    seenIdsRef.current.clear();
+                    if (native) setMessages([]);
+                    setMode("live");
+                  }
+                }}
+              >
+                Tất cả
+              </button>
+            </div>
+          )}
+
+          <button
+            type="button"
+            className="yt-chat-toggle-btn"
+            aria-expanded={open}
+            aria-label={open ? "Thu gọn trò chuyện trực tiếp" : "Mở trò chuyện trực tiếp"}
+            onClick={() => setOpen((v) => !v)}
+          >
+            {open ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+          </button>
+        </div>
+      </div>
+
+      {open && (
+        <div className="yt-chat-body">
+          <div
+            ref={listRef}
+            className="yt-chat-list"
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 42;
+              pinnedToBottomRef.current = atBottom;
+              if (atBottom && hasUnread) setHasUnread(false);
+            }}
+          >
+            {loading && messages.length === 0 && (
+              <p className="yt-chat-empty">Đang kết nối trò chuyện trực tiếp…</p>
+            )}
+            {!loading && messages.length === 0 && (
+              <p className="yt-chat-empty">Chưa có tin nhắn nào trong luồng phát này.</p>
+            )}
+
+            {messages.map((msg) => {
+              if (msg.kind === "system") {
+                return (
+                  <div key={msg.id} className="yt-chat-system">
+                    {msg.runs.map((r, i) =>
+                      r.kind === "text" ? <span key={i}>{r.text}</span> : null,
+                    )}
+                  </div>
+                );
+              }
+              if (msg.kind === "superchat" || msg.kind === "membership") {
+                return (
+                  <div
+                    key={msg.id}
+                    className={`yt-chat-card is-${msg.kind}`}
+                    style={
+                      msg.accentColor
+                        ? { borderColor: `${msg.accentColor}88`, background: `${msg.accentColor}26` }
+                        : undefined
+                    }
+                  >
+                    <div className="yt-chat-card-top">
+                      <span className="yt-chat-avatar">
+                        {msg.authorAvatar ? (
+                          <img src={msg.authorAvatar} alt="" referrerPolicy="no-referrer" />
+                        ) : (
+                          <span>{msg.authorName.replace(/^@/, "").slice(0, 1).toUpperCase()}</span>
+                        )}
+                      </span>
+                      <div className="yt-chat-card-meta">
+                        <strong>{msg.authorName}</strong>
+                        {msg.amount && <small>{msg.amount}</small>}
+                      </div>
+                    </div>
+                    {msg.runs.length > 0 && (
+                      <div className="yt-chat-card-text">
+                        {msg.runs.map((r, i) =>
+                          r.kind === "text" ? (
+                            <span key={i}>{r.text}</span>
+                          ) : (
+                            <img key={i} src={r.url} alt={r.alt} className="yt-chat-emoji" />
+                          ),
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+
+              const hasOwner = msg.badges.some((b) => b.kind === "owner");
+              const hasMod = msg.badges.some((b) => b.kind === "moderator");
+              const hasMember = msg.badges.some((b) => b.kind === "member");
+
+              return (
+                <div key={msg.id} className="yt-chat-row">
+                  <span className="yt-chat-avatar">
+                    {msg.authorAvatar ? (
+                      <img src={msg.authorAvatar} alt="" referrerPolicy="no-referrer" />
+                    ) : (
+                      <span>{msg.authorName.replace(/^@/, "").slice(0, 1).toUpperCase()}</span>
+                    )}
+                  </span>
+                  <div className="yt-chat-content">
+                    <span
+                      className={`yt-chat-author ${hasOwner ? "is-owner" : hasMod ? "is-mod" : hasMember ? "is-member" : ""}`}
+                    >
+                      {msg.authorName}
+                      {msg.badges.map((b, bi) =>
+                        b.iconUrl ? (
+                          <img
+                            key={bi}
+                            src={b.iconUrl}
+                            alt={b.label}
+                            title={b.label}
+                            className="yt-chat-badge-img"
+                            referrerPolicy="no-referrer"
+                          />
+                        ) : b.kind === "owner" ? (
+                          <Crown key={bi} size={12} aria-label={b.label} />
+                        ) : b.kind === "moderator" ? (
+                          <ShieldCheck key={bi} size={12} aria-label={b.label} />
+                        ) : (
+                          <Sparkles key={bi} size={12} aria-label={b.label} />
+                        ),
+                      )}
+                    </span>{" "}
+                    <span className="yt-chat-text">
+                      {msg.runs.map((r, i) =>
+                        r.kind === "text" ? (
+                          <span key={i}>{r.text}</span>
+                        ) : (
+                          <img
+                            key={i}
+                            src={r.url}
+                            alt={r.alt}
+                            className="yt-chat-emoji"
+                            referrerPolicy="no-referrer"
+                          />
+                        ),
+                      )}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {hasUnread && (
+            <button
+              type="button"
+              className="yt-chat-jump"
+              onClick={scrollToBottom}
+            >
+              Tin nhắn mới ↓
+            </button>
+          )}
+        </div>
+      )}
+    </section>
+  );
+});

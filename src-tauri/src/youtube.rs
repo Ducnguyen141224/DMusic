@@ -113,6 +113,48 @@ pub struct SponsorSegment {
     pub category: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum YtChatRun {
+    Text { text: String },
+    Emoji { url: String, alt: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct YtChatBadge {
+    pub label: String,
+    pub icon_url: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YtLiveChatMessage {
+    pub id: String,
+    pub kind: String,
+    pub author_name: String,
+    pub author_avatar: String,
+    pub badges: Vec<YtChatBadge>,
+    pub runs: Vec<YtChatRun>,
+    pub amount: Option<String>,
+    pub accent_color: Option<String>,
+    pub timestamp_text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YtLiveChatResponse {
+    pub available: bool,
+    pub is_replay: bool,
+    pub mode: String,
+    pub continuation: Option<String>,
+    pub top_continuation: Option<String>,
+    pub live_continuation: Option<String>,
+    pub poll_ms: u32,
+    pub messages: Vec<YtLiveChatMessage>,
+}
+
 pub struct YouTube {
     client: RustyPipe,
     http: Client,
@@ -268,6 +310,304 @@ fn cached<T: DeserializeOwned>(store: &Store, key: &str) -> Result<Option<(T, bo
 const VIDEOS_API_URL: &str = "https://www.googleapis.com/youtube/v3/videos";
 const CHANNELS_API_URL: &str = "https://www.googleapis.com/youtube/v3/channels";
 const NEXT_API_URL: &str = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
+const LIVE_CHAT_API_URL: &str = "https://www.youtube.com/youtubei/v1/live_chat/get_live_chat?prettyPrint=false";
+const LIVE_CHAT_REPLAY_API_URL: &str = "https://www.youtube.com/youtubei/v1/live_chat/get_live_chat_replay?prettyPrint=false";
+
+fn extract_simple_or_runs_text(val: Option<&serde_json::Value>) -> String {
+    let Some(v) = val else {
+        return String::new();
+    };
+    if let Some(s) = v.get("simpleText").and_then(serde_json::Value::as_str) {
+        return s.trim().to_owned();
+    }
+    if let Some(runs) = v.get("runs").and_then(serde_json::Value::as_array) {
+        let mut out = String::new();
+        for r in runs {
+            if let Some(t) = r.get("text").and_then(serde_json::Value::as_str) {
+                out.push_str(t);
+            }
+        }
+        return out.trim().to_owned();
+    }
+    String::new()
+}
+
+fn parse_chat_runs(val: Option<&serde_json::Value>) -> Vec<YtChatRun> {
+    let Some(runs) = val.and_then(|v| v.get("runs")).and_then(serde_json::Value::as_array) else {
+        let simple = val
+            .and_then(|v| v.get("simpleText"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim();
+        return if simple.is_empty() {
+            Vec::new()
+        } else {
+            vec![YtChatRun::Text {
+                text: simple.to_owned(),
+            }]
+        };
+    };
+    let mut out = Vec::new();
+    for r in runs {
+        if let Some(txt) = r.get("text").and_then(serde_json::Value::as_str) {
+            if !txt.is_empty() {
+                out.push(YtChatRun::Text {
+                    text: txt.to_owned(),
+                });
+            }
+            continue;
+        }
+        if let Some(emoji) = r.get("emoji") {
+            let url = best_source_url(
+                emoji
+                    .pointer("/image/thumbnails")
+                    .and_then(serde_json::Value::as_array),
+            );
+            let alt = emoji
+                .pointer("/shortcuts/0")
+                .or_else(|| emoji.get("emojiId"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if !url.is_empty() {
+                out.push(YtChatRun::Emoji { url, alt });
+            } else if !alt.is_empty() {
+                out.push(YtChatRun::Text { text: alt });
+            }
+        }
+    }
+    out
+}
+
+fn parse_chat_badges(val: Option<&serde_json::Value>) -> Vec<YtChatBadge> {
+    let Some(arr) = val.and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut badges = Vec::new();
+    for item in arr {
+        let Some(b) = item.get("liveChatAuthorBadgeRenderer") else {
+            continue;
+        };
+        let label = b
+            .get("tooltip")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let icon_url = best_source_url(
+            b.pointer("/customThumbnail/thumbnails")
+                .and_then(serde_json::Value::as_array),
+        );
+        let icon_type = b
+            .pointer("/icon/iconType")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let kind = if icon_type == "OWNER" || label.to_lowercase().contains("chủ kênh") {
+            "owner"
+        } else if icon_type == "MODERATOR" || label.to_lowercase().contains("kiểm duyệt") {
+            "moderator"
+        } else if icon_type == "VERIFIED" {
+            "verified"
+        } else if !icon_url.is_empty() || label.to_lowercase().contains("hội viên") {
+            "member"
+        } else {
+            "other"
+        }
+        .to_owned();
+        if !label.is_empty() || !icon_url.is_empty() || !icon_type.is_empty() {
+            badges.push(YtChatBadge {
+                label,
+                icon_url,
+                kind,
+            });
+        }
+    }
+    badges
+}
+
+fn argb_u64_to_hex(val: Option<&serde_json::Value>) -> Option<String> {
+    let num = val?.as_u64()?;
+    let rgb = num & 0x00ff_ffff;
+    Some(format!("#{rgb:06x}"))
+}
+
+pub fn parse_live_chat_payload(
+    json: &serde_json::Value,
+) -> (Vec<YtLiveChatMessage>, Option<String>, u32) {
+    let Some(lc) = json.pointer("/continuationContents/liveChatContinuation") else {
+        return (Vec::new(), None, 3000);
+    };
+
+    let mut messages = Vec::new();
+    let mut seq = 0usize;
+    if let Some(actions) = lc.get("actions").and_then(serde_json::Value::as_array) {
+        for action in actions {
+            let item_opt = action
+                .pointer("/addChatItemAction/item")
+                .or_else(|| {
+                    action
+                        .pointer("/replayChatItemAction/actions/0/addChatItemAction/item")
+                });
+            let Some(item) = item_opt else {
+                continue;
+            };
+            seq += 1;
+            if let Some(r) = item.get("liveChatTextMessageRenderer") {
+                let runs = parse_chat_runs(r.get("message"));
+                if runs.is_empty() {
+                    continue;
+                }
+                let id = r
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("msg-{seq}"));
+                let author_name = extract_simple_or_runs_text(r.get("authorName"));
+                let author_avatar = best_source_url(
+                    r.pointer("/authorPhoto/thumbnails")
+                        .and_then(serde_json::Value::as_array),
+                );
+                let badges = parse_chat_badges(r.get("authorBadges"));
+                let timestamp_text = extract_simple_or_runs_text(r.get("timestampText"));
+                messages.push(YtLiveChatMessage {
+                    id,
+                    kind: "text".into(),
+                    author_name: if author_name.is_empty() {
+                        "Người xem".into()
+                    } else {
+                        author_name
+                    },
+                    author_avatar,
+                    badges,
+                    runs,
+                    amount: None,
+                    accent_color: None,
+                    timestamp_text,
+                });
+            } else if let Some(r) = item.get("liveChatPaidMessageRenderer") {
+                let id = r
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("sc-{seq}"));
+                let author_name = extract_simple_or_runs_text(r.get("authorName"));
+                let author_avatar = best_source_url(
+                    r.pointer("/authorPhoto/thumbnails")
+                        .and_then(serde_json::Value::as_array),
+                );
+                let badges = parse_chat_badges(r.get("authorBadges"));
+                let amount = extract_simple_or_runs_text(r.get("purchaseAmountText"));
+                let accent_color = argb_u64_to_hex(r.get("headerBackgroundColor"));
+                let runs = parse_chat_runs(r.get("message"));
+                let timestamp_text = extract_simple_or_runs_text(r.get("timestampText"));
+                messages.push(YtLiveChatMessage {
+                    id,
+                    kind: "superchat".into(),
+                    author_name: if author_name.is_empty() {
+                        "Người ủng hộ".into()
+                    } else {
+                        author_name
+                    },
+                    author_avatar,
+                    badges,
+                    runs,
+                    amount: (!amount.is_empty()).then_some(amount),
+                    accent_color,
+                    timestamp_text,
+                });
+            } else if let Some(r) = item.get("liveChatMembershipItemRenderer") {
+                let id = r
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("mem-{seq}"));
+                let author_name = extract_simple_or_runs_text(r.get("authorName"));
+                let author_avatar = best_source_url(
+                    r.pointer("/authorPhoto/thumbnails")
+                        .and_then(serde_json::Value::as_array),
+                );
+                let badges = parse_chat_badges(r.get("authorBadges"));
+                let mut runs = parse_chat_runs(r.get("headerSubtext"));
+                let msg_runs = parse_chat_runs(r.get("message"));
+                if !msg_runs.is_empty() {
+                    if !runs.is_empty() {
+                        runs.push(YtChatRun::Text {
+                            text: " · ".into(),
+                        });
+                    }
+                    runs.extend(msg_runs);
+                }
+                messages.push(YtLiveChatMessage {
+                    id,
+                    kind: "membership".into(),
+                    author_name: if author_name.is_empty() {
+                        "Hội viên".into()
+                    } else {
+                        author_name
+                    },
+                    author_avatar,
+                    badges,
+                    runs,
+                    amount: None,
+                    accent_color: None,
+                    timestamp_text: extract_simple_or_runs_text(r.get("timestampText")),
+                });
+            } else if let Some(r) = item.get("liveChatViewerEngagementMessageRenderer") {
+                let runs = parse_chat_runs(r.get("message"));
+                if !runs.is_empty() {
+                    let id = r
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("sys-{seq}"));
+                    messages.push(YtLiveChatMessage {
+                        id,
+                        kind: "system".into(),
+                        author_name: "YouTube".into(),
+                        author_avatar: String::new(),
+                        badges: Vec::new(),
+                        runs,
+                        amount: None,
+                        accent_color: None,
+                        timestamp_text: String::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut next_cont: Option<String> = None;
+    let mut poll_ms: u32 = 3000;
+    if let Some(conts) = lc
+        .get("continuations")
+        .and_then(serde_json::Value::as_array)
+    {
+        for c in conts {
+            let entry = c
+                .get("invalidationContinuationData")
+                .or_else(|| c.get("timedContinuationData"))
+                .or_else(|| c.get("liveChatReplayContinuationData"))
+                .or_else(|| c.get("reloadContinuationData"));
+            if let Some(e) = entry {
+                if let Some(tok) = e.get("continuation").and_then(serde_json::Value::as_str) {
+                    if !tok.is_empty() {
+                        next_cont = Some(tok.to_owned());
+                        if let Some(ms) = e.get("timeoutMs").and_then(serde_json::Value::as_u64) {
+                            poll_ms = (ms as u32).clamp(1500, 10_000);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    (messages, next_cont, poll_ms)
+}
 
 fn parse_clock_duration(raw: &str) -> u32 {
     let trimmed = raw.trim();
@@ -1892,6 +2232,169 @@ impl YouTube {
             })
             .unwrap_or_default()
     }
+
+    pub async fn live_chat(
+        &self,
+        vid: &str,
+        continuation: Option<String>,
+        mode: Option<String>,
+    ) -> Result<YtLiveChatResponse> {
+        if !valid_video_id(vid) {
+            return Err(AppError::InvalidInput);
+        }
+        let requested_mode = match mode.as_deref() {
+            Some("live") => "live",
+            _ => "top",
+        };
+        let mut is_replay = false;
+        let mut top_cont: Option<String> = None;
+        let mut live_cont: Option<String> = None;
+
+        let active_cont = if let Some(c) = continuation.filter(|s| !s.trim().is_empty()) {
+            c
+        } else {
+            let next_body = serde_json::json!({
+                "context": {
+                    "client": {
+                        "clientName": "WEB",
+                        "clientVersion": "2.20260101.00.00",
+                        "hl": "vi",
+                        "gl": "VN"
+                    }
+                },
+                "videoId": vid
+            });
+            let Ok(resp) = self
+                .http
+                .post(NEXT_API_URL)
+                .timeout(Duration::from_secs(8))
+                .header("Content-Type", "application/json")
+                .header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                )
+                .json(&next_body)
+                .send()
+                .await
+            else {
+                return Err(AppError::ProviderUnavailable);
+            };
+            if !resp.status().is_success() {
+                return Err(AppError::ProviderUnavailable);
+            }
+            let Ok(next_json) = resp.json::<serde_json::Value>().await else {
+                return Err(AppError::ProviderUnavailable);
+            };
+            let Some(lc_renderer) = next_json
+                .pointer("/contents/twoColumnWatchNextResults/conversationBar/liveChatRenderer")
+            else {
+                return Ok(YtLiveChatResponse {
+                    available: false,
+                    is_replay: false,
+                    mode: requested_mode.into(),
+                    continuation: None,
+                    top_continuation: None,
+                    live_continuation: None,
+                    poll_ms: 4000,
+                    messages: Vec::new(),
+                });
+            };
+            is_replay = lc_renderer
+                .get("isReplay")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let default_cont = lc_renderer
+                .pointer("/continuations/0/reloadContinuationData/continuation")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            if let Some(items) = lc_renderer
+                .pointer("/header/liveChatHeaderRenderer/viewSelector/sortFilterSubMenuRenderer/subMenuItems")
+                .and_then(serde_json::Value::as_array)
+            {
+                if let Some(c0) = items
+                    .first()
+                    .and_then(|i| i.pointer("/continuation/reloadContinuationData/continuation"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    top_cont = Some(c0.to_owned());
+                }
+                if let Some(c1) = items
+                    .get(1)
+                    .and_then(|i| i.pointer("/continuation/reloadContinuationData/continuation"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    live_cont = Some(c1.to_owned());
+                }
+            }
+            let chosen = if requested_mode == "live" {
+                live_cont.clone().or_else(|| default_cont.clone())
+            } else {
+                top_cont.clone().or_else(|| default_cont.clone())
+            };
+            let Some(tok) = chosen else {
+                return Ok(YtLiveChatResponse {
+                    available: false,
+                    is_replay,
+                    mode: requested_mode.into(),
+                    continuation: None,
+                    top_continuation: top_cont,
+                    live_continuation: live_cont,
+                    poll_ms: 4000,
+                    messages: Vec::new(),
+                });
+            };
+            tok
+        };
+
+        let endpoint = if is_replay {
+            LIVE_CHAT_REPLAY_API_URL
+        } else {
+            LIVE_CHAT_API_URL
+        };
+        let chat_body = serde_json::json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20260101.00.00",
+                    "hl": "vi",
+                    "gl": "VN"
+                }
+            },
+            "continuation": active_cont
+        });
+        let Ok(chat_resp) = self
+            .http
+            .post(endpoint)
+            .timeout(Duration::from_secs(8))
+            .header("Content-Type", "application/json")
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            )
+            .json(&chat_body)
+            .send()
+            .await
+        else {
+            return Err(AppError::ProviderUnavailable);
+        };
+        if !chat_resp.status().is_success() {
+            return Err(AppError::ProviderUnavailable);
+        }
+        let Ok(chat_json) = chat_resp.json::<serde_json::Value>().await else {
+            return Err(AppError::ProviderUnavailable);
+        };
+        let (messages, next_continuation, poll_ms) = parse_live_chat_payload(&chat_json);
+        Ok(YtLiveChatResponse {
+            available: true,
+            is_replay,
+            mode: requested_mode.into(),
+            continuation: next_continuation,
+            top_continuation: top_cont,
+            live_continuation: live_cont,
+            poll_ms,
+            messages,
+        })
+    }
 }
 
 fn parse_csv_row(line: &str) -> Vec<String> {
@@ -2194,5 +2697,65 @@ mod tests {
         assert_eq!(merged[0].published_at, Some(500));
         assert_eq!(merged[0].channel_avatar, "https://yt3.ggpht.com/bo");
         assert_eq!(merged[1].id, "stream00002");
+    }
+
+    #[test]
+    fn parses_live_chat_messages_emojis_badges_and_superchat() {
+        let payload = serde_json::json!({
+            "continuationContents": {
+                "liveChatContinuation": {
+                    "actions": [
+                        {
+                            "addChatItemAction": {
+                                "item": {
+                                    "liveChatTextMessageRenderer": {
+                                        "id": "m1",
+                                        "authorName": { "simpleText": "@TuiTenBo" },
+                                        "authorPhoto": { "thumbnails": [{ "url": "https://yt3.ggpht.com/av1" }] },
+                                        "authorBadges": [
+                                            { "liveChatAuthorBadgeRenderer": { "tooltip": "Chủ kênh", "icon": { "iconType": "OWNER" } } }
+                                        ],
+                                        "message": {
+                                            "runs": [
+                                                { "text": "Chào cả nhà " },
+                                                { "emoji": { "emojiId": "uc123/bo", "shortcuts": [":bo:"], "image": { "thumbnails": [{ "url": "https://yt3.ggpht.com/em1" }] } } }
+                                            ]
+                                        },
+                                        "timestampText": { "simpleText": "20:30" }
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "addChatItemAction": {
+                                "item": {
+                                    "liveChatPaidMessageRenderer": {
+                                        "id": "sc1",
+                                        "authorName": { "simpleText": "@FanCung" },
+                                        "purchaseAmountText": { "simpleText": "50.000 ₫" },
+                                        "headerBackgroundColor": 0xffe6_5100u64,
+                                        "message": { "runs": [{ "text": "Quá hay anh ơi" }] }
+                                    }
+                                }
+                            }
+                        }
+                    ],
+                    "continuations": [
+                        { "invalidationContinuationData": { "continuation": "next-tok-1", "timeoutMs": 2500 } }
+                    ]
+                }
+            }
+        });
+        let (msgs, cont, poll_ms) = parse_live_chat_payload(&payload);
+        assert_eq!(cont.as_deref(), Some("next-tok-1"));
+        assert_eq!(poll_ms, 2500);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].kind, "text");
+        assert_eq!(msgs[0].badges[0].kind, "owner");
+        assert_eq!(msgs[0].runs.len(), 2);
+        assert!(matches!(&msgs[0].runs[1], YtChatRun::Emoji { alt, .. } if alt == ":bo:"));
+        assert_eq!(msgs[1].kind, "superchat");
+        assert_eq!(msgs[1].amount.as_deref(), Some("50.000 ₫"));
+        assert_eq!(msgs[1].accent_color.as_deref(), Some("#e65100"));
     }
 }

@@ -11,6 +11,7 @@ try {
   await page.goto(base, { waitUntil: "domcontentloaded" });
   await expect(page.locator(".glass-panel")).toHaveCount(4);
   await expect(page.locator(".glass-panel[data-glass-ready]")).toHaveCount(4);
+  await expect(page.getByRole("slider", { name: "Âm lượng" })).toHaveValue("1");
   await expect(
     page.getByRole("heading", { name: /Chào buổi (sáng|chiều|tối)/ }),
   ).toBeVisible();
@@ -136,6 +137,26 @@ try {
       .toBe(0);
   }
   await page.locator(".yt-watch-topbar").getByRole("button", { name: /Quay lại/ }).click();
+
+  // Open Live stream video -> Live Chat appears -> Minimize via button & shortcut "i" -> persists across tabs -> Expand -> Close
+  await page.locator(".yt-thumb-btn").nth(2).click();
+  await expect(page.locator(".yt-watch-page")).toBeVisible();
+  await expect(page.locator(".yt-live-chat")).toBeVisible();
+  await expect(page.locator(".yt-chat-row, .yt-chat-card").first()).toBeVisible();
+  await page.locator(".yt-chat-mode-switch").getByRole("button", { name: "Tất cả", exact: true }).click();
+  await page.getByRole("button", { name: /Thu nhỏ/ }).first().click();
+  await expect(page.locator(".yt-player-portal-host.is-minimized")).toBeVisible();
+  await expect(page.locator(".yt-shell")).toBeVisible();
+  // Miniplayer persists when switching to Home tab
+  await page.getByRole("button", { name: "DMusic — Trang chủ" }).click();
+  await expect(page.locator(".yt-player-portal-host.is-minimized")).toBeVisible();
+  // Clicking miniplayer body expands back to Watch view & restores YouTube tab
+  await page.locator(".yt-player-portal-host.is-minimized").click();
+  await expect(page.locator(".yt-watch-page")).toBeVisible();
+  await page.keyboard.press("i");
+  await expect(page.locator(".yt-player-portal-host.is-minimized")).toBeVisible();
+  await page.getByRole("button", { name: "Đóng trình phát thu nhỏ", exact: true }).click();
+  await expect(page.locator(".yt-player-portal-host")).toHaveCount(0);
 
   await page.getByRole("radio", { name: /Kênh đăng ký/ }).click();
   await expect(page.locator(".yt-subs-actions")).toHaveCount(0);

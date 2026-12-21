@@ -608,7 +608,7 @@ impl Catalog {
 
         if let Ok(http) = reqwest::Client::builder()
             .timeout(Duration::from_secs(7))
-            .user_agent("DMusic/0.5.1 (https://github.com/Ducnguyen141224/DMusic)")
+            .user_agent("DMusic/0.5.2 (https://github.com/Ducnguyen141224/DMusic)")
             .build()
         {
             let mut params = vec![("track_name", clean_title.clone())];
