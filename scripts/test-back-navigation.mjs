@@ -84,6 +84,10 @@ try {
   await page.locator(".yt-next-item").first().click();
   await expect(page.locator(".yt-watch-page h1")).not.toHaveText(firstTitle);
   await back();
+  await expect(page.locator(".yt-watch-page")).toHaveCount(0);
+  await expect(page.locator(".yt-player-portal-host")).toHaveClass(/is-minimized/);
+  await page.locator("footer.player .player-art").click();
+  await page.getByRole("button", { name: "Video trước", exact: true }).click({ force: true });
   await expect(page.locator(".yt-watch-page h1")).toHaveText(firstTitle);
   await page.getByRole("button", { name: "Toàn màn hình", exact: true }).click({ force: true });
   await expect(page.locator("html")).toHaveClass(/yt-is-fullscreen/);
@@ -116,7 +120,7 @@ try {
 
   // Native Back must dismiss the UI SDK's top-layer menu before the page below.
   await page.setViewportSize({ width: 1440, height: 960 });
-  await page.getByRole("button", { name: "Menu nhanh DMusic", exact: true }).click();
+  await page.locator(".topbar-menu-trigger").click();
   await expect(page.locator("[data-glass-popup][data-open]")).toBeVisible();
   await back();
   await expect(page.locator("[data-glass-popup][data-open]")).toHaveCount(0);

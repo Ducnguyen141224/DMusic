@@ -1,6 +1,8 @@
 import { createPortal } from "react-dom";
 import { YouTubeLiveChat } from "./YouTubeLiveChat";
 import { useBackHandler } from "../backNavigation";
+import { youtubeTimeStore } from "../playbackTime";
+import type { YouTubePlaybackControls, YouTubePlaybackState } from "../youtubePlayback";
 import {
   memo,
   useCallback,
@@ -265,6 +267,8 @@ export const YouTubeView = memo(function YouTubeView({
   onRestoreTab,
   onMiniStateChange,
   onWatchOpenChange,
+  playbackControlRef,
+  onPlaybackChange,
 }: {
   activeTab?: boolean;
   pauseSignal?: number;
@@ -276,6 +280,8 @@ export const YouTubeView = memo(function YouTubeView({
   onRestoreTab?: () => void;
   onMiniStateChange?: (active: boolean) => void;
   onWatchOpenChange?: (openFullWatch: boolean) => void;
+  playbackControlRef?: React.MutableRefObject<YouTubePlaybackControls | null>;
+  onPlaybackChange?: (state: YouTubePlaybackState | null) => void;
 }) {
   const [tab, setTab] = useState<YtTab>("home");
   const [searchInput, setSearchInput] = useState("");
@@ -315,7 +321,8 @@ export const YouTubeView = memo(function YouTubeView({
   const [miniCorner, setMiniCorner] = useState<"br" | "bl" | "tr" | "tl">("br");
   const [miniDragPos, setMiniDragPos] = useState<{ x: number; y: number } | null>(null);
   const playerSlotRef = useRef<HTMLDivElement>(null);
-  const playerCtrlRef = useRef<{ seek: (sec: number) => void } | null>(null);
+  const localPlayerCtrlRef = useRef<YouTubePlaybackControls | null>(null);
+  const playerCtrlRef = playbackControlRef ?? localPlayerCtrlRef;
   const miniDragRef = useRef<{
     active: boolean;
     dragging: boolean;
@@ -785,6 +792,10 @@ export const YouTubeView = memo(function YouTubeView({
   }
 
   function closeWatch() {
+    playerCtrlRef.current?.pause();
+    playerCtrlRef.current = null;
+    onPlaybackChange?.(null);
+    youtubeTimeStore.setTime(0, 0);
     watchReqRef.current++;
     setWatching(null);
     setMinimized(false);
@@ -877,6 +888,7 @@ export const YouTubeView = memo(function YouTubeView({
   }, [watching?.id, minimized, activeTab, playerFullscreen]);
 
   useBackHandler(() => {
+    if (!activeTab && !oauthOpen) return false;
     if (oauthOpen) { setOauthOpen(false); return true; }
     if (watching && !minimized) {
       setMinimized(true);
@@ -1027,16 +1039,10 @@ export const YouTubeView = memo(function YouTubeView({
           <button
             type="button"
             className="back-link"
-            onClick={closeWatch}
-          >
-            <ArrowLeft size={16} /> Quay lại
-          </button>
-          <button
-            type="button"
-            className="yt-minimize-btn"
             onClick={() => setMinimized(true)}
+            title="Quay lại và tiếp tục phát video thu nhỏ"
           >
-            <ChevronDown size={15} /> Thu nhỏ
+            <ArrowLeft size={16} /><ChevronDown size={14} /> Quay lại / Thu nhỏ
           </button>
         </div>
 
@@ -1830,7 +1836,9 @@ export const YouTubeView = memo(function YouTubeView({
               minimized={minimized}
               pauseSignal={pauseSignal}
               controlRef={playerCtrlRef}
-              onBack={closeWatch}
+              onPlaybackChange={onPlaybackChange}
+              onBack={() => setMinimized(true)}
+              onClose={closeWatch}
               onMinimize={() => setMinimized(true)}
               onExpand={() => {
                 if (Date.now() - miniSuppressExpandRef.current < 260) return;
@@ -1874,7 +1882,9 @@ function ShakaVideoPlayer({
   minimized,
   pauseSignal,
   controlRef,
+  onPlaybackChange,
   onBack,
+  onClose,
   onMinimize,
   onExpand,
   onFullscreenChange,
@@ -1895,8 +1905,10 @@ function ShakaVideoPlayer({
   hasPreviousVideo: boolean;
   minimized: boolean;
   pauseSignal: number;
-  controlRef: React.MutableRefObject<{ seek: (sec: number) => void } | null>;
+  controlRef: React.MutableRefObject<YouTubePlaybackControls | null>;
+  onPlaybackChange?: (state: YouTubePlaybackState | null) => void;
   onBack: () => void;
+  onClose: () => void;
   onMinimize: () => void;
   onExpand: () => void;
   onFullscreenChange?: (fs: boolean) => void;
@@ -1908,11 +1920,14 @@ function ShakaVideoPlayer({
 }) {
   const stageRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const playAllowedRef = useRef(true);
+  const lastPauseSignalRef = useRef(pauseSignal);
   const scrubberRef = useRef<HTMLDivElement>(null);
   const onPauseAudioRef = useRef(onPauseAudio);
   const onNotifyRef = useRef(onNotify);
   const onSelectVideoRef = useRef(onSelectVideo);
   const onBackRef = useRef(onBack);
+  const onCloseRef = useRef(onClose);
   const onMinimizeRef = useRef(onMinimize);
   const onExpandRef = useRef(onExpand);
   const onFullscreenChangeRef = useRef(onFullscreenChange);
@@ -1921,6 +1936,7 @@ function ShakaVideoPlayer({
   onNotifyRef.current = onNotify;
   onSelectVideoRef.current = onSelectVideo;
   onBackRef.current = onBack;
+  onCloseRef.current = onClose;
   onMinimizeRef.current = onMinimize;
   onExpandRef.current = onExpand;
   onFullscreenChangeRef.current = onFullscreenChange;
@@ -2051,6 +2067,13 @@ function ShakaVideoPlayer({
     }
   });
   const [muted, setMuted] = useState(false);
+  useEffect(() => {
+    onPlaybackChange?.({
+      id: `yt:${video.id}`, title, artist: channelName, image: video.thumbnail,
+      playing, duration, live: isLive, volume: muted ? 0 : volume,
+      hasPrevious: hasPreviousVideo, hasNext: upNext.length > 0,
+    });
+  }, [video.id, video.thumbnail, title, channelName, playing, duration, isLive, muted, volume, hasPreviousVideo, upNext.length, onPlaybackChange]);
   const [speed, setSpeed] = useState(1);
   speedRef.current = speed;
   const [captionsOn, setCaptionsOn] = useState(false);
@@ -2248,7 +2271,10 @@ function ShakaVideoPlayer({
   }, [clearHideTimer]);
 
   useEffect(() => {
-    if (pauseSignal > 0) {
+    if (pauseSignal !== lastPauseSignalRef.current) {
+      lastPauseSignalRef.current = pauseSignal;
+      playAllowedRef.current = false;
+      livePausedRef.current = true;
       videoRef.current?.pause();
     }
   }, [pauseSignal]);
@@ -2346,6 +2372,7 @@ function ShakaVideoPlayer({
   // Keyboard shortcuts (Desktop)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (!playAllowedRef.current || (e.target as HTMLElement | null)?.closest("button")) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       const el = videoRef.current;
@@ -2368,7 +2395,7 @@ function ShakaVideoPlayer({
         if (el) {
           e.preventDefault();
           if (liveRef.current) livePausedRef.current = !el.paused;
-          if (el.paused) void el.play().catch(() => {});
+          if (el.paused) { playAllowedRef.current = true; void el.play().catch(() => {}); }
           else el.pause();
           setControlsVisible(true);
         }
@@ -2433,6 +2460,8 @@ function ShakaVideoPlayer({
 
   useEffect(() => {
     let active = true;
+    playAllowedRef.current = true;
+    youtubeTimeStore.setTime(0, video.duration || 0);
     setLoading(true);
     setBuffering(false);
     setError("");
@@ -2873,6 +2902,7 @@ function ShakaVideoPlayer({
     }
     if (liveRef.current) livePausedRef.current = !el.paused;
     if (el.paused) {
+      playAllowedRef.current = true;
       onPauseAudioRef.current();
       void el.play().catch(() => {});
     } else {
@@ -2932,7 +2962,16 @@ function ShakaVideoPlayer({
     }
     setCurrentTime(clamped);
   }
-  controlRef.current = { seek: seekTo };
+  controlRef.current = {
+    seek: (seconds) => { seekTo(seconds); youtubeTimeStore.setTime(videoRef.current?.currentTime ?? seconds, duration); },
+    toggle: togglePlayPause,
+    play: () => { playAllowedRef.current = true; livePausedRef.current = false; onPauseAudioRef.current(); void videoRef.current?.play().catch(() => {}); },
+    pause: () => { playAllowedRef.current = false; livePausedRef.current = true; videoRef.current?.pause(); },
+    setVolume: (value) => { setVolume(Math.max(0, Math.min(1, value))); setMuted(value <= 0); },
+    previous: () => onPreviousVideo(),
+    next: () => { const next = upNextRef.current[0]; if (next) onSelectVideoRef.current(next); },
+    restore: () => onExpandRef.current(),
+  };
 
   function triggerDoubleTapSeek(side: "left" | "right") {
     const delta = side === "left" ? -10 : 10;
@@ -3226,6 +3265,7 @@ function ShakaVideoPlayer({
               if (Number.isFinite(d) && d > 0) setDuration(d);
             }}
             onPlay={() => {
+              if (!playAllowedRef.current) { videoRef.current?.pause(); return; }
               onPauseAudioRef.current();
               ensureYtAudioProcessing();
               setPlaying(true);
@@ -3259,6 +3299,7 @@ function ShakaVideoPlayer({
             onTimeUpdate={(e) => {
               const el = e.currentTarget;
               const t = el.currentTime;
+              youtubeTimeStore.setTime(t, Number.isFinite(el.duration) ? el.duration : liveWindow.end);
               setCurrentTime(t);
               if (el.buffered.length > 0) {
                 setBufferedEnd(el.buffered.end(el.buffered.length - 1));
@@ -3347,7 +3388,7 @@ function ShakaVideoPlayer({
                 aria-label="Đóng trình phát thu nhỏ"
                 onClick={(e) => {
                   e.stopPropagation();
-                  onBackRef.current();
+                  onCloseRef.current();
                 }}
               >
                 <X size={18} />

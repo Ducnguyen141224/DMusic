@@ -87,7 +87,8 @@ import {
 import { AuroraBackdrop } from "./components/AuroraBackdrop";
 import { AudioSpectrum } from "./components/AudioSpectrum";
 import { Artwork } from "./components/Artwork";
-import { playbackTimeStore, usePlaybackTime } from "./playbackTime";
+import { playbackTimeStore, youtubeTimeStore, usePlaybackTime } from "./playbackTime";
+import type { YouTubePlaybackControls, YouTubePlaybackState } from "./youtubePlayback";
 import {
   configureLimiterNode,
   getMusicRoutingMode,
@@ -327,13 +328,17 @@ function PlayerProgressBar({
   disabled,
   trackAccent,
   onSeek,
+  youtube = false,
+  live = false,
 }: {
   fallbackDuration: number;
   disabled: boolean;
   trackAccent: string;
   onSeek: (value: number) => void;
+  youtube?: boolean;
+  live?: boolean;
 }) {
-  const { position, duration } = usePlaybackTime();
+  const { position, duration } = usePlaybackTime(youtube ? youtubeTimeStore : playbackTimeStore);
   const effectiveDuration = Math.max(duration || fallbackDuration, 1);
   return (
     <div className="progress-row">
@@ -357,13 +362,13 @@ function PlayerProgressBar({
           rimIntensity={0.6}
         />
       </div>
-      <span>{time(duration || fallbackDuration)}</span>
+      <span>{live ? "TRỰC TIẾP" : time(duration || fallbackDuration)}</span>
     </div>
   );
 }
 
-function MobileMiniProgress({ fallbackDuration }: { fallbackDuration: number }) {
-  const { position, duration } = usePlaybackTime();
+function MobileMiniProgress({ fallbackDuration, youtube = false }: { fallbackDuration: number; youtube?: boolean }) {
+  const { position, duration } = usePlaybackTime(youtube ? youtubeTimeStore : playbackTimeStore);
   const effectiveDuration = Math.max(duration || fallbackDuration, 1);
   return (
     <div className="mobile-mini-progress" aria-hidden="true">
@@ -504,10 +509,20 @@ export default function App() {
   const [openTrackMenu, setOpenTrackMenu] = useState<string | null>(null);
   const [homeRec, setHomeRec] = useState<HomeRecommendations | null>(null);
   const [homeRecLoading, setHomeRecLoading] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.5.4");
+  const [appVersion, setAppVersion] = useState("0.5.5");
   const [ytMiniActive, setYtMiniActive] = useState(false);
   const [ytWatchOpen, setYtWatchOpen] = useState(false);
   const [ytPauseSignal, setYtPauseSignal] = useState(0);
+  const [ytMounted, setYtMounted] = useState(false);
+  const [playbackSource, setPlaybackSource] = useState<"music" | "youtube">("music");
+  const [ytPlayback, setYtPlayback] = useState<YouTubePlaybackState | null>(null);
+  const ytControls = useRef<YouTubePlaybackControls | null>(null);
+  const ytActive = playbackSource === "youtube" && ytPlayback !== null;
+  useEffect(() => { if (page === "youtube") setYtMounted(true); }, [page]);
+  const receiveYouTubePlayback = useCallback((state: YouTubePlaybackState | null) => {
+    setYtPlayback(state);
+    if (!state) setPlaybackSource("music");
+  }, []);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [updateChecking, setUpdateChecking] = useState(false);
@@ -1001,6 +1016,13 @@ export default function App() {
     standbyAudio.current?.pause();
     if (android) void backend.player("pause").catch(() => {});
   }, []);
+  const activateYouTube = useCallback(() => {
+    pendingPlayback.current++;
+    pauseAudio();
+    setPlaying(false);
+    setPlaybackSource("youtube");
+    setFullPlayer(false);
+  }, [pauseAudio]);
 
   function syncMusicEqGraph(bands: EqBands) {
     const graph = audioGraphRef.current;
@@ -1219,6 +1241,7 @@ export default function App() {
       }
       if (
         e.code === "Space" &&
+        !ytActive &&
         page !== "youtube" &&
         !["INPUT", "TEXTAREA", "BUTTON", "SELECT", "VIDEO"].includes(
           (e.target as HTMLElement).tagName,
@@ -1384,6 +1407,7 @@ export default function App() {
   }
 
   async function playCurrent() {
+    if (ytActive) { ytControls.current?.play(); return; }
     if (android) {
       if (nativeReady.current === current.id) await backend.player("play").catch(e => showNotice(backendMessage(e)));
       else choose(current, queue);
@@ -1418,12 +1442,14 @@ export default function App() {
   }
 
   function togglePlay() {
+    if (ytActive) { ytControls.current?.toggle(); return; }
     if (android) { if (playing) void backend.player("pause").catch(e => showNotice(backendMessage(e))); else void playCurrent(); return; }
     if (playing) pauseAudio();
     else void playCurrent();
   }
 
   function seekTo(value: number) {
+    if (ytActive) { ytControls.current?.seek(value); return; }
     if (android) { void backend.player("seek", { position: value }).catch(e => showNotice(backendMessage(e))); playbackTimeStore.setPosition(value); return; }
     const active = getActiveAudio();
     if (active && current.url && duration) {
@@ -2002,6 +2028,8 @@ export default function App() {
     list?: Track[],
     options?: { radio?: boolean; preserveQueueOrder?: boolean },
   ) {
+    ytControls.current?.pause();
+    setPlaybackSource("music");
     cancelCrossfade();
     preloadedNextRef.current = null;
     preloadingForIdRef.current = null;
@@ -2314,6 +2342,7 @@ export default function App() {
   }
 
   function skip(offset: number) {
+    if (ytActive) { if (offset > 0) ytControls.current?.next(); else ytControls.current?.previous(); return; }
     if (android && nativeReady.current) {
       void backend
         .player(offset > 0 ? "next" : "previous")
@@ -2641,7 +2670,8 @@ export default function App() {
     togglePlay,
     skip,
     toggleFavorite: () => {
-      if (current.id && current.id !== "idle") toggleFavorite(current.id);
+      const id = ytActive ? ytPlayback.id : current.id;
+      if (id && id !== "idle") toggleFavorite(id);
     },
     seekTo,
     playTrackById: (target: string) => {
@@ -2904,25 +2934,26 @@ export default function App() {
     const throttleMs = pinnedWidgets.includes("lyrics") ? 300 : 950;
     const push = (pos: number, dur: number) => {
       if (disposed) return;
+      const media = ytActive ? ytPlayback : current;
       lastSentAt = Date.now();
       void invoke("publish_widget_state", {
         state: {
-          id: current.id,
-          title: current.title,
-          artist: current.artist,
-          image: current.image,
-          playing,
+          id: media.id,
+          title: media.title,
+          artist: media.artist,
+          image: media.image,
+          playing: ytActive ? ytPlayback.playing : playing,
           position: pos,
           duration: dur,
-          liked,
+          liked: ytActive ? favorites.includes(ytPlayback.id) : liked,
           accent: trackAccent,
           quickPicks: widgetQuickPicks,
           queue: widgetQueuePayload,
           eqPreset,
           sleepMinutes,
           sleepRemainingSec,
-          syncedLyrics: lyricsData.result?.syncedLyrics || current.syncedLyrics || "",
-          plainLyrics: lyricsData.result?.plainLyrics || "",
+          syncedLyrics: ytActive ? "" : lyricsData.result?.syncedLyrics || current.syncedLyrics || "",
+          plainLyrics: ytActive ? "" : lyricsData.result?.plainLyrics || "",
           lyricsHint: current.lyricsHint,
           playlists: widgetPlaylistsPayload,
           favoritesCount: favorites.length,
@@ -2931,13 +2962,14 @@ export default function App() {
         },
       }).catch(() => {});
     };
-    const snap = playbackTimeStore.getSnapshot();
-    push(snap.position, duration || snap.duration);
-    const unsub = playbackTimeStore.subscribe(() => {
-      const next = playbackTimeStore.getSnapshot();
+    const sourceTime = ytActive ? youtubeTimeStore : playbackTimeStore;
+    const snap = sourceTime.getSnapshot();
+    push(snap.position, ytActive ? snap.duration : duration || snap.duration);
+    const unsub = sourceTime.subscribe(() => {
+      const next = sourceTime.getSnapshot();
       const now = Date.now();
       if (now - lastSentAt >= throttleMs) {
-        push(next.position, duration || next.duration);
+        push(next.position, ytActive ? next.duration : duration || next.duration);
       }
     });
     return () => {
@@ -2946,6 +2978,8 @@ export default function App() {
     };
   }, [
     systemWidgetPinned,
+    ytActive,
+    ytPlayback,
     pinnedWidgets,
     current,
     playing,
@@ -3074,15 +3108,16 @@ export default function App() {
   }, []);
   useEffect(() => {
     if (android || !("mediaSession" in navigator)) return;
-    navigator.mediaSession.metadata = new MediaMetadata({ title: current.title, artist: current.artist, album: current.album, artwork: current.image ? [{ src: current.image }] : [] });
-    navigator.mediaSession.playbackState = playing ? "playing" : "paused";
+    const media = ytActive ? ytPlayback : current;
+    navigator.mediaSession.metadata = new MediaMetadata({ title: media.title, artist: media.artist, album: ytActive ? "YouTube" : current.album, artwork: media.image ? [{ src: media.image }] : [] });
+    navigator.mediaSession.playbackState = (ytActive ? ytPlayback.playing : playing) ? "playing" : "paused";
     navigator.mediaSession.setActionHandler("play", () => { void playCurrent(); });
-    navigator.mediaSession.setActionHandler("pause", () => pauseAudio());
+    navigator.mediaSession.setActionHandler("pause", () => { if (ytActive) ytControls.current?.pause(); else pauseAudio(); });
     navigator.mediaSession.setActionHandler("previoustrack", () => skip(-1));
     navigator.mediaSession.setActionHandler("nexttrack", () => skip(1));
     navigator.mediaSession.setActionHandler("seekto", e => { if (e.seekTime !== undefined) seekTo(e.seekTime); });
     return () => { for (const action of ["play", "pause", "previoustrack", "nexttrack", "seekto"] as MediaSessionAction[]) navigator.mediaSession.setActionHandler(action, null); };
-  }, [current, playing, queue, shuffle]);
+  }, [current, playing, queue, shuffle, ytActive, ytPlayback]);
 
   const widgetProps = {
     current,
@@ -4382,6 +4417,11 @@ export default function App() {
     </>
   );
 
+  const footerTrack = ytActive ? { ...current, id: ytPlayback.id, title: ytPlayback.title, artist: `YouTube · ${ytPlayback.artist}`, image: ytPlayback.image, duration: ytPlayback.duration } : current;
+  const footerPlaying = ytActive ? ytPlayback.playing : playing;
+  const footerVolume = ytActive ? ytPlayback.volume : volume;
+  const openActivePlayer = () => { if (ytActive) ytControls.current?.restore(); else setFullPlayer(true); };
+  const setActiveVolume = (value: number) => { if (ytActive) ytControls.current?.setVolume(value); else setVolume(value); };
   const showRightPanel = rightOpen && (page !== "youtube" || Boolean(query.trim()));
 
   return (
@@ -4883,17 +4923,19 @@ export default function App() {
                 <ArrowLeft size={16} /> Quay lại
               </button>
             )}
-            {(page === "youtube" || ytMiniActive) && (
-              <div style={page === "youtube" ? undefined : { display: "none" }}>
+            {(page === "youtube" || ytMounted) && (
+              <div style={page === "youtube" && !query.trim() ? undefined : { display: "none" }}>
                 <YouTubeView
-                  activeTab={page === "youtube"}
+                  activeTab={page === "youtube" && !query.trim()}
                   pauseSignal={ytPauseSignal}
                   accent={trackAccent}
-                  onPauseAudio={pauseAudio}
+                  onPauseAudio={activateYouTube}
+                  playbackControlRef={ytControls}
+                  onPlaybackChange={receiveYouTubePlayback}
                   onNotify={showNotice}
                   onScrollToTop={scrollToTop}
                   onRegisterRefresh={registerYtRefresh}
-                  onRestoreTab={() => setPage("youtube")}
+                  onRestoreTab={() => navigate("youtube")}
                   onMiniStateChange={setYtMiniActive}
                   onWatchOpenChange={setYtWatchOpen}
                 />
@@ -5064,33 +5106,33 @@ export default function App() {
         )}
 
         <GlassPanel className="player-glass" blur={12}>
-          <footer className="player">
+          <footer className="player" data-playback-source={ytActive ? "youtube" : "music"} data-youtube-minimized={ytMiniActive}>
             <div className="player-track">
               <button
                 type="button"
                 className="player-art"
-                onClick={() => setFullPlayer(true)}
-                aria-label="Mở màn hình bài hát"
+                onClick={openActivePlayer}
+                aria-label={ytActive ? "Mở lại video YouTube" : "Mở màn hình bài hát"}
               >
-                <Artwork src={current.image} />
+                <Artwork src={footerTrack.image} />
                 <Expand size={18} />
               </button>
               <button
                 type="button"
                 className="player-track-info"
-                onClick={() => setFullPlayer(true)}
+                onClick={openActivePlayer}
               >
-                <strong>{current.title}</strong>
-                <small>{current.artist}</small>
+                <strong>{footerTrack.title}</strong>
+                <small>{footerTrack.artist}</small>
               </button>
               <IconButton
                 label={
-                  liked ? "Bỏ yêu thích bài hiện tại" : "Yêu thích bài hiện tại"
+                  ytActive ? "Xem video YouTube đang phát" : liked ? "Bỏ yêu thích bài hiện tại" : "Yêu thích bài hiện tại"
                 }
-                active={liked}
-                onClick={() => toggleFavorite(current.id)}
+                active={!ytActive && liked}
+                onClick={() => { if (ytActive) openActivePlayer(); else toggleFavorite(current.id); }}
               >
-                <Heart size={18} fill={liked ? "currentColor" : "none"} />
+                {ytActive ? <Tv size={18} /> : <Heart size={18} fill={liked ? "currentColor" : "none"} />}
               </IconButton>
             </div>
 
@@ -5100,24 +5142,25 @@ export default function App() {
                   label={shuffle ? "Tắt phát ngẫu nhiên" : "Phát ngẫu nhiên"}
                   active={shuffle}
                   onClick={toggleShuffleMode}
+                  disabled={ytActive}
                 >
                   <Shuffle size={17} />
                 </IconButton>
                 <IconButton
                   label="Bài trước"
                   onClick={() => skip(-1)}
-                  disabled={!queue.length}
+                  disabled={ytActive ? !ytPlayback.hasPrevious : !queue.length}
                 >
                   <SkipBack size={20} fill="currentColor" />
                 </IconButton>
                 <GlassButton
-                  aria-label={playing ? "Tạm dừng" : "Phát nhạc"}
+                  aria-label={footerPlaying ? "Tạm dừng" : "Phát nhạc"}
                   size="md"
                   material="tinted"
                   className="transport-play bg-[#f3edf0] text-[#1a121b] !px-0 w-10"
                   onClick={togglePlay}
                 >
-                  {playing ? (
+                  {footerPlaying ? (
                     <Pause size={19} fill="currentColor" />
                   ) : (
                     <Play size={19} fill="currentColor" />
@@ -5126,7 +5169,7 @@ export default function App() {
                 <IconButton
                   label="Bài tiếp theo"
                   onClick={() => skip(1)}
-                  disabled={!queue.length}
+                  disabled={ytActive ? !ytPlayback.hasNext : !queue.length}
                 >
                   <SkipForward size={20} fill="currentColor" />
                 </IconButton>
@@ -5140,13 +5183,15 @@ export default function App() {
                   }
                   active={repeatMode !== "off"}
                   onClick={cycleRepeatMode}
+                  disabled={ytActive}
                 >
                   {repeatMode === "one" ? <Repeat1 size={18} /> : <Repeat size={18} />}
                 </IconButton>
               </div>
               <PlayerProgressBar
-                fallbackDuration={current.duration}
-                disabled={!current.url || !duration}
+                fallbackDuration={footerTrack.duration} youtube={ytActive}
+                disabled={ytActive ? !(ytPlayback.duration || ytPlayback.live) : !current.url || !duration}
+                live={ytActive && ytPlayback.live}
                 trackAccent={trackAccent}
                 onSeek={seekTo}
               />
@@ -5286,10 +5331,10 @@ export default function App() {
                 <ListMusic size={18} />
               </IconButton>
               <IconButton
-                label={volume ? "Tắt tiếng" : "Bật tiếng"}
-                onClick={() => setVolume(volume ? 0 : 1)}
+                label={footerVolume ? "Tắt tiếng" : "Bật tiếng"}
+                onClick={() => setActiveVolume(footerVolume ? 0 : 1)}
               >
-                {volume ? <Volume2 size={18} /> : <VolumeX size={18} />}
+                {footerVolume ? <Volume2 size={18} /> : <VolumeX size={18} />}
               </IconButton>
               <div className="glass-volume">
                 <GlassRangeSlider
@@ -5297,8 +5342,8 @@ export default function App() {
                   min={0}
                   max={1}
                   step={0.01}
-                  value={volume}
-                  onChange={setVolume}
+                  value={footerVolume}
+                  onChange={setActiveVolume}
                   showValue={false}
                   size="sm"
                   color="#eef0f6"
@@ -5310,14 +5355,14 @@ export default function App() {
                 />
               </div>
               <IconButton
-                label="Mở màn hình bài hát"
-                onClick={() => setFullPlayer(true)}
+                label={ytActive ? "Mở lại video YouTube" : "Mở màn hình bài hát"}
+                onClick={openActivePlayer}
               >
                 <Maximize2 size={16} />
               </IconButton>
             </div>
 
-            <MobileMiniProgress fallbackDuration={current.duration} />
+            <MobileMiniProgress fallbackDuration={footerTrack.duration} youtube={ytActive} />
 
             <IconButton
               className="mobile-queue"
