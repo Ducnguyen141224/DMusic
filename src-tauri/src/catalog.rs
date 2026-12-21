@@ -578,27 +578,37 @@ impl Catalog {
 
     pub async fn lyrics(
         &self,
+        store: &Store,
         title: &str,
         artist: &str,
         duration: u32,
         vid: Option<&str>,
     ) -> LyricsResult {
-        let clean_title = title
-            .split('|')
-            .next()
-            .unwrap_or(title)
-            .split('(')
-            .next()
-            .unwrap_or(title)
-            .split('[')
-            .next()
-            .unwrap_or(title)
-            .trim()
-            .to_owned();
-        let clean_artist = artist.split(',').next().unwrap_or("").trim().to_owned();
+        let (clean_title, clean_artist) = clean_lyric_query(title, artist);
+        if clean_title.is_empty() {
+            return LyricsResult {
+                synced_lyrics: String::new(),
+                plain_lyrics: String::new(),
+                source: None,
+            };
+        }
+
+        let cache_key = format!(
+            "lyrics:v2:{}:{}",
+            clean_title.to_lowercase(),
+            clean_artist.to_lowercase()
+        );
+        if let Ok(Some((cached_res, true))) = cached::<LyricsResult>(store, &cache_key) {
+            if !cached_res.synced_lyrics.is_empty() || !cached_res.plain_lyrics.is_empty() {
+                return cached_res;
+            }
+        }
+
+        let mut plain_fallback: Option<LyricsResult> = None;
 
         if let Ok(http) = reqwest::Client::builder()
             .timeout(Duration::from_secs(7))
+            .user_agent("DMusic/0.5.0 (https://github.com/Ducnguyen141224/DMusic)")
             .build()
         {
             let mut params = vec![("track_name", clean_title.clone())];
@@ -620,25 +630,43 @@ impl Catalog {
                             .get("syncedLyrics")
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or("")
+                            .trim()
                             .to_owned();
                         let plain = val
                             .get("plainLyrics")
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or("")
+                            .trim()
                             .to_owned();
-                        if !synced.is_empty() || !plain.is_empty() {
-                            return LyricsResult {
+                        if !synced.is_empty() {
+                            let res = LyricsResult {
                                 synced_lyrics: synced,
                                 plain_lyrics: plain,
                                 source: Some("LRCLIB".into()),
                             };
+                            if let Ok(json) = serde_json::to_string(&res) {
+                                let _ = store.cache_put(&cache_key, &json, &[]);
+                            }
+                            return res;
+                        }
+                        if !plain.is_empty() {
+                            plain_fallback = Some(LyricsResult {
+                                synced_lyrics: String::new(),
+                                plain_lyrics: plain,
+                                source: Some("LRCLIB".into()),
+                            });
                         }
                     }
                 }
             }
 
-            let q = format!("{clean_title} {clean_artist}").trim().to_owned();
-            if !q.is_empty() {
+            let search_queries: Vec<String> = if clean_artist.is_empty() {
+                vec![clean_title.clone()]
+            } else {
+                vec![format!("{clean_title} {clean_artist}"), clean_title.clone()]
+            };
+
+            for q in search_queries {
                 if let Ok(resp) = http
                     .get("https://lrclib.net/api/search")
                     .query(&[("q", q)])
@@ -647,23 +675,29 @@ impl Catalog {
                 {
                     if resp.status().is_success() {
                         if let Ok(items) = resp.json::<Vec<serde_json::Value>>().await {
-                            for val in items {
-                                let synced = val
-                                    .get("syncedLyrics")
-                                    .and_then(serde_json::Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned();
-                                let plain = val
-                                    .get("plainLyrics")
-                                    .and_then(serde_json::Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned();
-                                if !synced.is_empty() || !plain.is_empty() {
-                                    return LyricsResult {
+                            if let Some((synced, plain)) = pick_best_lrclib_candidate(
+                                &items,
+                                &clean_title,
+                                &clean_artist,
+                                duration,
+                            ) {
+                                if !synced.is_empty() {
+                                    let res = LyricsResult {
                                         synced_lyrics: synced,
                                         plain_lyrics: plain,
                                         source: Some("LRCLIB".into()),
                                     };
+                                    if let Ok(json) = serde_json::to_string(&res) {
+                                        let _ = store.cache_put(&cache_key, &json, &[]);
+                                    }
+                                    return res;
+                                }
+                                if plain_fallback.is_none() && !plain.is_empty() {
+                                    plain_fallback = Some(LyricsResult {
+                                        synced_lyrics: String::new(),
+                                        plain_lyrics: plain,
+                                        source: Some("LRCLIB".into()),
+                                    });
                                 }
                             }
                         }
@@ -672,16 +706,29 @@ impl Catalog {
             }
         }
 
+        if let Some(res) = plain_fallback {
+            if let Ok(json) = serde_json::to_string(&res) {
+                let _ = store.cache_put(&cache_key, &json, &[]);
+            }
+            return res;
+        }
+
         if let Some(id) = vid {
             let query = self.client.query().lang(Language::Vi).country(Country::Vn);
             if let Ok(details) = self.request(query.music_details(id)).await {
                 if let Some(lyrics_id) = details.lyrics_id {
                     if let Ok(lyr) = self.request(query.music_lyrics(lyrics_id)).await {
-                        return LyricsResult {
+                        let res = LyricsResult {
                             synced_lyrics: String::new(),
                             plain_lyrics: lyr.body,
                             source: Some("YouTube Music".into()),
                         };
+                        if !res.plain_lyrics.is_empty() {
+                            if let Ok(json) = serde_json::to_string(&res) {
+                                let _ = store.cache_put(&cache_key, &json, &[]);
+                            }
+                        }
+                        return res;
                     }
                 }
             }
@@ -692,5 +739,198 @@ impl Catalog {
             plain_lyrics: String::new(),
             source: None,
         }
+    }
+}
+
+fn strip_bracket_noise(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' if paren_depth > 0 => paren_depth -= 1,
+            '[' => bracket_depth += 1,
+            ']' if bracket_depth > 0 => bracket_depth -= 1,
+            _ if paren_depth == 0 && bracket_depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clean_artist_name(raw: &str) -> String {
+    let primary = raw
+        .split([',', '&', '×'])
+        .next()
+        .unwrap_or("")
+        .split(" feat.")
+        .next()
+        .unwrap_or("")
+        .split(" ft.")
+        .next()
+        .unwrap_or("")
+        .trim();
+    let stripped = primary
+        .strip_suffix("- Topic")
+        .or_else(|| primary.strip_suffix("VEVO"))
+        .or_else(|| primary.strip_suffix("Official"))
+        .unwrap_or(primary)
+        .trim();
+    if stripped.eq_ignore_ascii_case("YouTube")
+        || stripped.eq_ignore_ascii_case("Nhạc trên thiết bị")
+    {
+        String::new()
+    } else {
+        stripped.to_owned()
+    }
+}
+
+pub(crate) fn clean_lyric_query(title: &str, artist: &str) -> (String, String) {
+    let before_pipe = title.split('|').next().unwrap_or(title).trim();
+    let mut clean_title = strip_bracket_noise(before_pipe);
+    for marker in [" feat.", " ft.", " FEAT.", " FT.", " Feat.", " Ft."] {
+        if let Some((head, _)) = clean_title.split_once(marker) {
+            clean_title = head.trim().to_owned();
+        }
+    }
+    if clean_title.is_empty() {
+        clean_title = before_pipe.to_owned();
+    }
+    let mut clean_artist = clean_artist_name(artist);
+    if clean_artist.is_empty() {
+        if let Some((left, right)) = clean_title.split_once(" - ") {
+            let l = clean_artist_name(left);
+            let r = right.trim();
+            if !l.is_empty() && !r.is_empty() {
+                clean_artist = l;
+                clean_title = r.to_owned();
+            }
+        }
+    }
+    (
+        clean_title.split_whitespace().collect::<Vec<_>>().join(" "),
+        clean_artist,
+    )
+}
+
+pub(crate) fn pick_best_lrclib_candidate(
+    items: &[serde_json::Value],
+    clean_title: &str,
+    clean_artist: &str,
+    duration: u32,
+) -> Option<(String, String)> {
+    let want_title = clean_title.to_lowercase();
+    let want_artist = clean_artist.to_lowercase();
+    let mut best: Option<(i32, String, String)> = None;
+
+    for val in items {
+        let synced = val
+            .get("syncedLyrics")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let plain = val
+            .get("plainLyrics")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if synced.is_empty() && plain.is_empty() {
+            continue;
+        }
+        let mut score: i32 = if !synced.is_empty() { 1000 } else { 200 };
+        let cand_title = val
+            .get("trackName")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        let cand_artist = val
+            .get("artistName")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        if !want_title.is_empty() {
+            if cand_title == want_title {
+                score += 240;
+            } else if cand_title.contains(&want_title) || want_title.contains(&cand_title) {
+                score += 140;
+            }
+        }
+        if !want_artist.is_empty() && !cand_artist.is_empty() {
+            if cand_artist == want_artist {
+                score += 200;
+            } else if cand_artist.contains(&want_artist) || want_artist.contains(&cand_artist) {
+                score += 120;
+            }
+        }
+        if duration > 0 {
+            if let Some(cand_dur) = val.get("duration").and_then(serde_json::Value::as_f64) {
+                let diff = (cand_dur - duration as f64).abs();
+                if diff <= 3.0 {
+                    score += 300;
+                } else if diff <= 8.0 {
+                    score += 180;
+                } else if diff <= 15.0 {
+                    score += 60;
+                } else if diff > 30.0 {
+                    score -= 250;
+                }
+            }
+        }
+        if best.as_ref().is_none_or(|(best_score, _, _)| score > *best_score) {
+            best = Some((score, synced, plain));
+        }
+    }
+
+    best.map(|(_, synced, plain)| (synced, plain))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_lyric_query_strips_mv_noise_and_splits_artist() {
+        let (t, a) = clean_lyric_query(
+            "Sơn Tùng M-TP - Chúng Ta Của Tương Lai (Official Music Video) | Lyrics",
+            "YouTube",
+        );
+        assert_eq!(t, "Chúng Ta Của Tương Lai");
+        assert_eq!(a, "Sơn Tùng M-TP");
+
+        let (t2, a2) = clean_lyric_query("Nàng Thơ [Official Audio] feat. Hoàng Dũng", "Hoàng Dũng - Topic, Khác");
+        assert_eq!(t2, "Nàng Thơ");
+        assert_eq!(a2, "Hoàng Dũng");
+    }
+
+    #[test]
+    fn pick_best_lrclib_candidate_prefers_synced_and_matching_duration() {
+        let items = vec![
+            serde_json::json!({
+                "trackName": "Nàng Thơ",
+                "artistName": "Hoàng Dũng",
+                "duration": 254.0,
+                "plainLyrics": "Em ngày ấy...",
+                "syncedLyrics": ""
+            }),
+            serde_json::json!({
+                "trackName": "Nàng Thơ",
+                "artistName": "Hoàng Dũng",
+                "duration": 253.0,
+                "plainLyrics": "Em ngày ấy...",
+                "syncedLyrics": "[00:12.00] Em ngày ấy"
+            }),
+            serde_json::json!({
+                "trackName": "Nàng Thơ (Remix)",
+                "artistName": "Hoàng Dũng",
+                "duration": 310.0,
+                "plainLyrics": "",
+                "syncedLyrics": "[00:10.00] Remix"
+            }),
+        ];
+        let picked = pick_best_lrclib_candidate(&items, "Nàng Thơ", "Hoàng Dũng", 254).unwrap();
+        assert_eq!(picked.0, "[00:12.00] Em ngày ấy");
     }
 }

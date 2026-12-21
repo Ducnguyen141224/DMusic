@@ -1,7 +1,16 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "DMusic main window",
-  "windows": ["main", "widget"],
+  "description": "DMusic main and desktop widget windows",
+  "windows": [
+    "main",
+    "widget",
+    "widget-compact",
+    "widget-vinyl",
+    "widget-queue",
+    "widget-sound",
+    "widget-lyrics",
+    "widget-mix"
+  ],
   "permissions": ["core:default"]
 }

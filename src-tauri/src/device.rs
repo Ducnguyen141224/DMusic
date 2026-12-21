@@ -1,4 +1,7 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -8,11 +11,41 @@ use crate::{
     store::Store,
 };
 
-static WIDGET_DESKTOP_MODE: AtomicBool = AtomicBool::new(true);
+pub const WIDGET_SPECS: [(&str, &str, &str, f64, f64); 7] = [
+    ("player", "widget", "DMusic · Trình phát", 436.0, 242.0),
+    ("compact", "widget-compact", "DMusic · Thanh gọn", 412.0, 92.0),
+    ("vinyl", "widget-vinyl", "DMusic · Đĩa nhạc", 224.0, 256.0),
+    ("queue", "widget-queue", "DMusic · Hàng đợi", 336.0, 326.0),
+    ("sound", "widget-sound", "DMusic · Âm thanh & Hẹn giờ", 352.0, 206.0),
+    ("lyrics", "widget-lyrics", "DMusic · Lời bài hát", 436.0, 148.0),
+    ("mix", "widget-mix", "DMusic · Mix & Playlist", 326.0, 224.0),
+];
+
+pub fn widget_spec(kind: &str) -> Option<(&'static str, &'static str, f64, f64)> {
+    WIDGET_SPECS
+        .iter()
+        .find(|(k, ..)| *k == kind)
+        .map(|(_, label, title, w, h)| (*label, *title, *w, *h))
+}
+
+pub fn kind_from_label(label: &str) -> Option<&'static str> {
+    WIDGET_SPECS
+        .iter()
+        .find(|(_, l, ..)| *l == label)
+        .map(|(k, ..)| *k)
+}
+
+#[cfg(target_os = "windows")]
+static WIDGET_HWND_DESKTOP_MODE: OnceLock<Mutex<HashMap<isize, bool>>> = OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn hwnd_modes() -> &'static Mutex<HashMap<isize, bool>> {
+    WIDGET_HWND_DESKTOP_MODE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct DesktopWidgetPrefs {
+struct LegacyDesktopWidgetPref {
     #[serde(default)]
     pinned: bool,
     #[serde(default = "default_true")]
@@ -23,34 +56,111 @@ struct DesktopWidgetPrefs {
     y: Option<i32>,
 }
 
-fn default_true() -> bool {
-    true
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SingleWidgetPref {
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default = "default_true")]
+    desktop_mode: bool,
+    #[serde(default)]
+    locked: bool,
+    #[serde(default)]
+    x: Option<i32>,
+    #[serde(default)]
+    y: Option<i32>,
 }
 
-impl Default for DesktopWidgetPrefs {
+impl Default for SingleWidgetPref {
     fn default() -> Self {
         Self {
             pinned: false,
             desktop_mode: true,
+            locked: false,
             x: None,
             y: None,
         }
     }
 }
 
-fn load_widget_prefs(app: &AppHandle) -> DesktopWidgetPrefs {
-    app.try_state::<Store>()
-        .and_then(|s| s.setting("desktop_widget_prefs").ok().flatten())
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default()
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopWidgetsStore {
+    #[serde(default)]
+    items: HashMap<String, SingleWidgetPref>,
 }
 
-fn save_widget_prefs(app: &AppHandle, prefs: &DesktopWidgetPrefs) {
+fn default_true() -> bool {
+    true
+}
+
+fn load_widgets_store(app: &AppHandle) -> DesktopWidgetsStore {
     if let Some(store) = app.try_state::<Store>() {
-        if let Ok(val) = serde_json::to_value(prefs) {
-            let _ = store.set_setting("desktop_widget_prefs", &val);
+        if let Some(v) = store.setting("desktop_widgets_v2").ok().flatten() {
+            if let Ok(parsed) = serde_json::from_value::<DesktopWidgetsStore>(v) {
+                return parsed;
+            }
+        }
+        // Migrate legacy single-widget prefs into "player" once.
+        if let Some(v) = store.setting("desktop_widget_prefs").ok().flatten() {
+            if let Ok(legacy) = serde_json::from_value::<LegacyDesktopWidgetPref>(v) {
+                let mut migrated = DesktopWidgetsStore::default();
+                migrated.items.insert(
+                    "player".into(),
+                    SingleWidgetPref {
+                        pinned: legacy.pinned,
+                        desktop_mode: legacy.desktop_mode,
+                        locked: false,
+                        x: legacy.x,
+                        y: legacy.y,
+                    },
+                );
+                save_widgets_store(app, &migrated);
+                return migrated;
+            }
         }
     }
+    DesktopWidgetsStore::default()
+}
+
+fn save_widgets_store(app: &AppHandle, prefs: &DesktopWidgetsStore) {
+    if let Some(store) = app.try_state::<Store>() {
+        if let Ok(val) = serde_json::to_value(prefs) {
+            let _ = store.set_setting("desktop_widgets_v2", &val);
+        }
+    }
+}
+
+fn widget_status_payload(app: &AppHandle) -> serde_json::Value {
+    let store = load_widgets_store(app);
+    let mut pinned = Vec::new();
+    let mut locked = serde_json::Map::new();
+    let mut desktop_mode = serde_json::Map::new();
+    for (kind, label, ..) in WIDGET_SPECS {
+        let is_open = app.get_webview_window(label).is_some();
+        if is_open {
+            pinned.push(kind.to_owned());
+        }
+        if let Some(pref) = store.items.get(kind) {
+            locked.insert(kind.to_owned(), serde_json::Value::Bool(pref.locked));
+            desktop_mode.insert(kind.to_owned(), serde_json::Value::Bool(pref.desktop_mode));
+        }
+    }
+    serde_json::json!({
+        "pinned": pinned,
+        "locked": locked,
+        "desktopMode": desktop_mode,
+    })
+}
+
+fn broadcast_widget_status(app: &AppHandle) {
+    let payload = widget_status_payload(app);
+    let any_open = payload
+        .get("pinned")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    let _ = app.emit_to("main", "widgets-pinned-changed", payload);
+    let _ = app.emit_to("main", "widget-pinned-changed", any_open);
 }
 
 #[cfg(target_os = "android")]
@@ -60,20 +170,35 @@ pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     tauri::plugin::Builder::new("device")
         .setup(|app, _api| {
             #[cfg(target_os = "android")]
-            app.manage(Device(_api.register_android_plugin("vn.dmusic.app", "DevicePlugin")?));
+            app.manage(Device(
+                _api.register_android_plugin("vn.dmusic.app", "DevicePlugin")?,
+            ));
             let _ = app;
             Ok(())
-        }).build()
+        })
+        .build()
 }
 
 #[cfg(target_os = "android")]
-pub async fn call(app: &AppHandle, command: &str, payload: serde_json::Value) -> Result<serde_json::Value> {
-    app.state::<Device>().0.run_mobile_plugin_async(command, payload).await.map_err(|e| {
-        let error = e.to_string();
-        if error.contains("auth_denied") { AppError::AuthDenied }
-        else if error.contains("auth_required") { AppError::AuthRequired }
-        else { AppError::MediaUnavailable }
-    })
+pub async fn call(
+    app: &AppHandle,
+    command: &str,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value> {
+    app.state::<Device>()
+        .0
+        .run_mobile_plugin_async(command, payload)
+        .await
+        .map_err(|e| {
+            let error = e.to_string();
+            if error.contains("auth_denied") {
+                AppError::AuthDenied
+            } else if error.contains("auth_required") {
+                AppError::AuthRequired
+            } else {
+                AppError::MediaUnavailable
+            }
+        })
 }
 
 #[tauri::command]
@@ -93,7 +218,12 @@ pub async fn system_insets(app: AppHandle) -> Result<serde_json::Value> {
 pub async fn set_video_fullscreen(app: AppHandle, enabled: bool) -> Result<()> {
     #[cfg(target_os = "android")]
     {
-        call(&app, "setVideoFullscreen", serde_json::json!({ "enabled": enabled })).await?;
+        call(
+            &app,
+            "setVideoFullscreen",
+            serde_json::json!({ "enabled": enabled }),
+        )
+        .await?;
         Ok(())
     }
     #[cfg(not(target_os = "android"))]
@@ -107,12 +237,27 @@ pub async fn set_video_fullscreen(app: AppHandle, enabled: bool) -> Result<()> {
 pub fn widget_pinned(app: AppHandle) -> bool {
     #[cfg(desktop)]
     {
-        app.get_webview_window("widget").is_some()
+        WIDGET_SPECS
+            .iter()
+            .any(|(_, label, ..)| app.get_webview_window(label).is_some())
     }
     #[cfg(not(desktop))]
     {
         let _ = app;
         false
+    }
+}
+
+#[tauri::command]
+pub fn get_pinned_widgets(app: AppHandle) -> serde_json::Value {
+    #[cfg(desktop)]
+    {
+        widget_status_payload(&app)
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        serde_json::json!({ "pinned": [], "locked": {}, "desktopMode": {} })
     }
 }
 
@@ -122,8 +267,15 @@ fn apply_widget_zorder(window: &tauri::WebviewWindow, desktop_mode: bool) {
         SetWindowPos, HWND_BOTTOM, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     };
     let Ok(handle) = window.hwnd() else { return };
+    if let Ok(mut modes) = hwnd_modes().lock() {
+        modes.insert(handle.0 as isize, desktop_mode);
+    }
     unsafe {
-        let after = if desktop_mode { HWND_BOTTOM } else { HWND_TOPMOST };
+        let after = if desktop_mode {
+            HWND_BOTTOM
+        } else {
+            HWND_TOPMOST
+        };
         SetWindowPos(
             handle.0,
             after,
@@ -139,6 +291,7 @@ fn apply_widget_zorder(window: &tauri::WebviewWindow, desktop_mode: bool) {
 #[cfg(desktop)]
 fn resolve_widget_position(
     app: &AppHandle,
+    kind: &str,
     saved_x: Option<i32>,
     saved_y: Option<i32>,
     width: i32,
@@ -164,131 +317,362 @@ fn resolve_widget_position(
         .flatten()
         .or_else(|| monitors.into_iter().next())?;
     let wa = primary.work_area();
-    let x = wa.position.x + wa.size.width as i32 - width - 24;
-    let y = wa.position.y + wa.size.height as i32 - height - 24;
+    let idx = WIDGET_SPECS
+        .iter()
+        .position(|(k, ..)| *k == kind)
+        .unwrap_or(0) as i32;
+    let offset_x = (idx % 3) * 32;
+    let offset_y = (idx % 3) * 36;
+    let x = wa.position.x + wa.size.width as i32 - width - 24 - offset_x;
+    let y = wa.position.y + wa.size.height as i32 - height - 24 - offset_y;
     Some((x.max(wa.position.x), y.max(wa.position.y)))
 }
 
+#[cfg(desktop)]
+fn spawn_or_show_widget(
+    app: &AppHandle,
+    kind: &str,
+    override_pos: Option<(i32, i32)>,
+) -> Result<bool> {
+    let Some((label, title, w_logical, h_logical)) = widget_spec(kind) else {
+        return Err(AppError::InvalidInput);
+    };
+    let mut store = load_widgets_store(app);
+    let mut pref = store.items.get(kind).cloned().unwrap_or_default();
+    if let Some((ox, oy)) = override_pos {
+        pref.x = Some(ox);
+        pref.y = Some(oy);
+    }
+
+    if let Some(window) = app.get_webview_window(label) {
+        if let Some((ox, oy)) = override_pos {
+            let _ = window.set_position(tauri::PhysicalPosition::new(ox, oy));
+        }
+        window.show().map_err(|_| AppError::MediaUnavailable)?;
+        let _ = window.set_always_on_top(!pref.desktop_mode);
+        let _ = window.set_ignore_cursor_events(pref.locked);
+        #[cfg(target_os = "windows")]
+        apply_widget_zorder(&window, pref.desktop_mode);
+    } else {
+        let builder = tauri::WebviewWindowBuilder::new(
+            app,
+            label,
+            tauri::WebviewUrl::App(format!("index.html?widget={kind}").into()),
+        )
+        .title(title)
+        .inner_size(w_logical, h_logical)
+        .decorations(false)
+        .always_on_top(!pref.desktop_mode)
+        .skip_taskbar(true)
+        .resizable(false)
+        .transparent(true)
+        .shadow(false)
+        .focused(false)
+        .theme(Some(tauri::Theme::Dark))
+        .background_color(tauri::window::Color(0, 0, 0, 0));
+        // WebView2 windows sharing a profile must use identical environment options.
+        #[cfg(target_os = "windows")]
+        let builder = builder.additional_browser_args("--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows");
+        #[cfg(all(debug_assertions, target_os = "windows"))]
+        let builder = if let Some(dir) = std::env::var_os("DMUSIC_TEST_DATA_DIR") {
+            builder.data_directory(std::path::PathBuf::from(dir).join("webview"))
+        } else {
+            builder
+        };
+        let widget = builder.build().map_err(|e| {
+            eprintln!("Could not create widget window ({kind}): {e}");
+            AppError::MediaUnavailable
+        })?;
+        let scale = widget.scale_factor().unwrap_or(1.0);
+        if let Some((x, y)) = resolve_widget_position(
+            app,
+            kind,
+            pref.x,
+            pref.y,
+            (w_logical * scale).round() as i32,
+            (h_logical * scale).round() as i32,
+        ) {
+            let _ = widget.set_position(tauri::PhysicalPosition::new(x, y));
+        }
+        let _ = widget.set_ignore_cursor_events(pref.locked);
+        #[cfg(target_os = "windows")]
+        {
+            let styled = widget.clone();
+            let dm = pref.desktop_mode;
+            widget
+                .run_on_main_thread(move || {
+                    if let Ok(handle) = styled.hwnd() {
+                        // Subclass installation must run on the window's UI thread.
+                        unsafe {
+                            windows_sys::Win32::UI::Shell::SetWindowSubclass(
+                                handle.0,
+                                Some(widget_frame_proc),
+                                1,
+                                0,
+                            );
+                        }
+                    }
+                    shape_widget(&styled);
+                    apply_widget_zorder(&styled, dm);
+                })
+                .map_err(|_| AppError::MediaUnavailable)?;
+        }
+        let event_win = widget.clone();
+        let event_app = app.clone();
+        let kind_owned = kind.to_owned();
+        widget.on_window_event(move |event| match event {
+            #[cfg(target_os = "windows")]
+            tauri::WindowEvent::Resized(_)
+            | tauri::WindowEvent::ScaleFactorChanged { .. }
+            | tauri::WindowEvent::ThemeChanged(_) => {
+                shape_widget(&event_win);
+            }
+            #[cfg(target_os = "windows")]
+            tauri::WindowEvent::Focused(_) => {
+                shape_widget(&event_win);
+                let dm = load_widgets_store(&event_app)
+                    .items
+                    .get(&kind_owned)
+                    .map(|p| p.desktop_mode)
+                    .unwrap_or(true);
+                apply_widget_zorder(&event_win, dm);
+            }
+            tauri::WindowEvent::Moved(pos) => {
+                let mut s = load_widgets_store(&event_app);
+                let entry = s.items.entry(kind_owned.clone()).or_default();
+                entry.x = Some(pos.x);
+                entry.y = Some(pos.y);
+                save_widgets_store(&event_app, &s);
+            }
+            tauri::WindowEvent::Destroyed => {
+                let mut s = load_widgets_store(&event_app);
+                if let Some(entry) = s.items.get_mut(&kind_owned) {
+                    entry.pinned = false;
+                }
+                save_widgets_store(&event_app, &s);
+                broadcast_widget_status(&event_app);
+            }
+            _ => {}
+        });
+    }
+
+    pref.pinned = true;
+    store.items.insert(kind.to_owned(), pref);
+    save_widgets_store(app, &store);
+    emit_state_to_label(app, label);
+    broadcast_widget_status(app);
+    Ok(true)
+}
+
 #[tauri::command]
-pub async fn pin_system_widget(app: AppHandle) -> Result<bool> {
+pub async fn pin_system_widget(app: AppHandle, kind: Option<String>) -> Result<bool> {
+    let target_kind = kind.unwrap_or_else(|| "player".into());
     #[cfg(target_os = "android")]
     {
-        return Ok(call(&app, "pinWidget", serde_json::json!({}))
-            .await?
-            .get("supported")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false));
+        return Ok(call(
+            &app,
+            "pinWidget",
+            serde_json::json!({ "kind": target_kind }),
+        )
+        .await?
+        .get("supported")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false));
     }
     #[cfg(desktop)]
     {
-        let mut prefs = load_widget_prefs(&app);
-        WIDGET_DESKTOP_MODE.store(prefs.desktop_mode, Ordering::Relaxed);
-        if let Some(window) = app.get_webview_window("widget") {
-            window.show().map_err(|_| AppError::MediaUnavailable)?;
-            #[cfg(target_os = "windows")]
-            apply_widget_zorder(&window, prefs.desktop_mode);
-        } else {
-            let w_logical = 436.0;
-            let h_logical = 238.0;
-            let builder = tauri::WebviewWindowBuilder::new(
-                &app,
-                "widget",
-                tauri::WebviewUrl::App("index.html?widget=1".into()),
-            )
-            .title("DMusic Widget")
-            .inner_size(w_logical, h_logical)
-            .decorations(false)
-            .always_on_top(!prefs.desktop_mode)
-            .skip_taskbar(true)
-            .resizable(false)
-            .transparent(true)
-            .shadow(false)
-            .focused(false)
-            .theme(Some(tauri::Theme::Dark))
-            .background_color(tauri::window::Color(0, 0, 0, 0));
-            // WebView2 windows sharing a profile must use identical environment options.
-            #[cfg(target_os = "windows")]
-            let builder = builder.additional_browser_args("--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows");
-            #[cfg(all(debug_assertions, target_os = "windows"))]
-            let builder = if let Some(dir) = std::env::var_os("DMUSIC_TEST_DATA_DIR") {
-                builder.data_directory(std::path::PathBuf::from(dir).join("webview"))
-            } else {
-                builder
-            };
-            let widget = builder.build().map_err(|e| {
-                eprintln!("Could not create widget window: {e}");
-                AppError::MediaUnavailable
-            })?;
-            let scale = widget.scale_factor().unwrap_or(1.0);
-            if let Some((x, y)) = resolve_widget_position(
-                &app,
-                prefs.x,
-                prefs.y,
-                (w_logical * scale).round() as i32,
-                (h_logical * scale).round() as i32,
-            ) {
-                let _ = widget.set_position(tauri::PhysicalPosition::new(x, y));
-            }
-            #[cfg(target_os = "windows")]
-            {
-                let styled = widget.clone();
-                let dm = prefs.desktop_mode;
-                widget
-                    .run_on_main_thread(move || {
-                        if let Ok(handle) = styled.hwnd() {
-                            // Subclass installation must run on the window's UI thread.
-                            unsafe {
-                                windows_sys::Win32::UI::Shell::SetWindowSubclass(
-                                    handle.0,
-                                    Some(widget_frame_proc),
-                                    1,
-                                    0,
-                                );
-                            }
-                        }
-                        shape_widget(&styled);
-                        apply_widget_zorder(&styled, dm);
-                    })
-                    .map_err(|_| AppError::MediaUnavailable)?;
-            }
-            let event_win = widget.clone();
-            let event_app = app.clone();
-            widget.on_window_event(move |event| match event {
-                #[cfg(target_os = "windows")]
-                tauri::WindowEvent::Resized(_)
-                | tauri::WindowEvent::ScaleFactorChanged { .. }
-                | tauri::WindowEvent::ThemeChanged(_) => {
-                    shape_widget(&event_win);
-                }
-                #[cfg(target_os = "windows")]
-                tauri::WindowEvent::Focused(_) => {
-                    shape_widget(&event_win);
-                    apply_widget_zorder(&event_win, WIDGET_DESKTOP_MODE.load(Ordering::Relaxed));
-                }
-                tauri::WindowEvent::Moved(pos) => {
-                    let mut p = load_widget_prefs(&event_app);
-                    p.x = Some(pos.x);
-                    p.y = Some(pos.y);
-                    save_widget_prefs(&event_app, &p);
-                }
-                tauri::WindowEvent::Destroyed => {
-                    let mut p = load_widget_prefs(&event_app);
-                    p.pinned = false;
-                    save_widget_prefs(&event_app, &p);
-                    let _ = event_app.emit_to("main", "widget-pinned-changed", false);
-                }
-                _ => {}
-            });
-        }
-        prefs.pinned = true;
-        save_widget_prefs(&app, &prefs);
-        let _ = app.emit_to("main", "widget-pinned-changed", true);
-        Ok(true)
+        spawn_or_show_widget(&app, &target_kind, None)
     }
     #[cfg(not(any(desktop, target_os = "android")))]
     {
+        let _ = (app, target_kind);
         Ok(false)
     }
+}
+
+#[tauri::command]
+pub fn unpin_system_widget(app: AppHandle, kind: String) -> Result<()> {
+    let Some((label, ..)) = widget_spec(&kind) else {
+        return Err(AppError::InvalidInput);
+    };
+    #[cfg(desktop)]
+    {
+        let mut store = load_widgets_store(&app);
+        if let Some(entry) = store.items.get_mut(&kind) {
+            entry.pinned = false;
+        }
+        save_widgets_store(&app, &store);
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.close();
+        }
+        broadcast_widget_status(&app);
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, label);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_widget_locked(app: AppHandle, kind: Option<String>, locked: bool) -> Result<()> {
+    #[cfg(desktop)]
+    {
+        let mut store = load_widgets_store(&app);
+        let targets: Vec<(&str, &str)> = if let Some(ref k) = kind {
+            let Some((label, ..)) = widget_spec(k) else {
+                return Err(AppError::InvalidInput);
+            };
+            vec![(k.as_str(), label)]
+        } else {
+            WIDGET_SPECS
+                .iter()
+                .map(|(k, label, ..)| (*k, *label))
+                .collect()
+        };
+        for (k, label) in targets {
+            if kind.is_some() || store.items.contains_key(k) {
+                let entry = store.items.entry(k.to_owned()).or_default();
+                entry.locked = locked;
+            }
+            if let Some(win) = app.get_webview_window(label) {
+                let _ = win.set_ignore_cursor_events(locked);
+            }
+        }
+        save_widgets_store(&app, &store);
+        for (_, label, ..) in WIDGET_SPECS {
+            if app.get_webview_window(label).is_some() {
+                emit_state_to_label(&app, label);
+            }
+        }
+        broadcast_widget_status(&app);
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, kind, locked);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn apply_widget_pack(app: AppHandle, pack: String) -> Result<Vec<String>> {
+    #[cfg(desktop)]
+    {
+        if !matches!(pack.as_str(), "chill" | "minimal" | "full" | "clear") {
+            return Err(AppError::InvalidInput);
+        }
+        // Close existing widgets first for a crisp non-overlapping arrangement.
+        let mut store = load_widgets_store(&app);
+        for (kind, label, ..) in WIDGET_SPECS {
+            if let Some(entry) = store.items.get_mut(kind) {
+                entry.pinned = false;
+            }
+            if let Some(win) = app.get_webview_window(label) {
+                let _ = win.close();
+            }
+        }
+        save_widgets_store(&app, &store);
+
+        if pack == "clear" {
+            broadcast_widget_status(&app);
+            return Ok(Vec::new());
+        }
+
+        let Some(primary) = app
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| app.available_monitors().ok()?.into_iter().next())
+        else {
+            return Err(AppError::MediaUnavailable);
+        };
+        let scale = primary.scale_factor();
+        let wa = primary.work_area();
+        let right = wa.position.x + wa.size.width as i32;
+        let bottom = wa.position.y + wa.size.height as i32;
+        let margin = (22.0 * scale).round() as i32;
+        let gap = (14.0 * scale).round() as i32;
+
+        let px = |logical: f64| (logical * scale).round() as i32;
+
+        let layout: Vec<(&str, i32, i32)> = match pack.as_str() {
+            "chill" => {
+                // Player bottom-right; Lyrics above Player; Vinyl to the left of Player.
+                let (_, _, pw, ph) = widget_spec("player").unwrap();
+                let (_, _, _lw, lh) = widget_spec("lyrics").unwrap();
+                let (_, _, vw, vh) = widget_spec("vinyl").unwrap();
+                let player_x = right - margin - px(pw);
+                let player_y = bottom - margin - px(ph);
+                let lyrics_x = player_x;
+                let lyrics_y = player_y - gap - px(lh);
+                let vinyl_x = player_x - gap - px(vw);
+                let vinyl_y = bottom - margin - px(vh);
+                vec![
+                    ("vinyl", vinyl_x.max(wa.position.x), vinyl_y.max(wa.position.y)),
+                    ("player", player_x.max(wa.position.x), player_y.max(wa.position.y)),
+                    ("lyrics", lyrics_x.max(wa.position.x), lyrics_y.max(wa.position.y)),
+                ]
+            }
+            "minimal" => {
+                let (_, _, cw, ch) = widget_spec("compact").unwrap();
+                let (_, _, lw, lh) = widget_spec("lyrics").unwrap();
+                let cx = right - margin - px(cw);
+                let cy = bottom - margin - px(ch);
+                let lx = right - margin - px(lw);
+                let ly = cy - gap - px(lh);
+                vec![
+                    ("compact", cx.max(wa.position.x), cy.max(wa.position.y)),
+                    ("lyrics", lx.max(wa.position.x), ly.max(wa.position.y)),
+                ]
+            }
+            "full" => {
+                let (_, _, pw, ph) = widget_spec("player").unwrap();
+                let (_, _, sw, sh) = widget_spec("sound").unwrap();
+                let (_, _, qw, qh) = widget_spec("queue").unwrap();
+                let player_x = right - margin - px(pw);
+                let player_y = bottom - margin - px(ph);
+                let queue_x = right - margin - px(qw);
+                let queue_y = player_y - gap - px(qh);
+                let sound_x = player_x - gap - px(sw);
+                let sound_y = bottom - margin - px(sh);
+                vec![
+                    ("player", player_x.max(wa.position.x), player_y.max(wa.position.y)),
+                    ("queue", queue_x.max(wa.position.x), queue_y.max(wa.position.y)),
+                    ("sound", sound_x.max(wa.position.x), sound_y.max(wa.position.y)),
+                ]
+            }
+            _ => Vec::new(),
+        };
+
+        let mut active = Vec::new();
+        for (kind, x, y) in layout {
+            if spawn_or_show_widget(&app, kind, Some((x, y)))? {
+                active.push(kind.to_owned());
+            }
+        }
+        Ok(active)
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, pack);
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+pub async fn sync_android_widget_config(
+    app: AppHandle,
+    config: serde_json::Value,
+) -> Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = call(&app, "syncWidgetConfig", config).await?;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, config);
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -313,7 +697,12 @@ unsafe extern "system" fn widget_frame_proc(
             WM_NCPAINT => 0,
             WM_NCACTIVATE => 1,
             WM_WINDOWPOSCHANGING => {
-                if WIDGET_DESKTOP_MODE.load(Ordering::Relaxed) && lparam != 0 {
+                let desktop_mode = hwnd_modes()
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&(hwnd as isize)).copied())
+                    .unwrap_or(true);
+                if desktop_mode && lparam != 0 {
                     let wp = lparam as *mut WINDOWPOS;
                     if ((*wp).flags & SWP_NOZORDER) == 0 {
                         (*wp).hwndInsertAfter = HWND_BOTTOM;
@@ -323,6 +712,9 @@ unsafe extern "system" fn widget_frame_proc(
             }
             WM_PRINT => DefSubclassProc(hwnd, message, wparam, lparam & !(PRF_NONCLIENT as isize)),
             WM_NCDESTROY => {
+                if let Ok(mut modes) = hwnd_modes().lock() {
+                    modes.remove(&(hwnd as isize));
+                }
                 RemoveWindowSubclass(hwnd, Some(widget_frame_proc), id);
                 DefSubclassProc(hwnd, message, wparam, lparam)
             }
@@ -422,8 +814,15 @@ pub fn setup_desktop(app: &AppHandle) -> tauri::Result<()> {
     };
     let open = MenuItem::with_id(app, "open", "Mở DMusic", true, None::<&str>)?;
     let widget = MenuItem::with_id(app, "widget", "Ghim widget ra Desktop", true, None::<&str>)?;
+    let unlock = MenuItem::with_id(
+        app,
+        "unlock_widgets",
+        "Mở khóa tất cả Widget",
+        true,
+        None::<&str>,
+    )?;
     let quit = MenuItem::with_id(app, "quit", "Thoát DMusic", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &widget, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &widget, &unlock, &quit])?;
     let mut tray = TrayIconBuilder::new()
         .tooltip("DMusic • Nhạc vẫn phát khi đóng cửa sổ")
         .menu(&menu)
@@ -438,8 +837,11 @@ pub fn setup_desktop(app: &AppHandle) -> tauri::Result<()> {
             "widget" => {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let _ = pin_system_widget(app).await;
+                    let _ = pin_system_widget(app, Some("player".into())).await;
                 });
+            }
+            "unlock_widgets" => {
+                let _ = set_widget_locked(app.clone(), None, false);
             }
             "quit" => app.exit(0),
             _ => (),
@@ -449,13 +851,19 @@ pub fn setup_desktop(app: &AppHandle) -> tauri::Result<()> {
     }
     tray.build(app)?;
 
-    let prefs = load_widget_prefs(app);
-    WIDGET_DESKTOP_MODE.store(prefs.desktop_mode, Ordering::Relaxed);
-    if prefs.pinned {
+    let store = load_widgets_store(app);
+    let to_restore: Vec<String> = WIDGET_SPECS
+        .iter()
+        .filter(|(kind, ..)| store.items.get(*kind).is_some_and(|p| p.pinned))
+        .map(|(kind, ..)| (*kind).to_owned())
+        .collect();
+    if !to_restore.is_empty() {
         let app_handle = app.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-            let _ = pin_system_widget(app_handle).await;
+            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+            for kind in to_restore {
+                let _ = spawn_or_show_widget(&app_handle, &kind, None);
+            }
         });
     }
     Ok(())
@@ -464,49 +872,58 @@ pub fn setup_desktop(app: &AppHandle) -> tauri::Result<()> {
 #[derive(Default)]
 pub struct WidgetState(pub std::sync::Mutex<serde_json::Value>);
 
+fn merged_state_for_label(app: &AppHandle, label: &str) -> serde_json::Value {
+    let kind = kind_from_label(label).unwrap_or("player");
+    let store = load_widgets_store(app);
+    let pref = store.items.get(kind).cloned().unwrap_or_default();
+    let mut value = app
+        .state::<WidgetState>()
+        .0
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_else(|_| serde_json::json!({}));
+    if !value.is_object() {
+        value = serde_json::json!({});
+    }
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("desktopMode".into(), pref.desktop_mode.into());
+        obj.insert("locked".into(), pref.locked.into());
+    }
+    value
+}
+
+fn emit_state_to_label(app: &AppHandle, label: &str) {
+    let payload = merged_state_for_label(app, label);
+    let _ = app.emit_to(label, "player-state", payload);
+}
+
 #[tauri::command]
 pub fn publish_widget_state(
     app: AppHandle,
     window: tauri::WebviewWindow,
     state: serde_json::Value,
 ) -> Result<()> {
-    if window.label() != "main" || state.to_string().len() > 16384 {
+    if window.label() != "main" || state.to_string().len() > 65536 {
         return Err(AppError::InvalidInput);
-    }
-    let mut merged = state;
-    if let Some(obj) = merged.as_object_mut() {
-        obj.insert(
-            "desktopMode".into(),
-            WIDGET_DESKTOP_MODE.load(Ordering::Relaxed).into(),
-        );
     }
     *app.state::<WidgetState>()
         .0
         .lock()
-        .map_err(|_| AppError::Storage)? = merged.clone();
-    let _ = app.emit_to("widget", "player-state", merged);
+        .map_err(|_| AppError::Storage)? = state;
+    for (_, label, ..) in WIDGET_SPECS {
+        if app.get_webview_window(label).is_some() {
+            emit_state_to_label(&app, label);
+        }
+    }
     Ok(())
 }
 
 #[tauri::command]
-pub fn widget_state(app: AppHandle) -> Result<serde_json::Value> {
-    let mut value = app
-        .state::<WidgetState>()
-        .0
-        .lock()
-        .map_err(|_| AppError::Storage)?
-        .clone();
-    if let Some(obj) = value.as_object_mut() {
-        obj.insert(
-            "desktopMode".into(),
-            WIDGET_DESKTOP_MODE.load(Ordering::Relaxed).into(),
-        );
-    } else {
-        value = serde_json::json!({
-            "desktopMode": WIDGET_DESKTOP_MODE.load(Ordering::Relaxed)
-        });
+pub fn widget_state(app: AppHandle, window: tauri::WebviewWindow) -> Result<serde_json::Value> {
+    if window.label() != "main" && kind_from_label(window.label()).is_none() {
+        return Err(AppError::InvalidInput);
     }
-    Ok(value)
+    Ok(merged_state_for_label(&app, window.label()))
 }
 
 #[tauri::command]
@@ -515,13 +932,23 @@ pub fn widget_action(
     window: tauri::WebviewWindow,
     action: String,
 ) -> Result<()> {
-    if window.label() != "widget" {
+    let Some(kind) = kind_from_label(window.label()) else {
         return Err(AppError::InvalidInput);
-    }
+    };
     match action.as_str() {
-        "toggle" | "previous" | "next" | "favorite" => app
+        "toggle" | "previous" | "next" | "favorite" | "play_mix" | "play_favorites" => app
             .emit_to("main", "player-action", action)
             .map_err(|_| AppError::MediaUnavailable),
+        "open_lyrics" => {
+            #[cfg(desktop)]
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+            }
+            app.emit_to("main", "player-action", "open_lyrics")
+                .map_err(|_| AppError::MediaUnavailable)
+        }
         "drag" => {
             #[cfg(desktop)]
             {
@@ -535,33 +962,44 @@ pub fn widget_action(
             }
         }
         "toggle_pin" => {
-            let next_desktop_mode = !WIDGET_DESKTOP_MODE.load(Ordering::Relaxed);
-            WIDGET_DESKTOP_MODE.store(next_desktop_mode, Ordering::Relaxed);
-            let mut prefs = load_widget_prefs(&app);
-            prefs.desktop_mode = next_desktop_mode;
-            save_widget_prefs(&app, &prefs);
+            let mut store = load_widgets_store(&app);
+            let entry = store.items.entry(kind.to_owned()).or_default();
+            entry.desktop_mode = !entry.desktop_mode;
+            let next_desktop_mode = entry.desktop_mode;
+            save_widgets_store(&app, &store);
             #[cfg(desktop)]
             {
                 let _ = window.set_always_on_top(!next_desktop_mode);
             }
             #[cfg(target_os = "windows")]
             apply_widget_zorder(&window, next_desktop_mode);
-            if let Ok(mut state) = app.state::<WidgetState>().0.lock() {
-                if let Some(obj) = state.as_object_mut() {
-                    obj.insert("desktopMode".into(), next_desktop_mode.into());
-                } else {
-                    *state = serde_json::json!({ "desktopMode": next_desktop_mode });
-                }
-                let _ = app.emit_to("widget", "player-state", state.clone());
+            emit_state_to_label(&app, window.label());
+            broadcast_widget_status(&app);
+            Ok(())
+        }
+        "toggle_lock" => {
+            let mut store = load_widgets_store(&app);
+            let entry = store.items.entry(kind.to_owned()).or_default();
+            entry.locked = !entry.locked;
+            let next_locked = entry.locked;
+            save_widgets_store(&app, &store);
+            #[cfg(desktop)]
+            {
+                let _ = window.set_ignore_cursor_events(next_locked);
             }
+            emit_state_to_label(&app, window.label());
+            broadcast_widget_status(&app);
             Ok(())
         }
         "close" => {
-            let mut prefs = load_widget_prefs(&app);
-            prefs.pinned = false;
-            save_widget_prefs(&app, &prefs);
-            let _ = app.emit_to("main", "widget-pinned-changed", false);
-            window.close().map_err(|_| AppError::MediaUnavailable)
+            let mut store = load_widgets_store(&app);
+            if let Some(entry) = store.items.get_mut(kind) {
+                entry.pinned = false;
+            }
+            save_widgets_store(&app, &store);
+            let res = window.close().map_err(|_| AppError::MediaUnavailable);
+            broadcast_widget_status(&app);
+            res
         }
         "open" => {
             #[cfg(desktop)]
@@ -577,12 +1015,12 @@ pub fn widget_action(
 }
 
 #[tauri::command]
-pub fn widget_seek(
-    app: AppHandle,
-    window: tauri::WebviewWindow,
-    position: f64,
-) -> Result<()> {
-    if window.label() != "widget" || !position.is_finite() || position < 0.0 || position > 86_400.0 {
+pub fn widget_seek(app: AppHandle, window: tauri::WebviewWindow, position: f64) -> Result<()> {
+    if kind_from_label(window.label()).is_none()
+        || !position.is_finite()
+        || position < 0.0
+        || position > 86_400.0
+    {
         return Err(AppError::InvalidInput);
     }
     app.emit_to("main", "player-seek", position)
@@ -595,10 +1033,67 @@ pub fn widget_play_track(
     window: tauri::WebviewWindow,
     id: String,
 ) -> Result<()> {
-    if window.label() != "widget" || id.is_empty() || id.len() > 256 {
+    if kind_from_label(window.label()).is_none() || id.is_empty() || id.len() > 256 {
         return Err(AppError::InvalidInput);
     }
     app.emit_to("main", "player-play-track", id)
+        .map_err(|_| AppError::MediaUnavailable)
+}
+
+#[tauri::command]
+pub fn widget_remove_track(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    id: String,
+    index: usize,
+) -> Result<()> {
+    if kind_from_label(window.label()).is_none() || id.is_empty() || id.len() > 256 {
+        return Err(AppError::InvalidInput);
+    }
+    app.emit_to(
+        "main",
+        "player-remove-track",
+        serde_json::json!({ "id": id, "index": index }),
+    )
+    .map_err(|_| AppError::MediaUnavailable)
+}
+
+#[tauri::command]
+pub fn widget_set_eq(app: AppHandle, window: tauri::WebviewWindow, preset: String) -> Result<()> {
+    if kind_from_label(window.label()).is_none()
+        || !matches!(preset.as_str(), "original" | "bass" | "vocal" | "night")
+    {
+        return Err(AppError::InvalidInput);
+    }
+    app.emit_to("main", "player-set-eq", preset)
+        .map_err(|_| AppError::MediaUnavailable)
+}
+
+#[tauri::command]
+pub fn widget_set_sleep(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    minutes: Option<u32>,
+) -> Result<()> {
+    if kind_from_label(window.label()).is_none()
+        || minutes.is_some_and(|m| !matches!(m, 15 | 30 | 60))
+    {
+        return Err(AppError::InvalidInput);
+    }
+    app.emit_to("main", "player-set-sleep", minutes)
+        .map_err(|_| AppError::MediaUnavailable)
+}
+
+#[tauri::command]
+pub fn widget_play_playlist(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    id: String,
+) -> Result<()> {
+    if kind_from_label(window.label()).is_none() || id.is_empty() || id.len() > 128 {
+        return Err(AppError::InvalidInput);
+    }
+    app.emit_to("main", "player-play-playlist", id)
         .map_err(|_| AppError::MediaUnavailable)
 }
 

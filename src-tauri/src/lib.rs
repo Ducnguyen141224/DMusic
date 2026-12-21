@@ -172,13 +172,14 @@ fn record_play_event(
 #[tauri::command]
 async fn get_lyrics(
     catalog: State<'_, Catalog>,
+    store: State<'_, Store>,
     title: String,
     artist: String,
     duration: u32,
     id: String,
 ) -> Result<LyricsResult> {
     let vid = video_id(&id);
-    Ok(catalog.lyrics(&title, &artist, duration, vid).await)
+    Ok(catalog.lyrics(&store, &title, &artist, duration, vid).await)
 }
 
 #[tauri::command]
@@ -660,12 +661,21 @@ pub fn run() {
             device::system_insets,
             device::set_video_fullscreen,
             device::pin_system_widget,
+            device::unpin_system_widget,
+            device::get_pinned_widgets,
+            device::set_widget_locked,
+            device::apply_widget_pack,
+            device::sync_android_widget_config,
             device::widget_pinned,
             device::publish_widget_state,
             device::widget_state,
             device::widget_action,
             device::widget_seek,
             device::widget_play_track,
+            device::widget_remove_track,
+            device::widget_set_eq,
+            device::widget_set_sleep,
+            device::widget_play_playlist,
             device::native_player,
             device::open_youtube_player,
             device::start_native_playback,

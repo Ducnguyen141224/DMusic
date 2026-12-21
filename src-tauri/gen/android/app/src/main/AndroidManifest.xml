@@ -38,9 +38,29 @@
         <service android:name=".PlaybackService" android:foregroundServiceType="mediaPlayback" android:exported="true">
             <intent-filter><action android:name="androidx.media3.session.MediaSessionService" /></intent-filter>
         </service>
-        <receiver android:name=".DMusicWidget" android:exported="true" android:label="DMusic">
+        <receiver android:name=".DMusicWidget" android:exported="true" android:label="DMusic · Trình phát 4×2">
             <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/music_widget_info" />
+        </receiver>
+        <receiver android:name=".DMusicCompactWidget" android:exported="true" android:label="DMusic · Thanh gọn 4×1">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/music_widget_compact_info" />
+        </receiver>
+        <receiver android:name=".DMusicVinylWidget" android:exported="true" android:label="DMusic · Đĩa nhạc 2×2">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/music_widget_vinyl_info" />
+        </receiver>
+        <receiver android:name=".DMusicQueueWidget" android:exported="true" android:label="DMusic · Hàng đợi 4×3">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/music_widget_queue_info" />
+        </receiver>
+        <receiver android:name=".DMusicSoundWidget" android:exported="true" android:label="DMusic · Âm thanh &amp; Hẹn giờ">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/music_widget_sound_info" />
+        </receiver>
+        <receiver android:name=".DMusicMixWidget" android:exported="true" android:label="DMusic · Mix &amp; Playlist">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/music_widget_mix_info" />
         </receiver>
         <provider
           android:name="androidx.core.content.FileProvider"

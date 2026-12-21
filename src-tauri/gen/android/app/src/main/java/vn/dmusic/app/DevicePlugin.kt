@@ -68,14 +68,40 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
     }
     @Command
     fun pinWidget(invoke: Invoke) {
+        val kind = invoke.getArgs().optString("kind", "player")
+        val targetClass: Class<*> = when (kind) {
+            "compact" -> DMusicCompactWidget::class.java
+            "vinyl" -> DMusicVinylWidget::class.java
+            "queue" -> DMusicQueueWidget::class.java
+            "sound" -> DMusicSoundWidget::class.java
+            "mix" -> DMusicMixWidget::class.java
+            else -> DMusicWidget::class.java
+        }
         val manager = AppWidgetManager.getInstance(activity)
         val supported = Build.VERSION.SDK_INT >= 26 && manager.isRequestPinAppWidgetSupported
         var pinned = false
         if (supported) {
-            DMusicWidget.updateAll(activity, null)
-            pinned = manager.requestPinAppWidget(ComponentName(activity, DMusicWidget::class.java), null, null)
+            DMusicWidget.updateAll(activity, PlaybackService.instance?.currentPlayer())
+            pinned = manager.requestPinAppWidget(ComponentName(activity, targetClass), null, null)
         }
         invoke.resolve(JSObject().put("supported", supported && pinned))
+    }
+    @Command
+    fun syncWidgetConfig(invoke: Invoke) {
+        val args = invoke.getArgs()
+        val edit = activity.getSharedPreferences("widget", android.content.Context.MODE_PRIVATE).edit()
+        args.optJSONObject("appearance")?.let { app ->
+            if (app.has("opacity")) edit.putFloat("appearance_opacity", app.optDouble("opacity", 0.80).toFloat().coerceIn(0.45f, 0.95f))
+            if (app.has("cornerRadius")) edit.putFloat("appearance_corner", app.optDouble("cornerRadius", 24.0).toFloat().coerceIn(14f, 34f))
+            if (app.has("showQuickPicks")) edit.putBoolean("appearance_show_picks", app.optBoolean("showQuickPicks", true))
+        }
+        if (args.has("eqPreset")) edit.putString("eqPreset", args.optString("eqPreset", "original"))
+        if (args.has("sleepMinutes")) edit.putInt("sleepMinutes", args.optInt("sleepMinutes", 0))
+        if (args.has("favoritesCount")) edit.putInt("favoritesCount", args.optInt("favoritesCount", 0))
+        args.optJSONArray("playlists")?.let { edit.putString("playlists", it.toString()) }
+        edit.apply()
+        DMusicWidget.updateAll(activity, PlaybackService.instance?.currentPlayer())
+        invoke.resolve()
     }
     @Command
     fun installApk(invoke: Invoke) {
@@ -218,12 +244,15 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                 "sleep" -> PlaybackService.instance?.setSleep(payload.optLong("seconds", 0).coerceIn(0, 86400))
                 "equalizer" -> PlaybackService.instance?.setEqualizer(payload.optDouble("bass"), payload.optDouble("mid"), payload.optDouble("treble"))
             }
+            val eqPreset = activity.getSharedPreferences("widget", android.content.Context.MODE_PRIVATE)
+                .getString("eqPreset", "original") ?: "original"
             invoke.resolve(JSObject().put("id", player.currentMediaItem?.mediaId ?: "")
                 .put("title", player.mediaMetadata.title?.toString() ?: "")
                 .put("artist", player.mediaMetadata.artist?.toString() ?: "")
                 .put("playing", player.isPlaying).put("position", player.currentPosition.coerceAtLeast(0) / 1000.0)
                 .put("duration", if (player.duration == C.TIME_UNSET) 0 else player.duration.coerceAtLeast(0) / 1000.0)
                 .put("sleepRemaining", ((PlaybackService.sleepUntil - SystemClock.elapsedRealtime()).coerceAtLeast(0) / 1000))
+                .put("eqPreset", eqPreset)
                 .put("error", PlaybackService.lastError))
         }
     }

@@ -442,6 +442,9 @@ input[type="range"].native-glass-range::-webkit-slider-thumb {
 }
 
 .avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   height: 38px;
   width: 38px;
   border-radius: 50%;
@@ -2210,10 +2213,11 @@ html[data-effects="reduced"] *::after {
   margin: 8px 0 0;
 }
 
-/* The native 4x2/quick-pick widget is a true Liquid Glass translucent card. */
+/* The native multi-widget surfaces render true Liquid Glass translucent cards. */
 html.desktop-widget-window,
 .desktop-widget-window body,
-.desktop-widget-window #root {
+.desktop-widget-window #root,
+.dw-window-host {
   width: 100%; height: 100%; min-width: 0; min-height: 0;
   margin: 0; overflow: hidden; background: transparent !important;
 }
@@ -2221,35 +2225,51 @@ html.desktop-widget-window,
   --dw-accent: #ff3d69;
   --dw-mx: 28%;
   --dw-my: 18%;
+  --dw-radius: 26px;
+  --dw-bg-opacity: 0.82;
+  --dw-bg-opacity-deep: 0.90;
+  --dw-blur: 28px;
+  --dw-rim-alpha: 0.36;
+  --dw-caustic-alpha: 0.18;
   position: relative; isolation: isolate; width: 100%; height: 100%;
   display: flex; flex-direction: column; justify-content: space-between;
-  overflow: hidden; border-radius: 28px;
+  overflow: hidden; border-radius: var(--dw-radius);
   color: #fffaff; font-family: "Be Vietnam Pro", sans-serif;
-  background:
-    linear-gradient(150deg, rgba(34, 22, 48, .78), rgba(14, 10, 24, .86));
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, .44),
     inset 0 -1px 0 rgba(255, 255, 255, .14);
-  -webkit-backdrop-filter: blur(32px) saturate(190%);
-  backdrop-filter: blur(32px) saturate(190%);
+  -webkit-backdrop-filter: blur(var(--dw-blur)) saturate(190%);
+  backdrop-filter: blur(var(--dw-blur)) saturate(190%);
+}
+.desktop-widget.is-preview {
+  height: auto;
+  min-height: 0;
+  box-shadow:
+    0 18px 40px rgba(0, 0, 0, 0.36),
+    inset 0 1px 0 rgba(255, 255, 255, .44);
+}
+.dw-glass-veil {
+  position: absolute; inset: 0; z-index: -2; pointer-events: none;
+  background: linear-gradient(150deg, rgba(32, 21, 46, 0.94), rgba(13, 10, 22, 0.98));
+  opacity: var(--dw-bg-opacity);
 }
 .dw-ambient-art {
   position: absolute; inset: -18px; width: calc(100% + 36px); height: calc(100% + 36px);
   object-fit: cover; z-index: -3; pointer-events: none;
-  filter: blur(28px) saturate(1.65) brightness(0.62);
+  filter: blur(var(--dw-blur)) saturate(1.65) brightness(0.62);
   opacity: 0.72;
   transform: scale(1.08);
 }
 .dw-glass-caustic {
-  position: absolute; inset: 0; z-index: -2; pointer-events: none;
+  position: absolute; inset: 0; z-index: -1; pointer-events: none;
   background:
-    radial-gradient(240px circle at var(--dw-mx) var(--dw-my), rgba(255, 255, 255, .18), transparent 62%),
-    linear-gradient(135deg, rgba(255, 255, 255, .2) 0%, rgba(255, 255, 255, .04) 28%, transparent 56%, rgba(200, 175, 255, .1) 100%);
+    radial-gradient(240px circle at var(--dw-mx) var(--dw-my), rgba(255, 255, 255, var(--dw-caustic-alpha)), transparent 62%),
+    linear-gradient(135deg, rgba(255, 255, 255, .18) 0%, rgba(255, 255, 255, .04) 28%, transparent 56%, rgba(200, 175, 255, .09) 100%);
 }
 .dw-glass-rim {
   position: absolute; inset: 0; z-index: 4; pointer-events: none;
-  border-radius: 28px;
-  border: 1.25px solid rgba(255, 255, 255, .36);
+  border-radius: var(--dw-radius);
+  border: 1.25px solid rgba(255, 255, 255, var(--dw-rim-alpha));
   box-shadow:
     inset 0 1.5px 0 rgba(255, 255, 255, .52),
     inset 1px 0 0 rgba(255, 240, 255, .2),
@@ -2262,12 +2282,12 @@ html.desktop-widget-window,
   padding: 14px 15px 10px; flex: 1; min-height: 0;
 }
 .desktop-widget button {
-  display: grid; place-items: center; flex: none; border: 0; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center; flex: none; border: 0; padding: 0;
   color: inherit; cursor: pointer;
   transition: transform 0.14s ease, background 0.16s ease, box-shadow 0.16s ease;
 }
 .desktop-widget button:focus-visible { outline: 2px solid #ffe1ed; outline-offset: 2px; }
-.desktop-widget button:active { transform: scale(.93); }
+.desktop-widget button:active { transform: scale(.94); }
 .dw-hero {
   display: flex; align-items: center; gap: 13px; min-width: 0;
   cursor: grab; user-select: none;
@@ -2414,14 +2434,15 @@ html.desktop-widget-window,
 }
 .dw-picks-tray {
   position: relative; z-index: 2;
-  display: flex; align-items: center; justify-content: space-between;
-  gap: 10px; padding: 9px 16px 12px;
+  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); align-items: center;
+  gap: 8px; padding: 9px 14px 12px;
   background: linear-gradient(180deg, rgba(14, 10, 22, .22), rgba(10, 8, 18, .36));
   border-top: 1px solid rgba(255, 255, 255, .18);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .1);
 }
-.dw-pick-btn {
-  width: 58px; height: 58px; flex: none; border-radius: 13px; overflow: hidden;
+.desktop-widget button.dw-pick-btn {
+  width: 100%; max-width: 58px; height: auto; aspect-ratio: 1 / 1; min-width: 0;
+  justify-self: center; border-radius: 13px; overflow: hidden;
   padding: 0; background: rgba(255, 255, 255, .12);
   border: 1px solid rgba(255, 255, 255, .3) !important;
   box-shadow: 0 5px 14px rgba(0, 0, 0, .3);
@@ -2431,6 +2452,135 @@ html.desktop-widget-window,
   box-shadow: 0 8px 18px rgba(0, 0, 0, .38), 0 0 0 1.5px rgba(255, 255, 255, .62);
 }
 .dw-pick-art { width: 100%; height: 100%; object-fit: cover; display: block; }
+
+/* Extra Desktop Widget Modes (Compact, Vinyl, Queue, Sound, Lyrics, Mix) */
+.dw-mini-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  cursor: grab; user-select: none; min-width: 0;
+}
+.dw-card-tag {
+  display: inline-flex; align-items: center; gap: 6px; min-width: 0;
+  font-size: 11.5px; font-weight: 700; color: rgba(255, 255, 255, 0.88);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.dw-head-right { display: flex; align-items: center; gap: 6px; flex: none; }
+.dw-play-mini {
+  width: 24px; height: 24px; border-radius: 50%;
+  background: rgba(255, 255, 255, 0.16); border: 1px solid rgba(255, 255, 255, 0.28) !important;
+}
+.dw-compact-shell {
+  position: relative; z-index: 2; padding: 11px 14px 10px;
+  display: flex; flex-direction: column; gap: 8px; cursor: grab; user-select: none;
+}
+.dw-compact-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.dw-compact-art-frame {
+  width: 48px; height: 48px; flex: none; border-radius: 12px; padding: 1.5px;
+  background: linear-gradient(145deg, rgba(255,255,255,.65), rgba(255,255,255,.2));
+}
+.dw-play-btn.is-sm { width: 32px; height: 32px; }
+.dw-compact-progress {
+  height: 3.5px; border-radius: 999px; background: rgba(255,255,255,0.18); overflow: hidden;
+}
+.dw-compact-progress > span {
+  display: block; height: 100%; border-radius: inherit;
+  background: linear-gradient(90deg, rgba(255,255,255,.95), var(--dw-accent));
+}
+.dw-vinyl-shell {
+  position: relative; z-index: 2; padding: 12px 14px 14px;
+  display: flex; flex-direction: column; align-items: center; justify-content: space-between;
+  gap: 10px; flex: 1; min-height: 0;
+}
+.dw-vinyl-shell .dw-mini-head { width: 100%; }
+.dw-vinyl-disc {
+  position: relative; width: 124px; height: 124px; border-radius: 50%; overflow: hidden;
+  border: 4px solid rgba(255, 255, 255, 0.28);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.48), inset 0 0 0 10px rgba(10, 10, 16, 0.45);
+}
+.dw-vinyl-disc img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.dw-vinyl-disc.is-spinning img { animation: dw-spin 16s linear infinite; }
+@keyframes dw-spin { to { transform: rotate(360deg); } }
+.dw-vinyl-core {
+  position: absolute; inset: 0; margin: auto; width: 44px; height: 44px; border-radius: 50%;
+  background: rgba(14, 12, 24, 0.78) !important;
+  border: 1.5px solid rgba(255, 255, 255, 0.65) !important;
+  backdrop-filter: blur(10px);
+}
+.dw-vinyl-meta { width: 100%; text-align: center; min-width: 0; }
+.dw-vinyl-meta strong { display: block; font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dw-vinyl-meta small { display: block; font-size: 11.5px; color: rgba(255,255,255,0.78); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dw-queue-shell {
+  position: relative; z-index: 2; padding: 12px 13px; display: flex; flex-direction: column; gap: 8px;
+  flex: 1; min-height: 0;
+}
+.dw-queue-list {
+  display: flex; flex-direction: column; gap: 5px; overflow-y: auto; max-height: 245px; padding-right: 2px;
+}
+.dw-queue-row {
+  display: flex; align-items: center; gap: 4px; border-radius: 11px;
+  background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.12);
+}
+.dw-queue-pick {
+  flex: 1; min-width: 0; justify-content: flex-start !important; gap: 8px; padding: 5px 6px !important; text-align: left;
+}
+.dw-queue-pick img { width: 30px; height: 30px; border-radius: 7px; object-fit: cover; flex: none; }
+.dw-queue-pick > span { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.dw-queue-pick strong { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dw-queue-pick small { font-size: 10.5px; color: rgba(255,255,255,0.74); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dw-queue-pick em { font-style: normal; font-size: 10.5px; color: rgba(255,255,255,0.72); flex: none; }
+.dw-queue-del { width: 26px; height: 26px; border-radius: 8px; opacity: 0.72; }
+.dw-queue-del:hover { opacity: 1; background: rgba(255,255,255,0.16); }
+.dw-empty-note { font-size: 12px; color: rgba(255,255,255,0.76); padding: 14px 4px; text-align: center; }
+.dw-sound-shell {
+  position: relative; z-index: 2; padding: 12px 14px 14px;
+  display: flex; flex-direction: column; gap: 10px; flex: 1;
+}
+.dw-sleep-pill {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 700; background: rgba(255, 255, 255, 0.22);
+  border: 1px solid rgba(255, 255, 255, 0.42);
+}
+.dw-sound-group { display: flex; flex-direction: column; gap: 5px; }
+.dw-sound-group > span { font-size: 10.5px; font-weight: 600; color: rgba(255,255,255,0.76); }
+.dw-chip-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(78px, 1fr)); gap: 5px; }
+.dw-chip {
+  min-width: 0; width: 100%; height: 30px; padding: 0 6px !important; border-radius: 10px;
+  font-size: 10.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  background: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.22) !important;
+}
+.dw-chip.is-active {
+  background: rgba(255,255,255,0.92); color: #161020 !important; font-weight: 700;
+}
+.dw-lyrics-shell {
+  position: relative; z-index: 2; padding: 11px 15px 14px;
+  display: flex; flex-direction: column; justify-content: space-between; gap: 8px; flex: 1;
+}
+.dw-lyrics-lines {
+  display: flex !important; flex-direction: column !important; align-items: flex-start !important;
+  justify-content: center; gap: 4px; text-align: left; width: 100%; padding: 4px 2px !important;
+  background: transparent;
+}
+.dw-lyrics-lines > span.is-prev { font-size: 12px; color: rgba(255,255,255,0.44); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; width: 100%; min-height: 16px; }
+.dw-lyrics-lines > strong.is-current { font-size: 15.5px; font-weight: 800; color: #ffffff; line-height: 1.32; text-shadow: 0 2px 14px rgba(255,255,255,0.28); }
+.dw-lyrics-lines > span.is-next { font-size: 12.5px; color: rgba(255,255,255,0.72); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; width: 100%; min-height: 17px; }
+.dw-mix-shell {
+  position: relative; z-index: 2; padding: 12px 14px 14px;
+  display: flex; flex-direction: column; justify-content: space-between; gap: 8px; flex: 1;
+}
+.dw-mix-cta {
+  width: 100%; height: 38px; gap: 7px; border-radius: 13px; font-size: 12.5px; font-weight: 700;
+  background: linear-gradient(135deg, var(--dw-accent), rgba(216, 57, 67, 0.92));
+  border: 1px solid rgba(255,255,255,0.42) !important;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+}
+.dw-mix-fav {
+  width: 100%; height: 32px; padding: 0 11px !important; justify-content: flex-start !important; gap: 7px;
+  border-radius: 11px; font-size: 12px; font-weight: 600;
+  background: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.22) !important;
+}
+.dw-mix-fav > span { flex: 1; text-align: left; }
+.dw-mix-fav > em { font-style: normal; font-size: 11px; color: rgba(255,255,255,0.78); }
+.dw-mix-playlists { display: flex; flex-wrap: wrap; gap: 5px; }
+.dw-mix-playlists .dw-chip { flex: 1 1 calc(50% - 4px); }
 @media (prefers-reduced-motion: reduce) {
-  .desktop-widget button, .dw-spectrum > span { transition: none; animation: none !important; }
+  .desktop-widget button, .dw-spectrum > span, .dw-vinyl-disc.is-spinning img { transition: none; animation: none !important; }
 }

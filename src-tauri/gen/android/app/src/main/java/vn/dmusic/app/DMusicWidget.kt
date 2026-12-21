@@ -57,10 +57,34 @@ class DMusicWidget : AppWidgetProvider() {
         val action = intent.action ?: return
         if (!action.startsWith("vn.dmusic.widget.")) return
         val cmd = action.removePrefix("vn.dmusic.widget.")
+        val appContext = context.applicationContext
+        if (cmd.startsWith("eq.")) {
+            val preset = cmd.removePrefix("eq.")
+            val bands = when (preset) {
+                "bass" -> Triple(7.0, -1.0, 2.0)
+                "vocal" -> Triple(-2.0, 5.0, 3.0)
+                "night" -> Triple(4.0, -2.0, -3.0)
+                else -> Triple(0.0, 0.0, 0.0)
+            }
+            appContext.getSharedPreferences("widget", Context.MODE_PRIVATE).edit()
+                .putString("eqPreset", preset)
+                .apply()
+            PlaybackService.instance?.setEqualizer(bands.first, bands.second, bands.third)
+            updateAll(appContext, PlaybackService.instance?.currentPlayer())
+            return
+        }
+        if (cmd.startsWith("sleep.")) {
+            val minutes = cmd.removePrefix("sleep.").toIntOrNull()?.coerceIn(0, 180) ?: 0
+            appContext.getSharedPreferences("widget", Context.MODE_PRIVATE).edit()
+                .putInt("sleepMinutes", minutes)
+                .apply()
+            PlaybackService.instance?.setSleep(minutes * 60L)
+            updateAll(appContext, PlaybackService.instance?.currentPlayer())
+            return
+        }
         val normalizedCmd = if (cmd.startsWith("play_pick") || cmd == "play_index") "play_pick" else cmd
         val pickIndex = intent.getIntExtra("index", cmd.substringAfter("play_pick.", "").toIntOrNull() ?: -1)
         val trackId = intent.getStringExtra("trackId").orEmpty()
-        val appContext = context.applicationContext
 
         // Fast path: execute directly on the live PlaybackService player without dropping async IPC.
         val service = PlaybackService.instance
@@ -179,14 +203,14 @@ class DMusicWidget : AppWidgetProvider() {
         private val widgetHandler = Handler(Looper.getMainLooper())
         private var pendingWidgetPlayer: Player? = null
         private var widgetUpdatePosted = false
-        private val bitmapCache = object : LruCache<String, Bitmap>(4 * 1024 * 1024) {
+        private val bitmapCache = object : LruCache<String, Bitmap>(6 * 1024 * 1024) {
             override fun sizeOf(key: String, value: Bitmap) = value.byteCount
         }
 
-        private fun cachedBitmap(key: String, create: () -> Bitmap): Bitmap =
+        internal fun cachedBitmap(key: String, create: () -> Bitmap): Bitmap =
             bitmapCache.get(key) ?: create().also { bitmapCache.put(key, it) }
 
-        private fun openApp(context: Context, trackId: String? = null) {
+        internal fun openApp(context: Context, trackId: String? = null) {
             runCatching {
                 context.startActivity(
                     Intent(context, MainActivity::class.java)
@@ -196,14 +220,14 @@ class DMusicWidget : AppWidgetProvider() {
             }
         }
 
-        private fun formatTime(ms: Long): String {
+        internal fun formatTime(ms: Long): String {
             val totalSec = (ms.coerceAtLeast(0L) / 1000L).toInt()
             val m = totalSec / 60
             val s = totalSec % 60
             return "$m:${s.toString().padStart(2, '0')}"
         }
 
-        private fun loadPicks(context: Context): List<PickItem> {
+        internal fun loadPicks(context: Context): List<PickItem> {
             val raw = context.getSharedPreferences("widget", Context.MODE_PRIVATE)
                 .getString("picks", null) ?: return emptyList()
             return runCatching {
@@ -245,7 +269,7 @@ class DMusicWidget : AppWidgetProvider() {
             BitmapFactory.decodeFile(file.absolutePath, opts)
         }.getOrNull()
 
-        private fun loadCachedBitmap(context: Context, url: String, maxPx: Int): Bitmap? {
+        internal fun loadCachedBitmap(context: Context, url: String, maxPx: Int): Bitmap? {
             if (!url.startsWith("https://")) return null
             val f = cacheFile(context, url)
             if (!f.exists() || f.length() == 0L) return null
@@ -253,7 +277,7 @@ class DMusicWidget : AppWidgetProvider() {
             return bitmapCache.get(key) ?: decodeSampled(f, maxPx)?.also { bitmapCache.put(key, it) }
         }
 
-        private fun scheduleFetch(context: Context, urls: List<String>) {
+        internal fun scheduleFetch(context: Context, urls: List<String>) {
             val appCtx = context.applicationContext
             val missing = urls
                 .filter { it.startsWith("https://") && !failedUrls.contains(it) && !inFlight.contains(it) }
@@ -314,7 +338,7 @@ class DMusicWidget : AppWidgetProvider() {
                 .forEach { runCatching { it.delete() } }
         }
 
-        private fun extractDominantTint(bmp: Bitmap?): Int {
+        internal fun extractDominantTint(bmp: Bitmap?): Int {
             if (bmp == null) return Color.rgb(66, 42, 92)
             return runCatching {
                 val tiny = Bitmap.createScaledBitmap(bmp, 16, 16, true)
@@ -350,17 +374,19 @@ class DMusicWidget : AppWidgetProvider() {
         private fun withAlpha(color: Int, alpha: Int): Int =
             Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
 
-        private fun renderLiquidGlassBackground(
+        internal fun renderLiquidGlassBackground(
             widthPx: Int,
             heightPx: Int,
             tintColor: Int,
             art: Bitmap?,
-            cornerRadiusPx: Float
+            cornerRadiusPx: Float,
+            opacityScale: Float = 1f,
+            withShelfBand: Boolean = true
         ): Bitmap {
             val out = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(out)
             val rect = RectF(1f, 1f, widthPx - 1f, heightPx - 1f)
-            val radius = cornerRadiusPx.coerceIn(12f, heightPx * 0.24f)
+            val radius = cornerRadiusPx.coerceIn(12f, heightPx * 0.42f)
             val clipPath = Path().apply { addRoundRect(rect, radius, radius, Path.Direction.CW) }
 
             canvas.save()
@@ -370,7 +396,7 @@ class DMusicWidget : AppWidgetProvider() {
             if (art != null) {
                 val blurLow = Bitmap.createScaledBitmap(art, 18, 12, true)
                 val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-                    alpha = 185
+                    alpha = (185 * opacityScale).toInt().coerceIn(70, 235)
                 }
                 canvas.drawBitmap(blurLow, null, Rect(0, 0, widthPx, heightPx), paint)
                 if (blurLow !== art) blurLow.recycle()
@@ -379,7 +405,10 @@ class DMusicWidget : AppWidgetProvider() {
             // 2. Translucent tinted glass veil so launcher wallpaper bleeds softly through
             val baseGrad = LinearGradient(
                 0f, 0f, widthPx.toFloat(), heightPx.toFloat(),
-                intArrayOf(withAlpha(tintColor, 186), withAlpha(Color.rgb(22, 16, 36), 198)),
+                intArrayOf(
+                    withAlpha(tintColor, (186 * opacityScale).toInt().coerceIn(85, 240)),
+                    withAlpha(Color.rgb(22, 16, 36), (198 * opacityScale).toInt().coerceIn(95, 244))
+                ),
                 null,
                 Shader.TileMode.CLAMP
             )
@@ -400,19 +429,21 @@ class DMusicWidget : AppWidgetProvider() {
             )
             canvas.drawRect(rect, Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = bloom2 })
 
-            // 4. Lower frosted shelf split band aligned exactly with XML 62/38 weight split
-            val shelfTop = heightPx * 0.62f
-            canvas.drawRect(
-                0f, shelfTop, widthPx.toFloat(), heightPx.toFloat(),
-                Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(66, 10, 8, 18) }
-            )
-            canvas.drawLine(
-                0f, shelfTop, widthPx.toFloat(), shelfTop,
-                Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.argb(62, 255, 255, 255)
-                    strokeWidth = 1.4f
-                }
-            )
+            // 4. Lower frosted shelf split band aligned with XML 62/38 weight split
+            if (withShelfBand) {
+                val shelfTop = heightPx * 0.62f
+                canvas.drawRect(
+                    0f, shelfTop, widthPx.toFloat(), heightPx.toFloat(),
+                    Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(66, 10, 8, 18) }
+                )
+                canvas.drawLine(
+                    0f, shelfTop, widthPx.toFloat(), shelfTop,
+                    Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = Color.argb(62, 255, 255, 255)
+                        strokeWidth = 1.4f
+                    }
+                )
+            }
 
             // 5. Diagonal glass caustic sheen across upper edge
             val sheen = LinearGradient(
@@ -446,7 +477,7 @@ class DMusicWidget : AppWidgetProvider() {
             return out
         }
 
-        private fun renderRoundedCover(src: Bitmap, sizePx: Int, radiusPx: Float, withBorder: Boolean): Bitmap {
+        internal fun renderRoundedCover(src: Bitmap, sizePx: Int, radiusPx: Float, withBorder: Boolean): Bitmap {
             val out = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(out)
             val side = minOf(src.width, src.height)
@@ -529,10 +560,10 @@ class DMusicWidget : AppWidgetProvider() {
 
             val manager = AppWidgetManager.getInstance(context)
             val ids = manager.getAppWidgetIds(ComponentName(context, DMusicWidget::class.java))
-            if (ids.isEmpty()) return
             for (widgetId in ids) {
                 updateWidget(context, manager, widgetId, player)
             }
+            DMusicWidgets.updateAllWidgets(context, manager, player)
         }
 
         fun updateWidget(
@@ -551,10 +582,14 @@ class DMusicWidget : AppWidgetProvider() {
             val minW = opts.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 320).coerceAtLeast(220)
             val minH = opts.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 156).coerceAtLeast(128)
             val showProgress = minH >= 175
+            val showPicks = prefs.getBoolean("appearance_show_picks", true)
+            val opacity = prefs.getFloat("appearance_opacity", 0.80f).coerceIn(0.45f, 0.95f)
+            val cornerBase = prefs.getFloat("appearance_corner", 24f).coerceIn(14f, 34f)
+            val opacityScale = (opacity / 0.80f).coerceIn(0.55f, 1.18f)
 
             val bgW = 360
             val bgH = (bgW.toFloat() * minH / minW).toInt().coerceIn(136, 360)
-            val cornerPx = (24f * bgW / minW).coerceIn(18f, 34f)
+            val cornerPx = (cornerBase * bgW / minW).coerceIn(16f, 44f)
 
             val picks = loadPicks(context)
             val isPlaying = player?.let { it.playWhenReady && it.playbackState in intArrayOf(Player.STATE_BUFFERING, Player.STATE_READY) }
@@ -576,8 +611,9 @@ class DMusicWidget : AppWidgetProvider() {
             // Artwork + aspect-matched Liquid Glass backdrop (compact sizes safely under 1MB Binder IPC)
             val rawMainArt = loadCachedBitmap(context, curImageUrl, 144)
             val tintColor = extractDominantTint(rawMainArt)
-            val bgBmp = cachedBitmap("bg:$bgW:$bgH:$cornerPx:$tintColor:${rawMainArt?.generationId ?: 0}") {
-                renderLiquidGlassBackground(bgW, bgH, tintColor, rawMainArt, cornerPx)
+            val opKey = (opacityScale * 100).toInt()
+            val bgBmp = cachedBitmap("bg:$bgW:$bgH:${cornerPx.toInt()}:$opKey:$showPicks:$tintColor:${rawMainArt?.generationId ?: 0}") {
+                renderLiquidGlassBackground(bgW, bgH, tintColor, rawMainArt, cornerPx, opacityScale, showPicks)
             }
             views.setImageViewBitmap(R.id.widget_glass_bg, bgBmp)
 
@@ -631,8 +667,10 @@ class DMusicWidget : AppWidgetProvider() {
             val missingUrls = mutableListOf<String>()
             if (curImageUrl.startsWith("https://") && rawMainArt == null) missingUrls.add(curImageUrl)
 
-            views.setViewVisibility(R.id.widget_picks_row, View.VISIBLE)
-            if (picks.isEmpty()) {
+            views.setViewVisibility(R.id.widget_picks_row, if (showPicks) View.VISIBLE else View.GONE)
+            if (!showPicks) {
+                if (curImageUrl.startsWith("https://") && rawMainArt == null) missingUrls.add(curImageUrl)
+            } else if (picks.isEmpty()) {
                 for (slot in PICK_IDS) {
                     views.setImageViewResource(slot, R.drawable.ic_dmusic_logo)
                     views.setOnClickPendingIntent(slot, open)

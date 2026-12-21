@@ -80,14 +80,20 @@ try {
   await expect(
     page.getByRole("heading", { name: "Widget Liquid Glass" }),
   ).toBeVisible();
+  await expect(page.locator(".studio-gallery-slot")).toHaveCount(7);
   await expect(
-    page.getByRole("button", { name: "Ghim ra desktop / màn hình chính" }),
-  ).toHaveCount(0);
+    page.getByRole("region", { name: "Chọn nhanh bài hát" }).or(
+      page.getByRole("group", { name: "Chọn nhanh bài hát" }),
+    ),
+  ).toBeVisible();
   await page.getByRole("radio", { name: "Bìa nhạc" }).click();
   await page.getByRole("button", { name: "Ghim ra Desktop", exact: true }).first().click();
   await expect(
     page.getByRole("region", { name: "Widget phát nhạc nổi" }),
   ).toHaveCount(0);
+  await expect(
+    page.getByRole("heading", { name: "Tinh chỉnh Widget & Quang học" }),
+  ).toBeVisible();
 
   // YouTube tab Google icon button & clean Subscriptions bar (no redundant sync/add/CSV row)
   await page
@@ -229,12 +235,13 @@ try {
     )
     .toBe(3);
 
-  // Full player focus trap & Escape
+  // Full player focus trap, Escape, Liquid Glass UI & Spotify-style synced lyrics
+  const dialog = page.getByRole("dialog");
   await page
     .getByRole("button", { name: "Mở màn hình bài hát", exact: true })
     .first()
     .click();
-  await expect(page.getByRole("dialog")).toBeVisible();
+  await expect(dialog).toBeVisible();
   await page.keyboard.press("Shift+Tab");
   assert.equal(
     await page.evaluate(() =>
@@ -243,7 +250,44 @@ try {
     true,
   );
   await page.keyboard.press("Escape");
-  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(dialog).toHaveCount(0);
+
+  // Switch back to demo track with synced lyrics and verify Spotify highlight + tap-to-seek
+  await page.getByRole("button", { name: "DMusic — Trang chủ" }).click();
+  await page.locator(".hero-pick-tile").first().click();
+  await page
+    .getByRole("button", { name: "Mở màn hình bài hát", exact: true })
+    .first()
+    .click();
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole("radio", { name: "Lời bài hát" }).click();
+  await expect(dialog.locator(".lyrics-lines.is-spotify")).toBeVisible();
+  await expect(
+    dialog.locator(".lyrics-lines.is-spotify .lyric-line-btn").nth(0),
+  ).toHaveAttribute("aria-current", "true");
+  await dialog.locator(".lyrics-lines.is-spotify .lyric-line-btn").nth(2).click();
+  await expect(
+    dialog.locator(".lyrics-lines.is-spotify .lyric-line-btn").nth(2),
+  ).toHaveAttribute("aria-current", "true");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+
+  // Standalone multi-widget routes (?widget=*)
+  for (const [kind, vw, vh] of [
+    ["player", 436, 242],
+    ["compact", 412, 92],
+    ["vinyl", 224, 256],
+    ["queue", 336, 326],
+    ["sound", 352, 206],
+    ["lyrics", 436, 148],
+    ["mix", 326, 224],
+  ]) {
+    const wp = await browser.newPage({ viewport: { width: vw, height: vh } });
+    wp.on("pageerror", (e) => errors.push(`widget-${kind}: ${e.message}`));
+    await wp.goto(`${base}/?widget=${kind}`, { waitUntil: "domcontentloaded" });
+    await expect(wp.locator(`.dw-surface-${kind}`)).toBeVisible();
+    await wp.close();
+  }
 
   // Reduced effects persistence
   await page.getByRole("button", { name: "Mở cài đặt", exact: true }).click();

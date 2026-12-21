@@ -1,5 +1,5 @@
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
-import { art, type Track } from "./data";
+import { art, type EqPresetId, type Track, type WidgetKind, type WidgetPackId } from "./data";
 
 export const native = isTauri();
 export const android = native && /Android/i.test(navigator.userAgent);
@@ -34,7 +34,17 @@ export type AppUpdateInstallResult = {
   status: "restarting" | "installer_launched" | "needs_permission" | "up_to_date";
   message: string;
 };
-export type NativePlayerState = { id: string; title: string; artist: string; playing: boolean; position: number; duration: number; sleepRemaining: number; error: string };
+export type NativePlayerState = {
+  id: string;
+  title: string;
+  artist: string;
+  playing: boolean;
+  position: number;
+  duration: number;
+  sleepRemaining: number;
+  eqPreset?: EqPresetId;
+  error: string;
+};
 export type CatalogKind = "tracks" | "videos" | "albums" | "artists" | "playlists";
 export type LyricsResult = {
   syncedLyrics: string;
@@ -254,7 +264,22 @@ export const backend = {
   ytHome: (refresh = false) => invoke<YtFeedResult>("youtube_home", { refresh }),
   googleStatus: () => invoke<GoogleOAuthStatus>("google_oauth_status"),
   disconnectGoogle: () => invoke<void>("disconnect_google"),
-  pinWidget: () => invoke<boolean>("pin_system_widget"),
+  pinWidget: (kind: WidgetKind = "player") =>
+    invoke<boolean>("pin_system_widget", { kind }),
+  unpinWidget: (kind: WidgetKind) =>
+    invoke<void>("unpin_system_widget", { kind }),
+  pinnedWidgets: () =>
+    invoke<{
+      pinned: WidgetKind[];
+      locked: Record<string, boolean>;
+      desktopMode: Record<string, boolean>;
+    }>("get_pinned_widgets"),
+  setWidgetLocked: (kind: WidgetKind | null, locked: boolean) =>
+    invoke<void>("set_widget_locked", { kind, locked }),
+  applyWidgetPack: (pack: WidgetPackId) =>
+    invoke<WidgetKind[]>("apply_widget_pack", { pack }),
+  syncAndroidWidgetConfig: (config: object) =>
+    invoke<void>("sync_android_widget_config", { config }),
   systemInsets: () => invoke<{ top: number; bottom: number }>("system_insets"),
   setVideoFullscreen: (enabled: boolean) => invoke<void>("set_video_fullscreen", { enabled }),
   openYouTube: (id: string, title: string, artist: string) => invoke<void>("open_youtube_player", { id, title, artist }),

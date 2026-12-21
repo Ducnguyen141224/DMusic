@@ -98,24 +98,45 @@ class MainActivity : TauriActivity() {
   }
 
   private fun handleWidgetTrackIntent(intent: Intent?) {
-    val trackId = intent?.getStringExtra("widget_play_track_id") ?: return
-    if (!trackId.matches(Regex("^[A-Za-z0-9:_-]{1,128}$"))) return
-    intent.removeExtra("widget_play_track_id")
+    val trackId = intent?.getStringExtra("widget_play_track_id")
+    val mixMode = intent?.getStringExtra("widget_play_mix")
+    val playlistId = intent?.getStringExtra("widget_play_playlist_id")
+    val validTrack = trackId?.takeIf { it.matches(Regex("^[A-Za-z0-9:_-]{1,128}$")) }
+    val validMix = mixMode?.takeIf { it == "mix" || it == "favorites" }
+    val validPlaylist = playlistId?.takeIf { it.matches(Regex("^[A-Za-z0-9:_-]{1,128}$")) }
+    if (validTrack == null && validMix == null && validPlaylist == null) return
+
+    intent?.removeExtra("widget_play_track_id")
+    intent?.removeExtra("widget_play_mix")
+    intent?.removeExtra("widget_play_playlist_id")
+
     val generation = ++widgetIntentGeneration
     widgetIntentHandler.removeCallbacksAndMessages(null)
     val picks = DMusicWidget.loadPicksPublic(this)
     fun metadataFor(it: DMusicWidget.Companion.PickItem) =
       JSONObject().put("id", it.id).put("title", it.title).put("artist", it.artist)
         .put("image", it.image).put("duration", 0).put("album", "")
-    val metadata = picks.firstOrNull { it.id == trackId }?.let { metadataFor(it).toString() } ?: "null"
+    val metadata = validTrack?.let { id -> picks.firstOrNull { it.id == id }?.let { metadataFor(it).toString() } } ?: "null"
     val queue = JSONArray().apply { picks.forEach { put(metadataFor(it)) } }
-    val js = """
-      (() => {
-        window.__dmusicPendingWidgetTrackId = '$trackId';
+    val trackAssign = if (validTrack != null) """
+        window.__dmusicPendingWidgetTrackId = '$validTrack';
         window.__dmusicPendingWidgetTrack = $metadata;
         window.__dmusicPendingWidgetTracks = $queue;
+    """.trimIndent() else ""
+    val mixAssign = if (validMix != null) "window.__dmusicPendingWidgetMix = '$validMix';" else ""
+    val plAssign = if (validPlaylist != null) "window.__dmusicPendingWidgetPlaylistId = '$validPlaylist';" else ""
+    val dispatchTrack = if (validTrack != null) "window.dispatchEvent(new CustomEvent('dmusic-widget-play-track', { detail: '$validTrack' }));" else ""
+    val dispatchMix = if (validMix != null) "window.dispatchEvent(new CustomEvent('dmusic-widget-play-mix', { detail: '$validMix' }));" else ""
+    val dispatchPl = if (validPlaylist != null) "window.dispatchEvent(new CustomEvent('dmusic-widget-play-playlist', { detail: '$validPlaylist' }));" else ""
+    val js = """
+      (() => {
+        $trackAssign
+        $mixAssign
+        $plAssign
         if (!window.__dmusicWidgetPlayReady) return false;
-        window.dispatchEvent(new CustomEvent('dmusic-widget-play-track', { detail: '$trackId' }));
+        $dispatchTrack
+        $dispatchMix
+        $dispatchPl
         return true;
       })()
     """.trimIndent()

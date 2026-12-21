@@ -25,6 +25,7 @@ export interface Track {
   mood?: string;
   bpm?: number;
   lyricsHint?: string[];
+  syncedLyrics?: string;
 }
 
 export const tracks: Track[] = [
@@ -43,6 +44,12 @@ export const tracks: Track[] = [
       "Từng nhịp bass khẽ chạm qua lớp kính mờ",
       "Giai điệu ở lại giữa khoảng trời tĩnh lặng",
     ],
+    syncedLyrics: `[00:00.00] Ánh đèn trải dài trên con phố khuya
+[00:04.20] Từng nhịp bass khẽ chạm qua lớp kính mờ
+[00:08.60] Liệu mai sau ta có còn chung lối đi
+[00:13.40] Giữa thành phố rực rỡ ánh neon đêm
+[00:18.00] Giữ lại khoảnh khắc này trong từng thanh âm
+[00:23.50] Giai điệu ở lại giữa khoảng trời tĩnh lặng`,
   },
   {
     id: "demo-2",
@@ -59,6 +66,10 @@ export const tracks: Track[] = [
       "Ánh sáng vỡ nhẹ trên mặt nước yên bình",
       "Một chút cô đơn vừa đủ để lắng nghe",
     ],
+    syncedLyrics: `[00:00.00] Mùa thu đi qua hàng cây lặng lẽ
+[00:05.00] Gió đi qua tán lá chậm hơn một nhịp
+[00:10.50] Ánh sáng vỡ nhẹ trên mặt nước yên bình
+[00:16.20] Một chút cô đơn vừa đủ để lắng nghe`,
   },
   {
     id: "demo-3",
@@ -75,6 +86,10 @@ export const tracks: Track[] = [
       "Nhạc vang lên dịu nhẹ như hơi thở chiều",
       "Thời gian trôi chậm lại trong khung hình này",
     ],
+    syncedLyrics: `[00:00.00] Màu trời ngả cam phía cuối chân mây
+[00:04.80] Nhạc vang lên dịu nhẹ như hơi thở chiều
+[00:09.90] Chẳng cần vội vàng giữa dòng người qua
+[00:15.00] Thời gian trôi chậm lại trong khung hình này`,
   },
   {
     id: "demo-4",
@@ -91,6 +106,10 @@ export const tracks: Track[] = [
       "Từng nốt piano rơi giữa màn sương đêm",
       "Ký ức sáng lên như dải ngân hà xa",
     ],
+    syncedLyrics: `[00:00.00] Đỉnh núi chìm trong ánh sao xanh thẳm
+[00:05.20] Từng nốt piano rơi giữa màn sương đêm
+[00:10.80] Ký ức sáng lên như dải ngân hà xa
+[00:16.50] Tháng tư về cùng những điều chưa kịp nói`,
   },
   {
     id: "demo-5",
@@ -107,6 +126,10 @@ export const tracks: Track[] = [
       "Từng lời hát vang xa giữa không gian rộng",
       "Lắng lại để nghe rõ nhịp tim của đêm",
     ],
+    syncedLyrics: `[00:00.00] Sóng ánh sáng lan ra trên nền kính trong
+[00:04.50] Từng lời hát vang xa giữa không gian rộng
+[00:09.40] Em không là nàng thơ nhưng lại hóa giai điệu
+[00:14.80] Lắng lại để nghe rõ nhịp tim của đêm`,
   },
   {
     id: "demo-6",
@@ -123,6 +146,10 @@ export const tracks: Track[] = [
       "Giai điệu lặp lại nhẹ tênh và phóng khoáng",
       "Cứ để âm thanh dẫn lối về miền tự do",
     ],
+    syncedLyrics: `[00:00.00] Phố đêm lấp lánh sau ô cửa xe
+[00:04.20] Giai điệu lặp lại nhẹ tênh và phóng khoáng
+[00:08.80] Khi đôi môi còn vương chút men nồng say
+[00:13.60] Cứ để âm thanh dẫn lối về miền tự do`,
   },
 ];
 
@@ -511,6 +538,33 @@ export const EQ_PRESETS: EqPreset[] = [
   { id: "vocal", label: "Vocal rõ", bass: -2, mid: 5, treble: 3 },
   { id: "night", label: "Đêm khuya", bass: 4, mid: -2, treble: -3 },
 ];
+
+export type WidgetKind =
+  | "player"
+  | "compact"
+  | "vinyl"
+  | "queue"
+  | "sound"
+  | "lyrics"
+  | "mix";
+
+export type WidgetPackId = "chill" | "minimal" | "full" | "clear";
+
+export interface WidgetAppearance {
+  opacity: number;
+  blur: number;
+  cornerRadius: number;
+  showQuickPicks: boolean;
+  showSpectrum: boolean;
+}
+
+export const DEFAULT_WIDGET_APPEARANCE: WidgetAppearance = {
+  opacity: 0.82,
+  blur: 28,
+  cornerRadius: 26,
+  showQuickPicks: true,
+  showSpectrum: true,
+};
 
 export const time = (n: number) => {
   const safe = Number.isFinite(n) && n > 0 ? n : 0;

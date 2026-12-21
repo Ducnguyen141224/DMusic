@@ -121,10 +121,13 @@ import {
   HomeWidgetDeck,
   WidgetStudioPage,
 } from "./components/Widgets";
+import { FullPlayerModal, type FullPlayerTab } from "./components/FullPlayerModal";
+import { SyncedLyricsView } from "./components/SyncedLyricsView";
 import { YouTubeView } from "./components/YouTubeView";
 import {
   AURA_THEMES,
   AURA_THEME_LIST,
+  DEFAULT_WIDGET_APPEARANCE,
   EQ_PRESETS,
   art,
   collections,
@@ -134,6 +137,9 @@ import {
   type Collection,
   type EqPresetId,
   type Track,
+  type WidgetAppearance,
+  type WidgetKind,
+  type WidgetPackId,
 } from "./data";
 
 type Page =
@@ -248,21 +254,6 @@ const normalize = (value: string) =>
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase();
 
-function parseLrc(lrc: string): { time: number; text: string }[] {
-  const lines: { time: number; text: string }[] = [];
-  const regex = /\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]\s*(.*)/;
-  for (const raw of lrc.split(/\r?\n/)) {
-    const match = raw.match(regex);
-    if (!match) continue;
-    const min = parseInt(match[1], 10);
-    const sec = parseInt(match[2], 10);
-    const ms = parseInt((match[3] || "0").padEnd(3, "0").slice(0, 3), 10);
-    const text = match[4].trim();
-    if (text) lines.push({ time: min * 60 + sec + ms / 1000, text });
-  }
-  return lines.sort((a, b) => a.time - b.time);
-}
-
 function PlayerProgressBar({
   fallbackDuration,
   disabled,
@@ -317,75 +308,6 @@ function MobileMiniProgress({ fallbackDuration }: { fallbackDuration: number }) 
   );
 }
 
-function FullPlayerProgress({
-  fallbackDuration,
-  disabled,
-  trackAccent,
-  onSeek,
-}: {
-  fallbackDuration: number;
-  disabled: boolean;
-  trackAccent: string;
-  onSeek: (value: number) => void;
-}) {
-  const { position, duration } = usePlaybackTime();
-  const effectiveDuration = Math.max(duration || fallbackDuration, 1);
-  return (
-    <div className="full-player-seek">
-      <span className="tabular-nums">{time(position)}</span>
-      <div className="seek-slider-host">
-        <GlassRangeSlider
-          label="Vị trí phát toàn màn hình"
-          min={0}
-          max={effectiveDuration}
-          step={0.1}
-          value={position}
-          disabled={disabled}
-          onChange={onSeek}
-          showValue={false}
-          size="sm"
-          color={trackAccent}
-          theme="dark"
-          restFrost={0.35}
-          lensScale={0.78}
-          dispersion={0.18}
-          rimIntensity={0.65}
-        />
-      </div>
-      <span className="tabular-nums">{time(duration || fallbackDuration)}</span>
-    </div>
-  );
-}
-
-function SyncedLyricsView({
-  syncedLyrics,
-  onSeek,
-}: {
-  syncedLyrics: string;
-  onSeek: (value: number) => void;
-}) {
-  const { position } = usePlaybackTime();
-  const lines = useMemo(() => parseLrc(syncedLyrics), [syncedLyrics]);
-  return (
-    <div className="lyrics-lines">
-      {lines.map((line, i, arr) => {
-        const nextTime = arr[i + 1]?.time ?? Infinity;
-        const active = position >= line.time && position < nextTime;
-        return (
-          <button
-            key={`${line.time}-${i}`}
-            type="button"
-            className={`lyric-line-btn ${active ? "is-active" : ""}`}
-            onClick={() => onSeek(line.time)}
-          >
-            {line.text}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
 export default function App() {
   const [page, setPage] = useState<Page>("home");
   const [query, setQuery] = useState("");
@@ -415,7 +337,10 @@ export default function App() {
     loading: boolean;
     result?: LyricsResult;
   }>({ id: "", loading: false });
+  const [lyricsRevision, setLyricsRevision] = useState(0);
+  const lyricsCacheRef = useRef(new Map<string, LyricsResult>());
   const [fullPlayer, setFullPlayer] = useState(false);
+  const [fullPlayerTab, setFullPlayerTab] = useState<FullPlayerTab>("playing");
   const [collection, setCollection] = useState<Collection | null>(null);
   const [collectionTracks, setCollectionTracks] = useState<Track[]>([]);
   const [collectionLoading, setCollectionLoading] = useState(false);
@@ -461,11 +386,38 @@ export default function App() {
           : DEFAULT_GLASS_TUNING.liveGlass,
     };
   });
+  const [widgetAppearance, setWidgetAppearance] = useState<WidgetAppearance>(() => {
+    const stored = saved<Partial<WidgetAppearance>>("dmusic-widget-appearance", {});
+    return {
+      opacity:
+        typeof stored.opacity === "number"
+          ? Math.max(0.45, Math.min(0.95, stored.opacity))
+          : DEFAULT_WIDGET_APPEARANCE.opacity,
+      blur:
+        typeof stored.blur === "number"
+          ? Math.max(12, Math.min(42, stored.blur))
+          : DEFAULT_WIDGET_APPEARANCE.blur,
+      cornerRadius:
+        typeof stored.cornerRadius === "number"
+          ? Math.max(16, Math.min(34, stored.cornerRadius))
+          : DEFAULT_WIDGET_APPEARANCE.cornerRadius,
+      showQuickPicks:
+        typeof stored.showQuickPicks === "boolean"
+          ? stored.showQuickPicks
+          : DEFAULT_WIDGET_APPEARANCE.showQuickPicks,
+      showSpectrum:
+        typeof stored.showSpectrum === "boolean"
+          ? stored.showSpectrum
+          : DEFAULT_WIDGET_APPEARANCE.showSpectrum,
+    };
+  });
   const [systemWidgetPinned, setSystemWidgetPinned] = useState(false);
+  const [pinnedWidgets, setPinnedWidgets] = useState<WidgetKind[]>([]);
+  const [lockedWidgets, setLockedWidgets] = useState<Record<string, boolean>>({});
   const [openTrackMenu, setOpenTrackMenu] = useState<string | null>(null);
   const [homeRec, setHomeRec] = useState<HomeRecommendations | null>(null);
   const [homeRecLoading, setHomeRecLoading] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.4.6");
+  const [appVersion, setAppVersion] = useState("0.5.0");
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [updateChecking, setUpdateChecking] = useState(false);
@@ -508,6 +460,13 @@ export default function App() {
     toggleFavorite: () => {},
     seekTo: (_: number) => {},
     playTrackById: (_: string) => {},
+    removeQueuedTrack: (_id: string, _index: number) => {},
+    selectEqPreset: (_preset: EqPresetId) => {},
+    setSleepMinutes: (_minutes: number | null) => {},
+    playMix: () => {},
+    playFavorites: () => {},
+    playPlaylistById: (_id: string) => {},
+    openLyrics: () => {},
   });
   const liveQueue = useRef(queue);
   liveQueue.current = queue;
@@ -597,6 +556,7 @@ export default function App() {
         reduced?: boolean;
         auraTheme?: AuraThemeId;
         glassTuning?: GlassTuning;
+        widgetAppearance?: Partial<WidgetAppearance>;
         volume?: number;
         eqPreset?: EqPresetId;
         eqBands?: { bass?: unknown; mid?: unknown; treble?: unknown };
@@ -607,6 +567,31 @@ export default function App() {
         if (prefs?.auraTheme && Object.hasOwn(AURA_THEMES, prefs.auraTheme))
           setAuraTheme(prefs.auraTheme);
         if (prefs?.glassTuning) setGlassTuning(prefs.glassTuning);
+        if (prefs?.widgetAppearance) {
+          const w = prefs.widgetAppearance;
+          setWidgetAppearance({
+            opacity:
+              typeof w.opacity === "number"
+                ? Math.max(0.45, Math.min(0.95, w.opacity))
+                : DEFAULT_WIDGET_APPEARANCE.opacity,
+            blur:
+              typeof w.blur === "number"
+                ? Math.max(12, Math.min(42, w.blur))
+                : DEFAULT_WIDGET_APPEARANCE.blur,
+            cornerRadius:
+              typeof w.cornerRadius === "number"
+                ? Math.max(16, Math.min(34, w.cornerRadius))
+                : DEFAULT_WIDGET_APPEARANCE.cornerRadius,
+            showQuickPicks:
+              typeof w.showQuickPicks === "boolean"
+                ? w.showQuickPicks
+                : DEFAULT_WIDGET_APPEARANCE.showQuickPicks,
+            showSpectrum:
+              typeof w.showSpectrum === "boolean"
+                ? w.showSpectrum
+                : DEFAULT_WIDGET_APPEARANCE.showSpectrum,
+          });
+        }
         if (
           typeof prefs?.volume === "number" &&
           prefs.volume >= 0 &&
@@ -629,9 +614,25 @@ export default function App() {
     void backend.appVersion().then((v) => { if (active && v) setAppVersion(v); }).catch(() => {});
     if (!android) {
       void backend.widgetPinned().then((p) => { if (active) setSystemWidgetPinned(p); }).catch(() => {});
+      void backend.pinnedWidgets().then((s) => {
+        if (!active) return;
+        setPinnedWidgets(s.pinned ?? []);
+        setLockedWidgets(s.locked ?? {});
+      }).catch(() => {});
     }
     const offPinned = listen<boolean>("widget-pinned-changed", (e) => {
       if (active) setSystemWidgetPinned(Boolean(e.payload));
+    });
+    const offWidgetsChanged = listen<{
+      pinned?: WidgetKind[];
+      locked?: Record<string, boolean>;
+    }>("widgets-pinned-changed", (e) => {
+      if (!active || !e.payload) return;
+      if (Array.isArray(e.payload.pinned)) {
+        setPinnedWidgets(e.payload.pinned);
+        setSystemWidgetPinned(e.payload.pinned.length > 0);
+      }
+      if (e.payload.locked) setLockedWidgets(e.payload.locked);
     });
     const offProgress = listen<AppUpdateProgress>("app-update-progress", (e) => {
       if (active) setUpdateProgress(e.payload);
@@ -667,6 +668,7 @@ export default function App() {
       active = false;
       clearTimeout(updateTimer);
       void offPinned.then((f) => f());
+      void offWidgetsChanged.then((f) => f());
       void offProgress.then((f) => f());
     };
   }, []);
@@ -679,6 +681,7 @@ export default function App() {
           reduced,
           auraTheme,
           glassTuning,
+          widgetAppearance,
           volume,
           eqPreset,
           eqBands,
@@ -691,6 +694,7 @@ export default function App() {
     reduced,
     auraTheme,
     glassTuning,
+    widgetAppearance,
     volume,
     eqPreset,
     eqBands,
@@ -775,6 +779,9 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("dmusic-glass-tuning", JSON.stringify(glassTuning));
   }, [glassTuning]);
+  useEffect(() => {
+    localStorage.setItem("dmusic-widget-appearance", JSON.stringify(widgetAppearance));
+  }, [widgetAppearance]);
   useEffect(() => {
     localStorage.setItem("dmusic-eq-preset", JSON.stringify(eqPreset));
   }, [eqPreset]);
@@ -1136,15 +1143,18 @@ export default function App() {
       });
   }
 
-  function pinSystemWidget() {
+  function pinSystemWidget(kind: WidgetKind = "player") {
     if (!native) {
       showNotice("Ghim widget ra màn hình khả dụng trên ứng dụng DMusic (Windows & Android).");
       return;
     }
     void backend
-      .pinWidget()
+      .pinWidget(kind)
       .then((supported) => {
-        if (!android && supported) setSystemWidgetPinned(true);
+        if (!android && supported) {
+          setSystemWidgetPinned(true);
+          setPinnedWidgets((prev) => (prev.includes(kind) ? prev : [...prev, kind]));
+        }
         showNotice(
           supported
             ? android
@@ -1154,6 +1164,90 @@ export default function App() {
         );
       })
       .catch((e) => showNotice(backendMessage(e)));
+  }
+
+  function unpinSystemWidget(kind: WidgetKind) {
+    if (!native || android) return;
+    void backend
+      .unpinWidget(kind)
+      .then(() => {
+        setPinnedWidgets((prev) => prev.filter((k) => k !== kind));
+        showNotice("Đã bỏ ghim widget khỏi Desktop.");
+      })
+      .catch((e) => showNotice(backendMessage(e)));
+  }
+
+  function toggleWidgetLock(kind: WidgetKind | null, locked: boolean) {
+    if (!native || android) return;
+    void backend
+      .setWidgetLocked(kind, locked)
+      .then(() => {
+        showNotice(
+          locked
+            ? "Đã khóa bấm xuyên qua widget (bấm MỞ KHÓA ở khay hệ thống hoặc Studio để chỉnh lại)."
+            : "Đã mở khóa tương tác widget.",
+        );
+      })
+      .catch((e) => showNotice(backendMessage(e)));
+  }
+
+  function applyWidgetPack(pack: WidgetPackId) {
+    if (!native || android) return;
+    void backend
+      .applyWidgetPack(pack)
+      .then((active) => {
+        setPinnedWidgets(active);
+        setSystemWidgetPinned(active.length > 0);
+        showNotice(
+          pack === "clear"
+            ? "Đã gỡ toàn bộ widget trên Desktop."
+            : "Đã sắp xếp bộ widget ra góc màn hình Desktop.",
+        );
+      })
+      .catch((e) => showNotice(backendMessage(e)));
+  }
+
+  function playPersonalMix() {
+    const seed =
+      (native
+        ? [
+            ...(homeRec?.discover ?? []),
+            ...(homeRec?.shortcuts ?? []),
+          ].map(decorate)
+        : tracks)[0] ?? current;
+    if (seed && seed.id !== "idle") {
+      choose(seed, native ? undefined : tracks, { radio: native });
+    } else {
+      openCollection(collections[0]);
+    }
+  }
+
+  function playFavoritesList() {
+    const favList = allTracks.filter((t) => favorites.includes(t.id));
+    if (favList.length) {
+      choose(favList[0], favList);
+      navigate("favorites");
+    } else {
+      navigate("favorites");
+      showNotice("Chưa có bài hát yêu thích.");
+    }
+  }
+
+  function playPlaylistById(playlistId: string) {
+    const pl = playlists.find((p) => p.id === playlistId);
+    if (!pl) return;
+    const list = pl.ids
+      .map((id) => allTracks.find((t) => t.id === id))
+      .filter((t): t is Track => Boolean(t));
+    if (list.length) {
+      choose(list[0], list);
+      navigate("library");
+      setSelectedPlaylist(pl.id);
+    } else {
+      navigate("library");
+      setSelectedPlaylist(pl.id);
+      showNotice(`Playlist "${pl.name}" chưa có bài hát.`);
+    }
   }
 
   function choose(track: Track, list?: Track[], options?: { radio?: boolean }) {
@@ -1247,20 +1341,6 @@ export default function App() {
       await player.play();
 
       if (native) {
-        setLyricsData({ id: track.id, loading: true });
-        void backend
-          .lyrics(track.title, track.artist, track.duration, track.id)
-          .then((result) => {
-            setLyricsData((prev) =>
-              prev.id === track.id ? { id: track.id, loading: false, result } : prev,
-            );
-          })
-          .catch(() => {
-            setLyricsData((prev) =>
-              prev.id === track.id ? { id: track.id, loading: false } : prev,
-            );
-          });
-
         const idxInQueue = liveQueue.current.findIndex((x) => x.id === track.id);
         if (
           resolvedTrack(track) &&
@@ -1619,7 +1699,73 @@ export default function App() {
         choose(decorate(found), savedQueue?.some((t) => t.id === target) ? savedQueue.map(decorate) : undefined);
       }
     },
+    removeQueuedTrack: (id: string, index: number) => {
+      const latest = liveQueue.current;
+      const activeId = android && nativeReady.current ? nativeReady.current : current.id;
+      const activeIndex = latest.findIndex((track) => track.id === activeId);
+      const target = index > activeIndex && latest[index]?.id === id
+        ? index
+        : latest.findIndex((track, at) => at > activeIndex && track.id === id);
+      if (target >= 0) updateQueue(latest.filter((_, at) => at !== target));
+    },
+    selectEqPreset,
+    setSleepMinutes,
+    playMix: playPersonalMix,
+    playFavorites: playFavoritesList,
+    playPlaylistById,
+    openLyrics: () => {
+      setFullPlayerTab("lyrics");
+      setFullPlayer(true);
+    },
   };
+  useEffect(() => {
+    if (!current.id || current.id === "idle") {
+      setLyricsData({ id: "", loading: false });
+      return;
+    }
+    const cacheKey = `${current.id}:${lyricsRevision}`;
+    const cached = lyricsCacheRef.current.get(cacheKey);
+    if (cached) {
+      setLyricsData({ id: current.id, loading: false, result: cached });
+      return;
+    }
+    if (!native) {
+      setLyricsData({
+        id: current.id,
+        loading: false,
+        result: current.syncedLyrics
+          ? {
+              syncedLyrics: current.syncedLyrics,
+              plainLyrics: "",
+              source: "DMusic Sync",
+            }
+          : undefined,
+      });
+      return;
+    }
+    let cancelled = false;
+    setLyricsData({ id: current.id, loading: true });
+    void backend
+      .lyrics(
+        current.title,
+        current.artist,
+        Math.round(current.duration || duration || 0),
+        current.id,
+      )
+      .then((result) => {
+        if (cancelled) return;
+        if (result.syncedLyrics || result.plainLyrics) {
+          lyricsCacheRef.current.set(cacheKey, result);
+        }
+        setLyricsData({ id: current.id, loading: false, result });
+      })
+      .catch(() => {
+        if (!cancelled) setLyricsData({ id: current.id, loading: false });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [current.id, current.title, current.artist, current.duration, lyricsRevision]);
   useEffect(() => {
     if (!android) return;
     const consumePending = (id?: string) => {
@@ -1627,8 +1773,22 @@ export default function App() {
         __dmusicPendingWidgetTrackId?: string;
         __dmusicPendingWidgetTrack?: Track;
         __dmusicPendingWidgetTracks?: Track[];
+        __dmusicPendingWidgetMix?: string;
+        __dmusicPendingWidgetPlaylistId?: string;
         __dmusicWidgetPlayReady?: boolean;
       };
+      if (win.__dmusicPendingWidgetMix === "mix") {
+        win.__dmusicPendingWidgetMix = undefined;
+        nativeActions.current.playMix();
+      } else if (win.__dmusicPendingWidgetMix === "favorites") {
+        win.__dmusicPendingWidgetMix = undefined;
+        nativeActions.current.playFavorites();
+      }
+      if (win.__dmusicPendingWidgetPlaylistId) {
+        const plId = win.__dmusicPendingWidgetPlaylistId;
+        win.__dmusicPendingWidgetPlaylistId = undefined;
+        nativeActions.current.playPlaylistById(plId);
+      }
       const target = id || win.__dmusicPendingWidgetTrackId;
       if (!target) return;
       const pool = [
@@ -1648,13 +1808,26 @@ export default function App() {
       const detail = (e as CustomEvent<string>).detail;
       if (typeof detail === "string" && detail) consumePending(detail);
     };
+    const onWidgetMix = (e: Event) => {
+      const detail = (e as CustomEvent<string>).detail;
+      if (detail === "mix") nativeActions.current.playMix();
+      else if (detail === "favorites") nativeActions.current.playFavorites();
+    };
+    const onWidgetPlaylist = (e: Event) => {
+      const detail = (e as CustomEvent<string>).detail;
+      if (typeof detail === "string" && detail) nativeActions.current.playPlaylistById(detail);
+    };
     window.addEventListener("dmusic-widget-play-track", onWidgetPlay);
+    window.addEventListener("dmusic-widget-play-mix", onWidgetMix);
+    window.addEventListener("dmusic-widget-play-playlist", onWidgetPlaylist);
     const bridge = window as unknown as { __dmusicWidgetPlayReady?: boolean };
     bridge.__dmusicWidgetPlayReady = true;
     consumePending();
     return () => {
       bridge.__dmusicWidgetPlayReady = false;
       window.removeEventListener("dmusic-widget-play-track", onWidgetPlay);
+      window.removeEventListener("dmusic-widget-play-mix", onWidgetMix);
+      window.removeEventListener("dmusic-widget-play-playlist", onWidgetPlaylist);
     };
   }, [homeRec, allTracks]);
   useEffect(() => {
@@ -1666,6 +1839,9 @@ export default function App() {
       if (e.payload === "previous") nativeActions.current.skip(-1);
       if (e.payload === "next") nativeActions.current.skip(1);
       if (e.payload === "favorite") nativeActions.current.toggleFavorite();
+      if (e.payload === "play_mix") nativeActions.current.playMix();
+      if (e.payload === "play_favorites") nativeActions.current.playFavorites();
+      if (e.payload === "open_lyrics") nativeActions.current.openLyrics();
     });
     const offSeek = listen<number>("player-seek", (e) => {
       if (disposed) return;
@@ -1677,11 +1853,31 @@ export default function App() {
       if (disposed || typeof e.payload !== "string") return;
       nativeActions.current.playTrackById(e.payload);
     });
+    const offRemoveTrack = listen<{ id: string; index: number }>("player-remove-track", (e) => {
+      if (disposed || !e.payload?.id) return;
+      nativeActions.current.removeQueuedTrack(e.payload.id, e.payload.index ?? 0);
+    });
+    const offSetEq = listen<EqPresetId>("player-set-eq", (e) => {
+      if (disposed || typeof e.payload !== "string") return;
+      nativeActions.current.selectEqPreset(e.payload);
+    });
+    const offSetSleep = listen<number | null>("player-set-sleep", (e) => {
+      if (disposed) return;
+      nativeActions.current.setSleepMinutes(e.payload ?? null);
+    });
+    const offPlayPlaylist = listen<string>("player-play-playlist", (e) => {
+      if (disposed || typeof e.payload !== "string") return;
+      nativeActions.current.playPlaylistById(e.payload);
+    });
     return () => {
       disposed = true;
       void offAction.then((f) => f());
       void offSeek.then((f) => f());
       void offPlayTrack.then((f) => f());
+      void offRemoveTrack.then((f) => f());
+      void offSetEq.then((f) => f());
+      void offSetSleep.then((f) => f());
+      void offPlayPlaylist.then((f) => f());
     };
   }, []);
   const widgetQuickPicks = useMemo(() => {
@@ -1706,17 +1902,47 @@ export default function App() {
     }
     return out;
   }, [queue, homeRec, allTracks, current.id]);
+  const widgetQueuePayload = useMemo(() => {
+    const idx = queue.findIndex((t) => t.id === current.id);
+    return queue
+      .slice(Math.max(0, idx + 1), Math.max(0, idx + 1) + 6)
+      .map((t) => ({
+        id: t.id,
+        title: t.title,
+        artist: t.artist,
+        image: t.image || "/dmusic-icon.png",
+        duration: t.duration,
+      }));
+  }, [queue, current.id]);
+  const widgetPlaylistsPayload = useMemo(
+    () => playlists.slice(0, 4).map((p) => ({ id: p.id, name: p.name, count: p.ids.length })),
+    [playlists],
+  );
+  useEffect(() => {
+    if (!android || !preferencesReady) return;
+    void backend
+      .syncAndroidWidgetConfig({
+        appearance: widgetAppearance,
+        eqPreset,
+        sleepMinutes: sleepMinutes ?? 0,
+        favoritesCount: favorites.length,
+        playlists: widgetPlaylistsPayload,
+      })
+      .catch(() => {});
+  }, [preferencesReady, widgetAppearance, eqPreset, sleepMinutes, favorites.length, widgetPlaylistsPayload]);
   useEffect(() => {
     // Keep the snapshot current even before the widget window is opened.
     // Pin notifications may arrive while the main WebView is starting or suspended.
     if (!native || android) return;
     let lastSentAt = 0;
     let disposed = false;
+    const throttleMs = pinnedWidgets.includes("lyrics") ? 300 : 950;
     const push = (pos: number, dur: number) => {
       if (disposed) return;
       lastSentAt = Date.now();
       void invoke("publish_widget_state", {
         state: {
+          id: current.id,
           title: current.title,
           artist: current.artist,
           image: current.image,
@@ -1726,6 +1952,17 @@ export default function App() {
           liked,
           accent: trackAccent,
           quickPicks: widgetQuickPicks,
+          queue: widgetQueuePayload,
+          eqPreset,
+          sleepMinutes,
+          sleepRemainingSec,
+          syncedLyrics: lyricsData.result?.syncedLyrics || current.syncedLyrics || "",
+          plainLyrics: lyricsData.result?.plainLyrics || "",
+          lyricsHint: current.lyricsHint,
+          playlists: widgetPlaylistsPayload,
+          favoritesCount: favorites.length,
+          appearance: widgetAppearance,
+          glassTuning,
         },
       }).catch(() => {});
     };
@@ -1734,7 +1971,7 @@ export default function App() {
     const unsub = playbackTimeStore.subscribe(() => {
       const next = playbackTimeStore.getSnapshot();
       const now = Date.now();
-      if (now - lastSentAt >= 950) {
+      if (now - lastSentAt >= throttleMs) {
         push(next.position, duration || next.duration);
       }
     });
@@ -1742,7 +1979,25 @@ export default function App() {
       disposed = true;
       unsub();
     };
-  }, [systemWidgetPinned, current, playing, duration, liked, trackAccent, widgetQuickPicks]);
+  }, [
+    systemWidgetPinned,
+    pinnedWidgets,
+    current,
+    playing,
+    duration,
+    liked,
+    trackAccent,
+    widgetQuickPicks,
+    widgetQueuePayload,
+    eqPreset,
+    sleepMinutes,
+    sleepRemainingSec,
+    lyricsData,
+    widgetPlaylistsPayload,
+    favorites.length,
+    widgetAppearance,
+    glassTuning,
+  ]);
   useEffect(() => {
     if (!openTrackMenu) return;
     const onPointerDown = (e: PointerEvent) => {
@@ -1811,6 +2066,10 @@ export default function App() {
           nativeReady.current = state.id;
           setCurrent(prev => prev.id === state.id ? (prev.url === "native:player" ? prev : { ...prev, url: "native:player" }) : { ...(liveQueue.current.find(t => t.id === state.id) ?? { id: state.id, title: state.title, artist: state.artist, image: "", duration: state.duration, album: "" }), url: "native:player" });
           setPlaying(prev => prev === state.playing ? prev : state.playing);
+          if (state.eqPreset && EQ_PRESETS.some((p) => p.id === state.eqPreset)) {
+            const pId = state.eqPreset;
+            setEqPreset((prev) => (prev === pId ? prev : pId));
+          }
           playbackTimeStore.setTime(state.position, state.duration);
           setDuration(prev => Math.abs(prev - state.duration) < 0.5 ? prev : state.duration);
           if (state.position >= 5 && recordedTrack.current !== state.id) {
@@ -1841,6 +2100,8 @@ export default function App() {
   const widgetProps = {
     current,
     queue,
+    quickPicks: widgetQuickPicks,
+    playlists: widgetPlaylistsPayload,
     playing,
     duration,
     liked,
@@ -1853,29 +2114,38 @@ export default function App() {
     sleepRemainingSec,
     auraTheme,
     glassTuning,
+    widgetAppearance,
+    syncedLyrics: lyricsData.result?.syncedLyrics || current.syncedLyrics || "",
+    plainLyrics: lyricsData.result?.plainLyrics || "",
     isAndroid: android,
     systemWidgetPinned,
+    pinnedWidgets,
+    lockedWidgets,
     onTogglePlay: togglePlay,
     onSkip: skip,
     onSeek: seekTo,
     onToggleFavorite: toggleFavorite,
     onChooseTrack: (t: Track) => choose(t, liveQueue.current),
-    onRemoveQueuedTrack: (id: string, index: number) => {
-      const latest = liveQueue.current;
-      const activeId = android && nativeReady.current ? nativeReady.current : current.id;
-      const activeIndex = latest.findIndex((track) => track.id === activeId);
-      const target = index > activeIndex && latest[index]?.id === id
-        ? index
-        : latest.findIndex((track, at) => at > activeIndex && track.id === id);
-      if (target >= 0) updateQueue(latest.filter((_, at) => at !== target));
-    },
+    onPlayTrackById: (id: string) => nativeActions.current.playTrackById(id),
+    onRemoveQueuedTrack: (id: string, index: number) =>
+      nativeActions.current.removeQueuedTrack(id, index),
     onOpenCollection: openCollection,
     onSelectEqPreset: selectEqPreset,
     onSetSleepMinutes: setSleepMinutes,
     onUpdateGlassTuning: setGlassTuning,
+    onUpdateWidgetAppearance: setWidgetAppearance,
     onPinSystemWidget: pinSystemWidget,
+    onUnpinSystemWidget: unpinSystemWidget,
+    onToggleWidgetLock: toggleWidgetLock,
+    onApplyWidgetPack: applyWidgetPack,
+    onPlayMix: playPersonalMix,
+    onPlayFavorites: playFavoritesList,
+    onPlayPlaylist: playPlaylistById,
     onOpenWidgetStudio: () => navigate("widgets"),
-    onOpenFullPlayer: () => setFullPlayer(true),
+    onOpenFullPlayer: (tab: FullPlayerTab = "playing") => {
+      setFullPlayerTab(tab);
+      setFullPlayer(true);
+    },
   };
 
   function trackRows(list: Track[], options?: { radioOnSelect?: boolean }) {
@@ -2299,7 +2569,7 @@ export default function App() {
                 material="clear"
                 icon={systemWidgetPinned && !android ? <PinOff size={15} /> : <Pin size={15} />}
                 iconPosition="start"
-                onClick={pinSystemWidget}
+                onClick={() => pinSystemWidget()}
               >
                 {android
                   ? "Ghim ra màn hình chính"
@@ -2746,20 +3016,7 @@ export default function App() {
                 className="bg-[#d83943] text-white"
                 icon={<Play size={17} fill="currentColor" />}
                 iconPosition="start"
-                onClick={() => {
-                  const seed =
-                    (native
-                      ? [
-                          ...(homeRec?.discover ?? []),
-                          ...(homeRec?.shortcuts ?? []),
-                        ].map(decorate)
-                      : tracks)[0] ?? current;
-                  if (seed && seed.id !== "idle") {
-                    choose(seed, native ? undefined : tracks, { radio: native });
-                  } else {
-                    openCollection(collections[0]);
-                  }
-                }}
+                onClick={playPersonalMix}
               >
                 Phát Mix của bạn
               </GlassButton>
@@ -3049,7 +3306,7 @@ export default function App() {
       <button
         type="button"
         className="device-card"
-        onClick={pinSystemWidget}
+        onClick={() => pinSystemWidget()}
       >
         <Laptop size={18} />
         <span>
@@ -3253,7 +3510,7 @@ export default function App() {
               <IconButton
                 label={android ? "Ghim ra màn hình chính" : "Ghim widget ra Desktop"}
                 active={systemWidgetPinned && !android}
-                onClick={pinSystemWidget}
+                onClick={() => pinSystemWidget()}
               >
                 {systemWidgetPinned && !android ? <PinOff size={18} /> : <Pin size={18} />}
               </IconButton>
@@ -3284,7 +3541,7 @@ export default function App() {
                     </GlassMenuRadioGroup>
                   </GlassMenuGroup>
                   <GlassMenuSeparator />
-                  <GlassMenuItem onSelect={pinSystemWidget}>
+                  <GlassMenuItem onSelect={() => pinSystemWidget()}>
                     {android ? "Ghim ra màn hình chính" : "Ghim widget ra Desktop"}
                   </GlassMenuItem>
                   <GlassMenuItem onSelect={() => navigate("widgets")}>
@@ -3592,7 +3849,7 @@ export default function App() {
                   options={[
                     { value: "playing", label: "Đang chọn" },
                     { value: "queue", label: "Hàng đợi" },
-                    ...(native ? [{ value: "lyrics", label: "Lời bài hát" }] : []),
+                    { value: "lyrics", label: "Lời bài hát" },
                   ]}
                   className="right-glass-tabs"
                 />
@@ -3606,19 +3863,31 @@ export default function App() {
               {rightTab === "playing" ? (
                 nowPlaying
               ) : rightTab === "lyrics" ? (
-                <div className="queue-content">
+                <div className="queue-content right-lyrics-panel">
                   <h2>
                     Lời bài hát
-                    {lyricsData.result?.source && (
-                      <span>{lyricsData.result.source}</span>
+                    {(lyricsData.result?.source || current.syncedLyrics) && (
+                      <span>{lyricsData.result?.source || "DMusic Sync"}</span>
                     )}
+                    <button
+                      type="button"
+                      className="right-lyrics-expand"
+                      onClick={() => {
+                        setFullPlayerTab("lyrics");
+                        setFullPlayer(true);
+                      }}
+                    >
+                      <Maximize2 size={13} /> Phóng to
+                    </button>
                   </h2>
                   {lyricsData.loading ? (
                     <p className="muted">Đang tìm lời bài hát…</p>
-                  ) : lyricsData.result?.syncedLyrics ? (
+                  ) : lyricsData.result?.syncedLyrics || current.syncedLyrics ? (
                     <SyncedLyricsView
-                      syncedLyrics={lyricsData.result.syncedLyrics}
+                      syncedLyrics={lyricsData.result?.syncedLyrics || current.syncedLyrics || ""}
                       onSeek={seekTo}
+                      variant="compact"
+                      reduced={reduced}
                     />
                   ) : lyricsData.result?.plainLyrics ? (
                     <pre className="plain-lyrics-text">
@@ -3976,67 +4245,58 @@ export default function App() {
         </nav>
 
         {fullPlayer && (
-          <div
-            ref={fullPlayerDialog}
-            className="full-player"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Bài hát đang chọn"
-            style={{
-              background: `radial-gradient(ellipse 80% 60% at 50% 18%, ${trackAccent}55 0%, #110d1b 58%, #07060b 100%)`,
+          <FullPlayerModal
+            dialogRef={fullPlayerDialog}
+            current={current}
+            queue={queue}
+            playing={playing}
+            duration={duration}
+            liked={liked}
+            shuffle={shuffle}
+            repeat={repeat}
+            analyser={analyser}
+            reduced={reduced}
+            auraTheme={auraTheme}
+            trackAccent={trackAccent}
+            eqPreset={eqPreset}
+            eqBands={eqBands}
+            sleepMinutes={sleepMinutes}
+            sleepRemainingSec={sleepRemainingSec}
+            lyricsData={lyricsData}
+            activeTab={fullPlayerTab}
+            isAndroid={android}
+            lyricsPinned={pinnedWidgets.includes("lyrics")}
+            sourceLabel={
+              current.id.startsWith("yt:")
+                ? "YouTube · Phát trong DMusic"
+                : online(current)
+                  ? "YouTube Music · Phát trong DMusic"
+                  : directAudius(current)
+                    ? "Audius · Phát trong DMusic"
+                    : current.url || persistentLocal(current)
+                      ? "Tệp âm thanh trên thiết bị"
+                      : "Bài hát minh họa"
+            }
+            onChangeTab={setFullPlayerTab}
+            onClose={() => setFullPlayer(false)}
+            onTogglePlay={togglePlay}
+            onSkip={skip}
+            onSeek={seekTo}
+            onToggleFavorite={toggleFavorite}
+            onToggleShuffle={() => setShuffle(!shuffle)}
+            onToggleRepeat={() => setRepeat(!repeat)}
+            onChooseTrack={(t) => choose(t, liveQueue.current)}
+            onRemoveQueuedTrack={(id, index) =>
+              nativeActions.current.removeQueuedTrack(id, index)
+            }
+            onSelectEqPreset={selectEqPreset}
+            onSetSleepMinutes={setSleepMinutes}
+            onPinLyricsWidget={() => pinSystemWidget("lyrics")}
+            onRetryLyrics={() => {
+              lyricsCacheRef.current.clear();
+              setLyricsRevision((r) => r + 1);
             }}
-          >
-            <button
-              type="button"
-              className="full-player-close"
-              autoFocus
-              aria-label="Đóng màn hình bài hát"
-              onClick={() => setFullPlayer(false)}
-            >
-              <ChevronDown size={28} />
-            </button>
-            <span className="full-player-brand">DMusic</span>
-            <div className="full-player-inner">
-              {nowPlaying}
-              {current.lyricsHint && (
-                <div className="full-player-lyrics">
-                  {current.lyricsHint.map((line, idx) => (
-                    <p key={idx} className={idx === 0 ? "is-active" : ""}>
-                      {line}
-                    </p>
-                  ))}
-                  <small>Lời cảm hứng minh họa</small>
-                </div>
-              )}
-              <FullPlayerProgress
-                fallbackDuration={current.duration}
-                disabled={!current.url || !duration}
-                trackAccent={trackAccent}
-                onSeek={seekTo}
-              />
-              <div className="full-player-controls">
-                <IconButton label="Bài trước" onClick={() => skip(-1)}>
-                  <SkipBack size={26} fill="currentColor" />
-                </IconButton>
-                <GlassButton
-                  size="xl"
-                  material="tinted"
-                  className="bg-[#d83943] text-white !px-0 w-16"
-                  aria-label={playing ? "Tạm dừng" : "Phát nhạc"}
-                  onClick={togglePlay}
-                >
-                  {playing ? (
-                    <Pause fill="currentColor" />
-                  ) : (
-                    <Play fill="currentColor" />
-                  )}
-                </GlassButton>
-                <IconButton label="Bài tiếp theo" onClick={() => skip(1)}>
-                  <SkipForward size={26} fill="currentColor" />
-                </IconButton>
-              </div>
-            </div>
-          </div>
+          />
         )}
 
         <GlassToaster

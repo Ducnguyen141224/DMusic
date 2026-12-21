@@ -41,6 +41,13 @@ class PlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        val savedEq = getSharedPreferences("widget", MODE_PRIVATE).getString("eqPreset", "original")
+        gains = when (savedEq) {
+            "bass" -> doubleArrayOf(7.0, -1.0, 2.0)
+            "vocal" -> doubleArrayOf(-2.0, 5.0, 3.0)
+            "night" -> doubleArrayOf(4.0, -2.0, -3.0)
+            else -> doubleArrayOf(0.0, 0.0, 0.0)
+        }
         val player = ExoPlayer.Builder(this).build().apply {
             setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
             setHandleAudioBecomingNoisy(true)
@@ -172,6 +179,10 @@ class PlaybackService : MediaSessionService() {
         handler.removeCallbacks(sleep)
         sleepUntil = if (seconds > 0) SystemClock.elapsedRealtime() + seconds * 1000 else 0
         if (seconds > 0) handler.postDelayed(sleep, seconds * 1000)
+        if (seconds <= 0) {
+            getSharedPreferences("widget", MODE_PRIVATE).edit().putInt("sleepMinutes", 0).apply()
+        }
+        DMusicWidget.updateAll(this, session?.player)
     }
     fun setEqualizer(bass: Double, mid: Double, treble: Double) {
         gains = doubleArrayOf(bass, mid, treble)
