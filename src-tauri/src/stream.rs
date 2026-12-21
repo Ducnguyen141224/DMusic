@@ -1841,6 +1841,26 @@ async fn rewrite_m3u8(
     out
 }
 
+fn is_allowed_proxy_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if matches!(
+        trimmed,
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
+    ) {
+        return true;
+    }
+    let Some(rest) = trimmed
+        .strip_prefix("http://127.0.0.1")
+        .or_else(|| trimmed.strip_prefix("http://localhost"))
+    else {
+        return false;
+    };
+    rest.is_empty()
+        || rest
+            .strip_prefix(':')
+            .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+}
+
 async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io::Result<()> {
     let mut reader = BufReader::new(&mut socket);
     let mut request_line = String::new();
@@ -1855,6 +1875,7 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
     let path = parts[1].split('?').next().unwrap_or("");
 
     let mut range_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line).await?;
@@ -1862,13 +1883,25 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("range") {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("range") {
                 range_header = Some(v.trim().to_owned());
+            } else if key.eq_ignore_ascii_case("origin") {
+                origin_header = Some(v.trim().to_owned());
             }
         }
     }
 
     let socket = reader.into_inner();
+
+    if origin_header
+        .as_deref()
+        .is_some_and(|origin| !is_allowed_proxy_origin(origin))
+    {
+        return socket
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+    }
 
     if method.eq_ignore_ascii_case("OPTIONS") {
         return write_simple_response(socket, "204 No Content", "Content-Length: 0\r\n").await;
@@ -2458,5 +2491,17 @@ https://example.com/v450_aaclc.m3u8
             "streamingData": { "adaptiveFormats": [] }
         });
         assert_eq!(extract_loudness_db(&json), None);
+    }
+
+    #[test]
+    fn allows_only_local_and_tauri_proxy_origins() {
+        assert!(is_allowed_proxy_origin("tauri://localhost"));
+        assert!(is_allowed_proxy_origin("http://tauri.localhost"));
+        assert!(is_allowed_proxy_origin("https://tauri.localhost"));
+        assert!(is_allowed_proxy_origin("http://127.0.0.1:1420"));
+        assert!(is_allowed_proxy_origin("http://localhost:1420"));
+        assert!(!is_allowed_proxy_origin("https://evil.example"));
+        assert!(!is_allowed_proxy_origin("http://127.0.0.1.evil.example"));
+        assert!(!is_allowed_proxy_origin("http://localhost:abc"));
     }
 }
