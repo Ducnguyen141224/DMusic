@@ -33,22 +33,27 @@ export type AdvanceResult =
 
 const MAX_HISTORY = 100;
 
+function normalizeKeyText(value: string): string {
+  return value
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/\p{Diacritic}/gu, "")
+    .replace(/đ/g, "d");
+}
+
 export function normalizeTrackKey(track: Pick<Track, "title" | "artist">): string {
-  const cleanTitle = track.title
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
+  const cleanTitle = normalizeKeyText(track.title)
     .replace(/\([^)]*\)|\[[^\]]*\]/g, " ")
-    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
-  const cleanArtist = track.artist
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
+  const safeTitle = cleanTitle || normalizeKeyText(track.title).replace(/\s+/g, " ").trim();
+  const cleanArtist = normalizeKeyText(track.artist)
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
-  return `${cleanTitle}::${cleanArtist}`;
+  const safeArtist = cleanArtist || normalizeKeyText(track.artist).replace(/\s+/g, " ").trim();
+  return `${safeTitle}::${safeArtist}`;
 }
 
 export function fisherYates<T>(
