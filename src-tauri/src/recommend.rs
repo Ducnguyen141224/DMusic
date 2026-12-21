@@ -105,11 +105,228 @@ fn primary_artist(artist: &str) -> String {
         .to_lowercase()
 }
 
+fn has_vietnamese_diacritics(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            'đ' | 'Đ'
+                | 'ă'
+                | 'Ă'
+                | 'ơ'
+                | 'Ơ'
+                | 'ư'
+                | 'Ư'
+                | 'ạ'
+                | 'Ạ'
+                | 'ậ'
+                | 'Ậ'
+                | 'ặ'
+                | 'Ặ'
+                | 'ẹ'
+                | 'Ẹ'
+                | 'ệ'
+                | 'Ệ'
+                | 'ị'
+                | 'Ị'
+                | 'ọ'
+                | 'Ọ'
+                | 'ộ'
+                | 'Ộ'
+                | 'ợ'
+                | 'Ợ'
+                | 'ụ'
+                | 'Ụ'
+                | 'ự'
+                | 'Ự'
+                | 'ỵ'
+                | 'Ỵ'
+                | 'ả'
+                | 'Ả'
+                | 'ẩ'
+                | 'Ẩ'
+                | 'ẳ'
+                | 'Ẳ'
+                | 'ẻ'
+                | 'Ẻ'
+                | 'ể'
+                | 'Ể'
+                | 'ỉ'
+                | 'Ỉ'
+                | 'ỏ'
+                | 'Ỏ'
+                | 'ổ'
+                | 'Ổ'
+                | 'ở'
+                | 'Ở'
+                | 'ủ'
+                | 'Ủ'
+                | 'ử'
+                | 'Ử'
+                | 'ỷ'
+                | 'Ỷ'
+                | 'ã'
+                | 'Ã'
+                | 'ẫ'
+                | 'Ẫ'
+                | 'ẵ'
+                | 'Ẵ'
+                | 'ẽ'
+                | 'Ẽ'
+                | 'ễ'
+                | 'Ễ'
+                | 'ĩ'
+                | 'Ĩ'
+                | 'õ'
+                | 'Õ'
+                | 'ỗ'
+                | 'Ỗ'
+                | 'ỡ'
+                | 'Ỡ'
+                | 'ũ'
+                | 'Ũ'
+                | 'ữ'
+                | 'Ữ'
+                | 'ỹ'
+                | 'Ỹ'
+                | 'ầ'
+                | 'Ầ'
+                | 'ấ'
+                | 'Ấ'
+                | 'ề'
+                | 'Ề'
+                | 'ế'
+                | 'Ế'
+                | 'ồ'
+                | 'Ồ'
+                | 'ố'
+                | 'Ố'
+        )
+    })
+}
+
+const VN_HINT_TOKENS: &[&str] = &[
+    "nhạc việt",
+    "nhac viet",
+    "v-pop",
+    "vpop",
+    "bolero",
+    "sơn tùng",
+    "son tung",
+    "m-tp",
+    "mono",
+    "hieuthuhai",
+    "tlinh",
+    "wren evans",
+    "soobin",
+    "binz",
+    "karik",
+    "amee",
+    "erik",
+    "masew",
+    "k-icm",
+    "b ray",
+    "justatee",
+    "rhymastic",
+    "low g",
+    "obito",
+    "mck",
+    "grey d",
+    "chillies",
+    "mr. siro",
+    "quan a.p",
+    "quân a.p",
+    "hoàng dũng",
+    "đức phúc",
+    "hòa minzy",
+    "bích phương",
+    "mỹ tâm",
+    "tăng duy tân",
+    "phương ly",
+    "trúc nhân",
+    "phan mạnh quỳnh",
+    "bùi anh tuấn",
+    "noo phước thịnh",
+    "khắc việt",
+    "lê bảo bình",
+    "đạt g",
+    "hoàng thùy linh",
+    "thùy chi",
+    "hương tràm",
+    "bảo anh",
+    "tóc tiên",
+    "trung quân",
+    "văn mai hương",
+    "anh tú",
+    "đức trường",
+    "jack - j97",
+    "vũ.",
+];
+
+fn has_vietnamese_hint(s: &str) -> bool {
+    if has_vietnamese_diacritics(s) {
+        return true;
+    }
+    let lower = s.to_lowercase();
+    if VN_HINT_TOKENS.iter().any(|tok| lower.contains(tok)) {
+        return true;
+    }
+    // Match standalone short artist names like "min" carefully so English words like "minutes" don't match.
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w == "min")
+}
+
+pub fn is_vietnamese_track(title: &str, artist: &str, _id: &str) -> bool {
+    has_vietnamese_hint(title) || has_vietnamese_hint(artist)
+}
+
+fn diversify_tier(candidates: Vec<Track>, max_items: usize) -> Vec<Track> {
+    let mut remaining = candidates;
+    let mut result = Vec::with_capacity(max_items.min(remaining.len()));
+    let mut artist_counts: HashMap<String, usize> = HashMap::new();
+    let mut last_artist = String::new();
+
+    while result.len() < max_items && !remaining.is_empty() {
+        let pick_idx = remaining
+            .iter()
+            .position(|t| {
+                let a = primary_artist(&t.artist);
+                artist_counts.get(&a).copied().unwrap_or(0) < 2 && (a.is_empty() || a != last_artist)
+            })
+            .or_else(|| {
+                remaining.iter().position(|t| {
+                    let a = primary_artist(&t.artist);
+                    artist_counts.get(&a).copied().unwrap_or(0) < 2
+                })
+            })
+            .or(Some(0));
+        let Some(idx) = pick_idx else { break };
+        let item = remaining.remove(idx);
+        let a = primary_artist(&item.artist);
+        if !a.is_empty() {
+            *artist_counts.entry(a.clone()).or_insert(0) += 1;
+            last_artist = a;
+        }
+        result.push(item);
+    }
+    result
+}
+
 pub fn filter_and_diversify_radio(
     candidates: Vec<Track>,
     seed_title_key: Option<&str>,
     exclude_ids: &HashSet<String>,
     max_items: usize,
+) -> Vec<Track> {
+    filter_and_diversify_radio_with_lang(candidates, seed_title_key, exclude_ids, max_items, false)
+}
+
+pub fn filter_and_diversify_radio_with_lang(
+    candidates: Vec<Track>,
+    seed_title_key: Option<&str>,
+    exclude_ids: &HashSet<String>,
+    max_items: usize,
+    prefer_vietnamese: bool,
 ) -> Vec<Track> {
     let mut seen_ids = HashSet::new();
     let mut seen_titles = HashSet::new();
@@ -131,35 +348,31 @@ pub fn filter_and_diversify_radio(
         filtered.push(track);
     }
 
-    let mut remaining = filtered;
-    let mut result = Vec::with_capacity(max_items.min(remaining.len()));
-    let mut artist_counts: HashMap<String, usize> = HashMap::new();
-    let mut last_artist = String::new();
-
-    while result.len() < max_items && !remaining.is_empty() {
-        let pick_idx = remaining
-            .iter()
-            .position(|t| {
-                let a = primary_artist(&t.artist);
-                artist_counts.get(&a).copied().unwrap_or(0) < 2 && (a.is_empty() || a != last_artist)
-            })
-            .or_else(|| {
-                remaining.iter().position(|t| {
-                    let a = primary_artist(&t.artist);
-                    artist_counts.get(&a).copied().unwrap_or(0) < 2
-                })
-            })
-            .or_else(|| Some(0));
-        let Some(idx) = pick_idx else { break };
-        let item = remaining.remove(idx);
-        let a = primary_artist(&item.artist);
-        if !a.is_empty() {
-            *artist_counts.entry(a.clone()).or_insert(0) += 1;
-            last_artist = a;
-        }
-        result.push(item);
+    if !prefer_vietnamese {
+        return diversify_tier(filtered, max_items);
     }
-    result
+
+    let mut vn_tier = Vec::new();
+    let mut yt_other = Vec::new();
+    let mut aud_other = Vec::new();
+    for t in filtered {
+        if is_vietnamese_track(&t.title, &t.artist, &t.id) {
+            vn_tier.push(t);
+        } else if t.id.starts_with("aud:") {
+            aud_other.push(t);
+        } else {
+            yt_other.push(t);
+        }
+    }
+
+    let vn_out = diversify_tier(vn_tier, max_items);
+    if !vn_out.is_empty() {
+        return vn_out;
+    }
+
+    let mut other_tier = yt_other;
+    other_tier.extend(aud_other);
+    diversify_tier(other_tier, max_items)
 }
 
 pub fn greeting_for_hour(hour: u8) -> (&'static str, &'static str) {
@@ -212,6 +425,7 @@ pub async fn related_tracks(
         .unwrap_or_default();
     let title_key = (!title.trim().is_empty()).then(|| normalize_title_key(&title));
 
+    let seed_is_vn = is_vietnamese_track(&title, &artist, seed_id);
     let mut pool = Vec::new();
     if provider_enabled {
         if let Some(vid) = video_id(seed_id) {
@@ -230,28 +444,81 @@ pub async fn related_tracks(
         }
     }
 
-    let mut diversified =
-        filter_and_diversify_radio(pool, title_key.as_deref(), &excluded, 20);
+    let mut diversified = filter_and_diversify_radio_with_lang(
+        pool.clone(),
+        title_key.as_deref(),
+        &excluded,
+        20,
+        seed_is_vn,
+    );
 
     if diversified.len() < 8 {
         let mut fallback = Vec::new();
-        let primary = artist.split(',').next().unwrap_or("").trim().to_owned();
-        if let Ok(audius_res) = audius.list(store, primary, false).await {
-            fallback.extend(audius_res.tracks);
-        }
-        if fallback.len() < 8 {
-            if let Ok(audius_trend) = audius.list(store, String::new(), false).await {
-                fallback.extend(audius_trend.tracks);
+        let primary = artist.split([',', '&', '×']).next().unwrap_or("").trim().to_owned();
+        if provider_enabled {
+            if !primary.is_empty() {
+                let q = if seed_is_vn {
+                    format!("{primary} nhạc Việt")
+                } else {
+                    primary.clone()
+                };
+                if let Ok(found) = catalog.search(store, q, Kind::Tracks, false).await {
+                    fallback.extend(found.tracks);
+                }
+            }
+            if diversified.len() + fallback.len() < 12 {
+                if let Ok(charts) = catalog.charts(store, false).await {
+                    fallback.extend(charts.tracks);
+                }
+            }
+            if seed_is_vn {
+                let vn_count = diversified
+                    .iter()
+                    .chain(fallback.iter())
+                    .filter(|t| is_vietnamese_track(&t.title, &t.artist, &t.id))
+                    .count();
+                if vn_count < 8 {
+                    if let Ok(vpop) = catalog
+                        .search(store, "V-Pop thịnh hành".into(), Kind::Tracks, false)
+                        .await
+                    {
+                        fallback.extend(vpop.tracks);
+                    }
+                }
             }
         }
-        if provider_enabled && fallback.len() < 12 {
-            if let Ok(charts) = catalog.charts(store, false).await {
-                fallback.extend(charts.tracks);
+
+        if !provider_enabled || diversified.len() + fallback.len() < 4 {
+            if !primary.is_empty() {
+                if let Ok(audius_res) = audius.list(store, primary, false).await {
+                    fallback.extend(audius_res.tracks);
+                }
+            }
+            if !(seed_is_vn && provider_enabled) && diversified.len() + fallback.len() < 8 {
+                if let Ok(audius_trend) = audius.list(store, String::new(), false).await {
+                    fallback.extend(audius_trend.tracks);
+                }
             }
         }
-        let mut combined = diversified;
-        combined.extend(fallback);
-        diversified = filter_and_diversify_radio(combined, title_key.as_deref(), &excluded, 20);
+
+        let mut combined_raw = pool;
+        combined_raw.extend(fallback);
+        diversified = filter_and_diversify_radio_with_lang(
+            combined_raw.clone(),
+            title_key.as_deref(),
+            &excluded,
+            20,
+            seed_is_vn,
+        );
+        if diversified.is_empty() && !combined_raw.is_empty() {
+            diversified = filter_and_diversify_radio_with_lang(
+                combined_raw,
+                title_key.as_deref(),
+                &excluded,
+                20,
+                false,
+            );
+        }
     }
 
     let _ = store.upsert_tracks(&diversified);
@@ -268,7 +535,7 @@ pub async fn home_recommendations(
     refresh: bool,
 ) -> Result<HomeRecommendations> {
     let hour = local_hour.min(23);
-    let cache_key = format!("home_rec:{hour}");
+    let cache_key = format!("home_rec:v2:{hour}");
     if !refresh {
         if let Ok(Some((json, true))) = store.cache_get(&cache_key) {
             if let Ok(mut cached) = serde_json::from_str::<HomeRecommendations>(&json) {
@@ -360,7 +627,19 @@ pub async fn home_recommendations(
     for s in &seeds {
         seen_discover_ids.insert(s.id.clone());
     }
-    for t in audius_tracks.iter().chain(charts_tracks.iter()) {
+    let user_prefers_vn = seeds.is_empty()
+        || seeds
+            .iter()
+            .filter(|s| is_vietnamese_track(&s.title, &s.artist, &s.id))
+            .count()
+            * 2
+            >= seeds.len();
+    let explore_source: Vec<Track> = if !charts_tracks.is_empty() {
+        charts_tracks.clone()
+    } else {
+        audius_tracks.clone()
+    };
+    for t in &explore_source {
         if !seen_discover_ids.contains(&t.id) && !shortcut_seen.contains(&t.id) {
             explore_pool.push(t.clone());
         }
@@ -382,7 +661,22 @@ pub async fn home_recommendations(
             xi += 1;
         }
     }
-    let discover = filter_and_diversify_radio(combined_discover, None, &seen_discover_ids, 16);
+    let mut discover = filter_and_diversify_radio_with_lang(
+        combined_discover.clone(),
+        None,
+        &seen_discover_ids,
+        16,
+        user_prefers_vn,
+    );
+    if user_prefers_vn && discover.len() < 6 {
+        discover = filter_and_diversify_radio_with_lang(
+            combined_discover,
+            None,
+            &seen_discover_ids,
+            16,
+            false,
+        );
+    }
 
     // 3. New Releases (from subscribed channels within 28 days, padded with top artists/charts)
     let mut new_releases = Vec::new();
@@ -517,5 +811,59 @@ mod tests {
         // Artist B should not appear back-to-back before Artist C
         assert_eq!(out[0].artist, "Artist B");
         assert_eq!(out[1].artist, "Artist C");
+    }
+
+    #[test]
+    fn detects_vietnamese_tracks_including_english_titled_vpop() {
+        assert!(is_vietnamese_track("Nàng Thơ", "Hoàng Dũng", "ytm:1"));
+        assert!(is_vietnamese_track("SUPERCAR", "Sơn Tùng M-TP", "ytm:2"));
+        assert!(is_vietnamese_track("Waiting For You", "MONO", "ytm:3"));
+        assert!(!is_vietnamese_track("Blinding Lights", "The Weeknd", "ytm:4"));
+        assert!(!is_vietnamese_track("Str8 MissiLLz Mix", "@iLLPeTiLL", "aud:5"));
+    }
+
+    #[test]
+    fn vietnamese_seed_drops_english_drift_tracks() {
+        let mut candidates = Vec::new();
+        for i in 1..=9 {
+            candidates.push(mk(
+                &format!("ytm:vn{i}"),
+                &format!("Bản Tình Ca Số {i}"),
+                &format!("Ca Sĩ {i}"),
+            ));
+        }
+        candidates.push(mk("ytm:en1", "Midnight City", "M83"));
+        candidates.push(mk("aud:en2", "Str8 MissiLLz Mix", "@iLLPeTiLL"));
+        candidates.push(mk("ytm:en3", "Coldplay Viva", "Coldplay"));
+
+        let out = filter_and_diversify_radio_with_lang(
+            candidates,
+            None,
+            &HashSet::new(),
+            20,
+            true,
+        );
+        assert_eq!(out.len(), 9);
+        assert!(out
+            .iter()
+            .all(|t| is_vietnamese_track(&t.title, &t.artist, &t.id)));
+    }
+
+    #[test]
+    fn english_seed_preserves_english_tracks() {
+        let candidates = vec![
+            mk("ytm:en1", "Blinding Lights", "The Weeknd"),
+            mk("ytm:en2", "Levitating", "Dua Lipa"),
+            mk("ytm:vn1", "Nàng Thơ", "Hoàng Dũng"),
+        ];
+        let out = filter_and_diversify_radio_with_lang(
+            candidates,
+            None,
+            &HashSet::new(),
+            10,
+            false,
+        );
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].id, "ytm:en1");
     }
 }

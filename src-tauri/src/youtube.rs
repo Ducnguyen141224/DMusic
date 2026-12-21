@@ -2,7 +2,7 @@ use std::{
     collections::{hash_map::DefaultHasher, HashMap, HashSet},
     hash::{Hash, Hasher},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use reqwest::Client;
@@ -11,7 +11,7 @@ use rustypipe::{
     model::{
         richtext::ToPlaintext, ChannelItem, Thumbnail, UrlTarget, VideoItem,
     },
-    param::{Country, Language},
+    param::{ChannelVideoTab, Country, Language},
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::sync::{Mutex, Semaphore};
@@ -132,6 +132,53 @@ fn valid_video_id(id: &str) -> bool {
     id.len() == 11 && valid_id(id, 11)
 }
 
+fn current_unix_ts() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn estimate_published_at(published_text: &str, now_ts: i64) -> Option<i64> {
+    let lower = published_text.replace('\u{a0}', " ").to_lowercase();
+    let trimmed = lower.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut tokens = trimmed.split_whitespace().peekable();
+    let mut number: Option<i64> = None;
+    let mut unit_mult: Option<i64> = None;
+
+    while let Some(tok) = tokens.next() {
+        let clean_tok = tok.trim_matches(|c: char| !c.is_alphanumeric());
+        if let Ok(n) = clean_tok.parse::<i64>() {
+            number = Some(n);
+            continue;
+        }
+        let mult = match clean_tok {
+            "giây" | "second" | "seconds" | "sec" => Some(1),
+            "phút" | "minute" | "minutes" | "min" => Some(60),
+            "giờ" | "tiếng" | "hour" | "hours" | "hr" => Some(3_600),
+            "ngày" | "hôm" | "day" | "days" => Some(86_400),
+            "tuần" | "week" | "weeks" => Some(7 * 86_400),
+            "tháng" | "month" | "months" => Some(30 * 86_400),
+            "năm" | "year" | "years" => Some(365 * 86_400),
+            _ => None,
+        };
+        if let Some(m) = mult {
+            unit_mult = Some(m);
+            break;
+        }
+    }
+
+    if trimmed.contains("hôm qua") || trimmed.contains("yesterday") {
+        return Some(now_ts.saturating_sub(86_400));
+    }
+
+    let n = number.unwrap_or(1).max(0);
+    unit_mult.map(|m| now_ts.saturating_sub(n.saturating_mul(m)))
+}
+
 fn map_video(item: VideoItem) -> Option<YtVideo> {
     if item.is_upcoming || item.is_short || !valid_video_id(&item.id) {
         return None;
@@ -153,6 +200,13 @@ fn map_video(item: VideoItem) -> Option<YtVideo> {
             chosen
         }
     };
+    let published_text = item.publish_date_txt.unwrap_or_default();
+    let now_ts = current_unix_ts();
+    let published_at = item
+        .publish_date
+        .map(|d| d.unix_timestamp())
+        .or_else(|| if item.is_live { Some(now_ts) } else { None })
+        .or_else(|| estimate_published_at(&published_text, now_ts));
     Some(YtVideo {
         id: item.id,
         title: item.name,
@@ -163,8 +217,8 @@ fn map_video(item: VideoItem) -> Option<YtVideo> {
         thumbnail,
         duration: item.duration.unwrap_or(0),
         view_count: item.view_count,
-        published_at: item.publish_date.map(|d| d.unix_timestamp()),
-        published_text: item.publish_date_txt.unwrap_or_default(),
+        published_at,
+        published_text,
         is_live: item.is_live,
     })
 }
@@ -545,7 +599,143 @@ fn home_cache_key(subs: &[Subscription]) -> String {
     ids.truncate(16);
     let mut hasher = DefaultHasher::new();
     ids.hash(&mut hasher);
-    format!("yt:home:v3:vn:{:x}", hasher.finish())
+    format!("yt:home:v4:vn:{:x}", hasher.finish())
+}
+
+fn backfill_channel_meta(videos: &mut [YtVideo], ch_id: &str, ch_name: &str, ch_avatar: &str, verified: bool) {
+    for v in videos {
+        if v.channel_id.is_empty() {
+            v.channel_id = ch_id.to_owned();
+        }
+        if v.channel_name == "YouTube" || v.channel_name.is_empty() {
+            v.channel_name = ch_name.to_owned();
+        }
+        if v.channel_avatar.is_empty() && !ch_avatar.is_empty() {
+            v.channel_avatar = ch_avatar.to_owned();
+        }
+        if !v.channel_verified && verified {
+            v.channel_verified = true;
+        }
+    }
+}
+
+fn sort_feed_videos(videos: &mut [YtVideo]) {
+    videos.sort_by(|a, b| {
+        b.is_live
+            .cmp(&a.is_live)
+            .then_with(|| {
+                if a.is_live && b.is_live {
+                    b.view_count.cmp(&a.view_count)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| b.published_at.cmp(&a.published_at))
+    });
+}
+
+fn merge_pair(existing: &mut YtVideo, incoming: YtVideo, prefer_incoming_ts: bool) {
+    if incoming.is_live {
+        existing.is_live = true;
+    }
+    if existing.duration == 0 && incoming.duration > 0 {
+        existing.duration = incoming.duration;
+    }
+    if existing.view_count.is_none() && incoming.view_count.is_some() {
+        existing.view_count = incoming.view_count;
+    }
+    if existing.channel_avatar.is_empty() && !incoming.channel_avatar.is_empty() {
+        existing.channel_avatar = incoming.channel_avatar;
+    }
+    if existing.channel_id.is_empty() && !incoming.channel_id.is_empty() {
+        existing.channel_id = incoming.channel_id;
+    }
+    if (existing.channel_name == "YouTube" || existing.channel_name.is_empty())
+        && !incoming.channel_name.is_empty()
+    {
+        existing.channel_name = incoming.channel_name;
+    }
+    if !existing.channel_verified && incoming.channel_verified {
+        existing.channel_verified = true;
+    }
+    if existing.published_text.is_empty() && !incoming.published_text.is_empty() {
+        existing.published_text = incoming.published_text;
+    }
+    if existing.published_at.is_none() || (prefer_incoming_ts && incoming.published_at.is_some()) {
+        existing.published_at = incoming.published_at;
+    }
+}
+
+pub fn merge_videos_and_streams(videos: Vec<YtVideo>, streams: Vec<YtVideo>) -> Vec<YtVideo> {
+    let mut combined: Vec<YtVideo> = Vec::with_capacity(videos.len() + streams.len());
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for v in videos.into_iter().chain(streams.into_iter()) {
+        if let Some(&idx) = index.get(&v.id) {
+            merge_pair(&mut combined[idx], v, false);
+        } else {
+            index.insert(v.id.clone(), combined.len());
+            combined.push(v);
+        }
+    }
+    sort_feed_videos(&mut combined);
+    combined
+}
+
+pub fn merge_subscription_items(
+    rss_items: Vec<YtVideo>,
+    live_items: Vec<YtVideo>,
+    max_total: usize,
+) -> Vec<YtVideo> {
+    let mut combined: Vec<YtVideo> = Vec::with_capacity(rss_items.len() + live_items.len());
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for v in rss_items {
+        if let Some(&idx) = index.get(&v.id) {
+            merge_pair(&mut combined[idx], v, false);
+        } else {
+            index.insert(v.id.clone(), combined.len());
+            combined.push(v);
+        }
+    }
+    for v in live_items {
+        if let Some(&idx) = index.get(&v.id) {
+            merge_pair(&mut combined[idx], v, false);
+        } else {
+            index.insert(v.id.clone(), combined.len());
+            combined.push(v);
+        }
+    }
+
+    sort_feed_videos(&mut combined);
+    if combined.len() <= max_total {
+        return combined;
+    }
+
+    // Balanced retention: guarantee at least 2 recent items per distinct channel before filling cap
+    let mut out = Vec::with_capacity(max_total);
+    let mut overflow = Vec::new();
+    let mut channel_counts: HashMap<String, usize> = HashMap::new();
+    for v in combined {
+        if v.is_live {
+            out.push(v);
+            continue;
+        }
+        let count = channel_counts.entry(v.channel_id.clone()).or_insert(0);
+        if *count < 2 && out.len() < max_total {
+            *count += 1;
+            out.push(v);
+        } else {
+            overflow.push(v);
+        }
+    }
+    for v in overflow {
+        if out.len() >= max_total {
+            break;
+        }
+        out.push(v);
+    }
+    sort_feed_videos(&mut out);
+    out.truncate(max_total);
+    out
 }
 
 fn merge_home_videos(
@@ -659,7 +849,7 @@ fn subs_cache_key(subs: &[Subscription]) -> String {
     ids.sort_unstable();
     let mut hasher = DefaultHasher::new();
     ids.hash(&mut hasher);
-    format!("yt:subs:{:x}", hasher.finish())
+    format!("yt:subs:v2:{:x}", hasher.finish())
 }
 
 impl YouTube {
@@ -946,6 +1136,41 @@ impl YouTube {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("")
                     .to_owned();
+                let mut is_live = false;
+                if let Some(badges) = cv.get("badges").and_then(serde_json::Value::as_array) {
+                    for b in badges {
+                        let style = b
+                            .pointer("/metadataBadgeRenderer/style")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let label = b
+                            .pointer("/metadataBadgeRenderer/label")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        if style.contains("LIVE")
+                            || label.eq_ignore_ascii_case("LIVE")
+                            || label.eq_ignore_ascii_case("TRỰC TIẾP")
+                        {
+                            is_live = true;
+                        }
+                    }
+                }
+                if !is_live {
+                    if let Some(overlays) = cv
+                        .get("thumbnailOverlays")
+                        .and_then(serde_json::Value::as_array)
+                    {
+                        for ov in overlays {
+                            let style = ov
+                                .pointer("/thumbnailOverlayTimeStatusRenderer/style")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("");
+                            if style.eq_ignore_ascii_case("LIVE") {
+                                is_live = true;
+                            }
+                        }
+                    }
+                }
                 videos.push(YtVideo {
                     id,
                     title,
@@ -956,9 +1181,13 @@ impl YouTube {
                     thumbnail,
                     duration,
                     view_count,
-                    published_at: None,
+                    published_at: if is_live {
+                        Some(current_unix_ts())
+                    } else {
+                        estimate_published_at(&published_text, current_unix_ts())
+                    },
                     published_text,
-                    is_live: false,
+                    is_live,
                 });
             }
         }
@@ -1000,17 +1229,25 @@ impl YouTube {
             }
         }
 
-        // Source B: Personalized YouTube recommendations from /next seeded by subscribed channels.
+        // Source B: Personalized YouTube recommendations from /next seeded by subscribed channels,
+        // plus active subscribed livestreams.
         let mut excluded_ids: HashSet<String> = HashSet::new();
         let mut recommended: Vec<YtVideo> = Vec::new();
+        let mut subs_live: Vec<YtVideo> = Vec::new();
         if !subs.is_empty() {
             let mut seed_ids: Vec<String> = Vec::new();
             let mut seen_channels: HashSet<String> = HashSet::new();
             if let Ok(Some((subs_cached, _))) = cached::<YtFeedResult>(store, &subs_cache_key(&subs))
             {
                 for v in subs_cached.videos {
-                    excluded_ids.insert(v.id.clone());
-                    if seed_ids.len() < 3
+                    if v.is_live {
+                        if subs_live.len() < 3 {
+                            subs_live.push(v.clone());
+                        }
+                    } else {
+                        excluded_ids.insert(v.id.clone());
+                    }
+                    if seed_ids.len() < 5
                         && !v.channel_id.is_empty()
                         && seen_channels.insert(v.channel_id.clone())
                     {
@@ -1020,7 +1257,8 @@ impl YouTube {
             }
             if seed_ids.is_empty() {
                 let mut rss_set = tokio::task::JoinSet::new();
-                for sub in subs.iter().take(3) {
+                let step = (subs.len() / 4).max(1);
+                for sub in subs.iter().step_by(step).take(4) {
                     let client = self.client.clone();
                     let ch_id = sub.channel_id.clone();
                     rss_set.spawn(async move {
@@ -1037,7 +1275,7 @@ impl YouTube {
                         for v in feed.videos {
                             if valid_video_id(&v.id) {
                                 excluded_ids.insert(v.id.clone());
-                                if !picked && seed_ids.len() < 3 {
+                                if !picked && seed_ids.len() < 4 {
                                     seed_ids.push(v.id);
                                     picked = true;
                                 }
@@ -1087,6 +1325,11 @@ impl YouTube {
                         }
                     }
                 }
+            }
+            if !subs_live.is_empty() {
+                let mut combined_rec = subs_live;
+                combined_rec.extend(recommended);
+                recommended = combined_rec;
             }
         }
 
@@ -1220,31 +1463,34 @@ impl YouTube {
             return Ok(cached);
         }
 
-        let sub_map: HashMap<String, Subscription> = subs
+        let sub_list: Vec<Subscription> = subs.into_iter().take(120).collect();
+        let sub_map: HashMap<String, Subscription> = sub_list
             .iter()
             .map(|s| (s.channel_id.clone(), s.clone()))
             .collect();
-        let sem = Arc::new(Semaphore::new(6));
-        let mut set = tokio::task::JoinSet::new();
+        let rss_sem = Arc::new(Semaphore::new(8));
+        let mut rss_set = tokio::task::JoinSet::new();
 
-        for sub in subs.into_iter().take(120) {
+        for sub in &sub_list {
             let client = self.client.clone();
-            let permit_sem = sem.clone();
-            set.spawn(async move {
+            let permit_sem = rss_sem.clone();
+            let ch_id = sub.channel_id.clone();
+            rss_set.spawn(async move {
                 let Ok(_permit) = permit_sem.acquire_owned().await else {
                     return None;
                 };
                 let q = client.query().lang(Language::Vi).country(Country::Vn);
-                tokio::time::timeout(Duration::from_secs(8), q.channel_rss(&sub.channel_id))
+                tokio::time::timeout(Duration::from_secs(8), q.channel_rss(&ch_id))
                     .await
                     .ok()
                     .and_then(|res| res.ok())
             });
         }
 
-        let mut merged = Vec::new();
+        let mut rss_items = Vec::new();
+        let mut channel_latest_rss: HashMap<String, i64> = HashMap::new();
         let mut had_success = false;
-        while let Some(joined) = set.join_next().await {
+        while let Some(joined) = rss_set.join_next().await {
             if let Ok(Some(feed)) = joined {
                 had_success = true;
                 let sub_meta = sub_map.get(&feed.id);
@@ -1262,13 +1508,21 @@ impl YouTube {
                         format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", v.id)
                     };
                     let ts = v.publish_date.unix_timestamp();
+                    channel_latest_rss
+                        .entry(feed.id.clone())
+                        .and_modify(|prev| {
+                            if ts > *prev {
+                                *prev = ts;
+                            }
+                        })
+                        .or_insert(ts);
                     let date_txt = format!(
                         "{:02}/{:02}/{}",
                         v.publish_date.day(),
                         u8::from(v.publish_date.month()),
                         v.publish_date.year()
                     );
-                    merged.push(YtVideo {
+                    rss_items.push(YtVideo {
                         id: v.id,
                         title: v.name,
                         channel_id: feed.id.clone(),
@@ -1290,7 +1544,70 @@ impl YouTube {
             }
         }
 
-        if !had_success {
+        // Phase 2: Live-tab enrichment so livestreams & stream VODs (often excluded from RSS) appear cleanly.
+        let mut live_candidates: Vec<Subscription> = sub_list;
+        live_candidates.sort_by_key(|s| {
+            let name_lower = s.name.to_lowercase();
+            let stream_hint = name_lower.contains("live")
+                || name_lower.contains("stream")
+                || name_lower.contains("gam")
+                || name_lower.contains("bô")
+                || name_lower.contains("bo");
+            let missing_rss = !channel_latest_rss.contains_key(&s.channel_id);
+            let latest_ts = channel_latest_rss.get(&s.channel_id).copied().unwrap_or(0);
+            (!missing_rss, !stream_hint, latest_ts)
+        });
+        live_candidates.truncate(80);
+
+        let live_sem = Arc::new(Semaphore::new(10));
+        let mut live_set = tokio::task::JoinSet::new();
+        for sub in live_candidates {
+            let client = self.client.clone();
+            let permit_sem = live_sem.clone();
+            live_set.spawn(async move {
+                let Ok(_permit) = permit_sem.acquire_owned().await else {
+                    return None;
+                };
+                let q = client.query().lang(Language::Vi).country(Country::Vn);
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    q.channel_videos_tab(&sub.channel_id, ChannelVideoTab::Live),
+                )
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+                .map(|ch| (sub.channel_id, ch))
+            });
+        }
+
+        let mut live_items = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(9);
+        while let Ok(Some(joined)) = tokio::time::timeout_at(deadline, live_set.join_next()).await {
+            if let Ok(Some((ch_id, ch))) = joined {
+                had_success = true;
+                let sub_meta = sub_map.get(&ch_id);
+                let ch_name = sub_meta
+                    .map(|s| s.name.clone())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| ch.name.clone());
+                let ch_avatar = {
+                    let av = best_thumb(&ch.avatar);
+                    if !av.is_empty() {
+                        av
+                    } else {
+                        sub_meta.map(|s| s.avatar.clone()).unwrap_or_default()
+                    }
+                };
+                let verified = ch.verification.verified();
+                let mut vids: Vec<YtVideo> =
+                    map_videos(ch.content.items).into_iter().take(6).collect();
+                backfill_channel_meta(&mut vids, &ch_id, &ch_name, &ch_avatar, verified);
+                live_items.extend(vids);
+            }
+        }
+        live_set.abort_all();
+
+        if !had_success && live_items.is_empty() {
             if let Some((mut cached, _)) = cache {
                 cached.source = CacheSource::StaleCache;
                 return Ok(cached);
@@ -1298,20 +1615,19 @@ impl YouTube {
             return Err(AppError::ProviderUnavailable);
         }
 
-        merged.sort_by(|a, b| b.published_at.cmp(&a.published_at));
-        let mut seen = HashSet::new();
-        merged.retain(|v| seen.insert(v.id.clone()));
-        merged.truncate(90);
+        let merged = merge_subscription_items(rss_items, live_items, 160);
 
         let result = YtFeedResult {
             videos: merged,
             channels: Vec::new(),
             source: CacheSource::Live,
         };
-        store.cache_put_raw(
-            &key,
-            &serde_json::to_string(&result).map_err(|_| AppError::Storage)?,
-        )?;
+        if !result.videos.is_empty() {
+            store.cache_put_raw(
+                &key,
+                &serde_json::to_string(&result).map_err(|_| AppError::Storage)?,
+            )?;
+        }
         Ok(result)
     }
 
@@ -1403,61 +1719,64 @@ impl YouTube {
             }
         };
 
-        let key = format!("yt:channel:{channel_id}");
+        let key = format!("yt:channel:v2:{channel_id}");
         let cache = cached::<YtChannelPage>(store, &key)?;
         if let Some((mut cached, true)) = cache.as_ref().filter(|_| !refresh).cloned() {
             cached.source = CacheSource::Cache;
             return Ok(cached);
         }
 
-        match self.request(q.channel_videos(&channel_id)).await {
-            Ok(ch) => {
-                let avatar = best_thumb(&ch.avatar);
-                let verified = ch.verification.verified();
-                let channel = YtChannel {
-                    id: ch.id.clone(),
-                    name: ch.name.clone(),
-                    handle: ch.handle.clone(),
-                    avatar: avatar.clone(),
-                    banner: best_thumb(&ch.banner),
-                    subscriber_count: ch.subscriber_count,
-                    video_count: ch.video_count,
-                    description: ch.description,
-                    verified,
-                };
-                let mut videos = map_videos(ch.content.items);
-                for v in &mut videos {
-                    if v.channel_id.is_empty() {
-                        v.channel_id = channel.id.clone();
-                    }
-                    if v.channel_name == "YouTube" || v.channel_name.is_empty() {
-                        v.channel_name = channel.name.clone();
-                    }
-                    if v.channel_avatar.is_empty() {
-                        v.channel_avatar = avatar.clone();
-                    }
-                    if !v.channel_verified {
-                        v.channel_verified = verified;
-                    }
-                }
-                let page = YtChannelPage {
-                    channel,
-                    videos,
-                    source: CacheSource::Live,
-                };
-                store.cache_put_raw(
-                    &key,
-                    &serde_json::to_string(&page).map_err(|_| AppError::Storage)?,
-                )?;
-                Ok(page)
+        let videos_fut = tokio::time::timeout(
+            Duration::from_secs(10),
+            q.channel_videos(&channel_id),
+        );
+        let live_fut = tokio::time::timeout(
+            Duration::from_secs(10),
+            q.channel_videos_tab(&channel_id, ChannelVideoTab::Live),
+        );
+        let (videos_res, live_res) = tokio::join!(videos_fut, live_fut);
+        let videos_ch = videos_res.ok().and_then(|r| r.ok());
+        let live_ch = live_res.ok().and_then(|r| r.ok());
+
+        if let Some(meta_ch) = videos_ch.as_ref().or(live_ch.as_ref()) {
+            let avatar = best_thumb(&meta_ch.avatar);
+            let verified = meta_ch.verification.verified();
+            let channel = YtChannel {
+                id: meta_ch.id.clone(),
+                name: meta_ch.name.clone(),
+                handle: meta_ch.handle.clone(),
+                avatar: avatar.clone(),
+                banner: best_thumb(&meta_ch.banner),
+                subscriber_count: meta_ch.subscriber_count,
+                video_count: meta_ch.video_count,
+                description: meta_ch.description.clone(),
+                verified,
+            };
+            let mut reg_videos = videos_ch
+                .map(|c| map_videos(c.content.items))
+                .unwrap_or_default();
+            let mut live_videos = live_ch
+                .map(|c| map_videos(c.content.items))
+                .unwrap_or_default();
+            backfill_channel_meta(&mut reg_videos, &channel.id, &channel.name, &avatar, verified);
+            backfill_channel_meta(&mut live_videos, &channel.id, &channel.name, &avatar, verified);
+
+            let page = YtChannelPage {
+                channel,
+                videos: merge_videos_and_streams(reg_videos, live_videos),
+                source: CacheSource::Live,
+            };
+            store.cache_put_raw(
+                &key,
+                &serde_json::to_string(&page).map_err(|_| AppError::Storage)?,
+            )?;
+            Ok(page)
+        } else {
+            if let Some((mut cached, _)) = cache {
+                cached.source = CacheSource::StaleCache;
+                return Ok(cached);
             }
-            Err(error) => {
-                if let Some((mut cached, _)) = cache {
-                    cached.source = CacheSource::StaleCache;
-                    return Ok(cached);
-                }
-                Err(error)
-            }
+            Err(AppError::ProviderUnavailable)
         }
     }
 
@@ -1815,5 +2134,65 @@ mod tests {
         assert_eq!(v.duration, 3893);
         assert_eq!(v.view_count, Some(1_600_000));
         assert_eq!(v.published_text, "1 ngày trước");
+    }
+
+    #[test]
+    fn estimates_vietnamese_and_english_relative_dates() {
+        let now = 1_700_000_000i64;
+        assert_eq!(
+            estimate_published_at("Phát trực tiếp 2 ngày trước", now),
+            Some(now - 2 * 86_400)
+        );
+        assert_eq!(
+            estimate_published_at("5 giờ trước", now),
+            Some(now - 5 * 3_600)
+        );
+        assert_eq!(
+            estimate_published_at("Streamed 3 weeks ago", now),
+            Some(now - 21 * 86_400)
+        );
+        assert_eq!(estimate_published_at("", now), None);
+    }
+
+    #[test]
+    fn merges_channel_videos_and_livestreams_with_live_first() {
+        let mut vid1 = test_video("vid00000001", "UCbo");
+        vid1.published_at = Some(200);
+        let mut stream_old = test_video("live0000001", "UCbo");
+        stream_old.published_at = Some(150);
+        let mut stream_now = test_video("live0000002", "UCbo");
+        stream_now.is_live = true;
+        stream_now.published_at = Some(100);
+
+        let merged = merge_videos_and_streams(vec![vid1], vec![stream_old, stream_now]);
+        let ids: Vec<&str> = merged.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, vec!["live0000002", "vid00000001", "live0000001"]);
+    }
+
+    #[test]
+    fn merges_subscription_rss_and_live_tab_preserving_timestamps_and_live_badge() {
+        let mut rss = test_video("stream00001", "UCbo");
+        rss.duration = 0;
+        rss.published_at = Some(500);
+        rss.published_text = "19/12/2026".into();
+
+        let mut live_tab_same = test_video("stream00001", "UCbo");
+        live_tab_same.duration = 7200;
+        live_tab_same.is_live = true;
+        live_tab_same.published_at = Some(100);
+        live_tab_same.channel_avatar = "https://yt3.ggpht.com/bo".into();
+
+        let mut live_only = test_video("stream00002", "UCbo");
+        live_only.published_at = Some(600);
+        live_only.duration = 3600;
+
+        let merged = merge_subscription_items(vec![rss], vec![live_tab_same, live_only], 160);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, "stream00001");
+        assert!(merged[0].is_live);
+        assert_eq!(merged[0].duration, 7200);
+        assert_eq!(merged[0].published_at, Some(500));
+        assert_eq!(merged[0].channel_avatar, "https://yt3.ggpht.com/bo");
+        assert_eq!(merged[1].id, "stream00002");
     }
 }

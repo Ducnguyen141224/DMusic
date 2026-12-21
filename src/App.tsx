@@ -122,6 +122,7 @@ import {
   WidgetStudioPage,
 } from "./components/Widgets";
 import { FullPlayerModal, type FullPlayerTab } from "./components/FullPlayerModal";
+import { PullToRefresh } from "./components/PullToRefresh";
 import { SyncedLyricsView } from "./components/SyncedLyricsView";
 import { YouTubeView } from "./components/YouTubeView";
 import {
@@ -417,7 +418,7 @@ export default function App() {
   const [openTrackMenu, setOpenTrackMenu] = useState<string | null>(null);
   const [homeRec, setHomeRec] = useState<HomeRecommendations | null>(null);
   const [homeRecLoading, setHomeRecLoading] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.5.0");
+  const [appVersion, setAppVersion] = useState("0.5.1");
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [updateChecking, setUpdateChecking] = useState(false);
@@ -478,6 +479,29 @@ export default function App() {
   const radioModeRef = useRef(false);
   const heard = useRef({ last: 0, total: 0 });
   const scroll = useRef<HTMLElement>(null);
+  const ytRefreshRef = useRef<(() => Promise<void>) | null>(null);
+  const scrollToTop = useCallback(() => {
+    const reset = () => {
+      if (scroll.current) {
+        scroll.current.scrollTop = 0;
+        scroll.current.scrollTo?.({
+          top: 0,
+          behavior: "instant" as ScrollBehavior,
+        });
+      }
+      window.scrollTo(0, 0);
+      document.documentElement.scrollTop = 0;
+      document.body.scrollTop = 0;
+    };
+    reset();
+    requestAnimationFrame(reset);
+  }, []);
+  const registerYtRefresh = useCallback(
+    (fn: (() => Promise<void>) | null) => {
+      ytRefreshRef.current = fn;
+    },
+    [],
+  );
   const objectUrls = useRef(new Set<string>());
   const fullPlayerDialog = useRef<HTMLDivElement>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -1084,10 +1108,14 @@ export default function App() {
       });
   }
 
-  function refreshHomeRecommendations() {
-    if (!native || homeRecLoading) return;
+  const refreshHomeRecommendations = useCallback((): Promise<void> => {
+    if (!native) {
+      showNotice("Đã làm mới gợi ý nghe nhạc hôm nay.");
+      return Promise.resolve();
+    }
+    if (homeRecLoading) return Promise.resolve();
     setHomeRecLoading(true);
-    void backend
+    return backend
       .homeRecommendations(new Date().getHours(), true)
       .then((rec) => {
         setHomeRec(rec);
@@ -1095,7 +1123,17 @@ export default function App() {
       })
       .catch((e) => showNotice(backendMessage(e)))
       .finally(() => setHomeRecLoading(false));
-  }
+  }, [homeRecLoading, showNotice]);
+
+  const handlePullToRefresh = useCallback(async () => {
+    if (page === "youtube") {
+      await ytRefreshRef.current?.();
+      return;
+    }
+    if (page === "home") {
+      await refreshHomeRecommendations();
+    }
+  }, [page, refreshHomeRecommendations]);
 
   function handleCheckUpdate() {
     if (!native) {
@@ -2480,6 +2518,8 @@ export default function App() {
           accent={trackAccent}
           onPauseAudio={pauseAudio}
           onNotify={showNotice}
+          onScrollToTop={scrollToTop}
+          onRegisterRefresh={registerYtRefresh}
         />
       );
     }
@@ -3748,6 +3788,11 @@ export default function App() {
 
         <GlassPanel className="content-glass" blur={9}>
           <main className="main-content" id="main-content" ref={scroll}>
+            <PullToRefresh
+              scrollRef={scroll}
+              enabled={page === "youtube" || page === "home"}
+              onRefresh={handlePullToRefresh}
+            />
             {updateInfo?.available && !updateDismissed && (
               <div className="update-banner" role="status" aria-live="polite">
                 <div className="update-banner-copy">

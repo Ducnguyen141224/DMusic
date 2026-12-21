@@ -95,13 +95,48 @@ try {
     page.getByRole("heading", { name: "Tinh chỉnh Widget & Quang học" }),
   ).toBeVisible();
 
-  // YouTube tab Google icon button & clean Subscriptions bar (no redundant sync/add/CSV row)
+  // YouTube tab Google icon button, Pull-to-Refresh (no reload icon), scroll-to-top on clip click & clean Subscriptions bar
   await page
     .locator(".main-nav")
     .getByRole("button", { name: /YouTube/ })
     .click();
   await expect(page.getByRole("button", { name: "Đăng nhập Google", exact: true })).toBeVisible();
+  await expect(page.locator(".yt-refresh-icon")).toHaveCount(0);
   await expect(page.locator(".yt-google-actions")).toHaveCount(0);
+
+  // Pull-to-refresh via wheel overscroll at scrollTop === 0 triggers RefreshControl and returns cleanly to idle
+  await page.evaluate(() => {
+    const main = document.querySelector(".main-content");
+    main.scrollTop = 0;
+    for (let i = 0; i < 6; i++) {
+      main.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }));
+    }
+  });
+  await expect(page.locator(".ptr-indicator")).toHaveAttribute("data-ptr-state", /ready|refreshing/);
+  await expect(page.locator(".ptr-indicator")).toHaveAttribute("data-ptr-state", "idle", { timeout: 4000 });
+
+  // Scroll down on YouTube feed, click a clip, and assert .main-content jumps to top (scrollTop === 0)
+  await page.evaluate(() => {
+    const main = document.querySelector(".main-content");
+    main.scrollTop = 280;
+  });
+  await page.locator(".yt-thumb-btn").first().click();
+  await expect(page.locator(".yt-watch-page")).toBeVisible();
+  await expect
+    .poll(() => page.locator(".main-content").evaluate((el) => Math.round(el.scrollTop)))
+    .toBe(0);
+  if ((await page.locator(".yt-next-item").count()) > 0) {
+    await page.evaluate(() => {
+      const main = document.querySelector(".main-content");
+      main.scrollTop = 220;
+    });
+    await page.locator(".yt-next-item").first().click();
+    await expect
+      .poll(() => page.locator(".main-content").evaluate((el) => Math.round(el.scrollTop)))
+      .toBe(0);
+  }
+  await page.locator(".yt-watch-topbar").getByRole("button", { name: /Quay lại/ }).click();
+
   await page.getByRole("radio", { name: /Kênh đăng ký/ }).click();
   await expect(page.locator(".yt-subs-actions")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Nhập CSV" })).toHaveCount(0);

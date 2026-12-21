@@ -571,7 +571,7 @@ impl Catalog {
         let page = self.request(query.music_radio_track(vid)).await?;
         let mut list = tracks(page.items);
         list.retain(|t| t.id != format!("ytm:{vid}") && t.id != format!("yt:{vid}"));
-        let list: Vec<Track> = list.into_iter().take(20).collect();
+        let list: Vec<Track> = list.into_iter().take(35).collect();
         let _ = store.cache_put(&format!("radio:{vid}"), "{}", &list);
         Ok(list)
     }
@@ -608,7 +608,7 @@ impl Catalog {
 
         if let Ok(http) = reqwest::Client::builder()
             .timeout(Duration::from_secs(7))
-            .user_agent("DMusic/0.5.0 (https://github.com/Ducnguyen141224/DMusic)")
+            .user_agent("DMusic/0.5.1 (https://github.com/Ducnguyen141224/DMusic)")
             .build()
         {
             let mut params = vec![("track_name", clean_title.clone())];

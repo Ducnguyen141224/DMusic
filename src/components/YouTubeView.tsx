@@ -251,10 +251,14 @@ export const YouTubeView = memo(function YouTubeView({
   accent,
   onPauseAudio,
   onNotify,
+  onScrollToTop,
+  onRegisterRefresh,
 }: {
   accent: string;
   onPauseAudio: () => void;
   onNotify: (msg: string) => void;
+  onScrollToTop: () => void;
+  onRegisterRefresh?: (handler: (() => Promise<void>) | null) => void;
 }) {
   const [tab, setTab] = useState<YtTab>("home");
   const [searchInput, setSearchInput] = useState("");
@@ -271,6 +275,10 @@ export const YouTubeView = memo(function YouTubeView({
   const [selectedChannelId, setSelectedChannelId] = useState<string | null>(
     null,
   );
+  const [channelPillCache, setChannelPillCache] = useState<
+    Record<string, YtVideo[]>
+  >({});
+  const [channelPillLoading, setChannelPillLoading] = useState(false);
 
   const [channelPage, setChannelPage] = useState<YtChannelPage | null>(null);
   const [openingChannel, setOpeningChannel] = useState(false);
@@ -431,6 +439,37 @@ export const YouTubeView = memo(function YouTubeView({
     }
   }, [tab, searchQuery, searchKind, loadTrending, loadSubsFeed, runSearch, subscriptions.map(s => s.channelId).join(",")]);
 
+  useEffect(() => {
+    if (
+      !native ||
+      tab !== "subscriptions" ||
+      searchQuery ||
+      !selectedChannelId ||
+      channelPillCache[selectedChannelId]
+    ) {
+      return;
+    }
+    let cancelled = false;
+    setChannelPillLoading(true);
+    void backend
+      .ytChannel(selectedChannelId, false)
+      .then((page) => {
+        if (!cancelled) {
+          setChannelPillCache((prev) => ({
+            ...prev,
+            [selectedChannelId]: page.videos,
+          }));
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setChannelPillLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, searchQuery, selectedChannelId, channelPillCache]);
+
   async function toggleSubscribe(channel: {
     channelId: string;
     name: string;
@@ -488,6 +527,7 @@ export const YouTubeView = memo(function YouTubeView({
 
   async function openChannel(channelIdOrUrl: string) {
     if (!channelIdOrUrl) return;
+    onScrollToTop();
     const request = ++channelReqRef.current;
     watchReqRef.current++;
     setOpeningChannel(true);
@@ -569,6 +609,7 @@ export const YouTubeView = memo(function YouTubeView({
 
   function openWatch(video: YtVideo, opts?: { fromHistory?: boolean }) {
     onPauseAudio();
+    onScrollToTop();
     if (!opts?.fromHistory && watching && watching.id !== video.id) {
       watchHistoryRef.current = [...watchHistoryRef.current.slice(-19), watching];
       setHasPrevVideo(true);
@@ -607,6 +648,78 @@ export const YouTubeView = memo(function YouTubeView({
       })
       .catch(() => {});
   }
+
+  useEffect(() => {
+    if (watching) onScrollToTop();
+  }, [watching?.id, onScrollToTop]);
+
+  useEffect(() => {
+    if (channelPage) onScrollToTop();
+  }, [channelPage?.channel.id, onScrollToTop]);
+
+  const refreshActiveView = useCallback(async () => {
+    if (watching) {
+      if (!native) return;
+      const req = watchReqRef.current;
+      try {
+        const detail = await backend.ytWatch(watching.id, true);
+        if (watchReqRef.current === req) setWatchDetail(detail);
+      } catch (e) {
+        onNotify(backendMessage(e));
+      }
+      return;
+    }
+    if (channelPage) {
+      if (!native) return;
+      const req = channelReqRef.current;
+      try {
+        const page = await backend.ytChannel(channelPage.channel.id, true);
+        if (channelReqRef.current === req) setChannelPage(page);
+      } catch (e) {
+        onNotify(backendMessage(e));
+      }
+      return;
+    }
+    if (searchQuery) {
+      await runSearch(searchQuery, searchKind, true);
+      return;
+    }
+    if (tab === "home") {
+      await loadTrending(true);
+      return;
+    }
+    await Promise.all([
+      loadSubsFeed(true),
+      native && selectedChannelId
+        ? backend
+            .ytChannel(selectedChannelId, true)
+            .then((page) =>
+              setChannelPillCache((prev) => ({
+                ...prev,
+                [selectedChannelId]: page.videos,
+              })),
+            )
+            .catch(() => {})
+        : Promise.resolve(),
+    ]);
+  }, [
+    watching,
+    channelPage,
+    searchQuery,
+    searchKind,
+    tab,
+    selectedChannelId,
+    runSearch,
+    loadTrending,
+    loadSubsFeed,
+    onNotify,
+  ]);
+
+  useEffect(() => {
+    if (!onRegisterRefresh) return;
+    onRegisterRefresh(refreshActiveView);
+    return () => onRegisterRefresh(null);
+  }, [onRegisterRefresh, refreshActiveView]);
 
   function playPreviousVideo() {
     const prev = watchHistoryRef.current.pop();
@@ -713,10 +826,34 @@ export const YouTubeView = memo(function YouTubeView({
   const displayedVideos = useMemo(() => {
     const list = activeFeed?.videos ?? [];
     if (tab === "subscriptions" && !searchQuery && selectedChannelId) {
-      return list.filter((v) => v.channelId === selectedChannelId);
+      const feedMatches = list.filter((v) => v.channelId === selectedChannelId);
+      const channelVideos = channelPillCache[selectedChannelId] ?? [];
+      if (!channelVideos.length) return feedMatches;
+      const byId = new Map<string, YtVideo>();
+      for (const v of channelVideos) {
+        byId.set(v.id, v);
+      }
+      for (const v of feedMatches) {
+        const existing = byId.get(v.id);
+        if (!existing) {
+          byId.set(v.id, v);
+        } else {
+          byId.set(v.id, {
+            ...existing,
+            isLive: existing.isLive || v.isLive,
+            duration: existing.duration || v.duration,
+            publishedAt: existing.publishedAt ?? v.publishedAt,
+            channelAvatar: existing.channelAvatar || v.channelAvatar,
+          });
+        }
+      }
+      return Array.from(byId.values()).sort((a, b) => {
+        if (a.isLive !== b.isLive) return a.isLive ? -1 : 1;
+        return (b.publishedAt ?? 0) - (a.publishedAt ?? 0);
+      });
     }
     return list;
-  }, [activeFeed, tab, searchQuery, selectedChannelId]);
+  }, [activeFeed, tab, searchQuery, selectedChannelId, channelPillCache]);
 
   // 1. Watch View (YouTube 2-column layout)
   if (watching) {
@@ -900,11 +1037,13 @@ export const YouTubeView = memo(function YouTubeView({
                 >
                   <div className="yt-next-thumb">
                     <YtImage src={item.thumbnail} loading="lazy" />
-                    {item.duration > 0 && (
+                    {item.isLive ? (
+                      <span className="yt-duration is-live">TRỰC TIẾP</span>
+                    ) : item.duration > 0 ? (
                       <span className="yt-duration tabular-nums">
                         {time(item.duration)}
                       </span>
-                    )}
+                    ) : null}
                   </div>
                   <span className="yt-next-meta">
                     <strong>{item.title}</strong>
@@ -1062,21 +1201,6 @@ export const YouTubeView = memo(function YouTubeView({
         </form>
 
         <div className="yt-topbar-end">
-          <button
-            type="button"
-            className="icon-button yt-refresh-icon"
-            aria-label="Làm mới"
-            title="Làm mới"
-            disabled={loading}
-            onClick={() => {
-              if (searchQuery) void runSearch(searchQuery, searchKind, true);
-              else if (tab === "home") void loadTrending(true);
-              else void loadSubsFeed(true);
-            }}
-          >
-            <RefreshCw size={17} />
-          </button>
-
           {googleStatus?.connected ? (
             <GlassPopover from="bottom">
               <GlassPopoverTrigger
@@ -1296,7 +1420,7 @@ export const YouTubeView = memo(function YouTubeView({
         </form>
       )}
 
-      {loading && (
+      {(loading || (channelPillLoading && displayedVideos.length === 0)) && (
         <p role="status" className="muted my-4">
           Đang tải…
         </p>
