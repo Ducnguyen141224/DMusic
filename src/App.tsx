@@ -16,6 +16,7 @@ import {
   ArrowRight,
   AudioLines,
   Bell,
+  BookmarkPlus,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -44,7 +45,8 @@ import {
   Plus,
   Radio,
   RefreshCw,
-  Repeat2,
+  Repeat,
+  Repeat1,
   Search,
   Settings,
   Settings2,
@@ -66,16 +68,6 @@ import {
   GlassButtonGroupItem,
   GlassEffectsProvider,
   GlassInput,
-  GlassMenu,
-  GlassMenuCheckboxItem,
-  GlassMenuContent,
-  GlassMenuGroup,
-  GlassMenuItem,
-  GlassMenuLabel,
-  GlassMenuRadioGroup,
-  GlassMenuRadioItem,
-  GlassMenuSeparator,
-  GlassMenuTrigger,
   GlassPanel,
   GlassPopover,
   GlassPopoverClose,
@@ -96,6 +88,24 @@ import { AuroraBackdrop } from "./components/AuroraBackdrop";
 import { AudioSpectrum } from "./components/AudioSpectrum";
 import { Artwork } from "./components/Artwork";
 import { playbackTimeStore, usePlaybackTime } from "./playbackTime";
+import {
+  advanceNext,
+  appendManualTrack,
+  appendRadioTracks,
+  dismissDiscoveryAt,
+  initQueue,
+  injectDiscoverySuggestions,
+  jumpToTrack,
+  peekNextTrack,
+  promoteSavedDiscovery,
+  removeAt,
+  stepPrevious,
+  stripUnplayedDiscovery,
+  toggleShuffle as toggleQueueShuffle,
+  type PlaybackQueueState,
+  type QueueEntry,
+  type RepeatMode,
+} from "./playbackQueue";
 import { useBackHandler } from "./backNavigation";
 import { AudiusCatalog } from "./components/AudiusCatalog";
 import { OnlineCatalog } from "./components/OnlineCatalog";
@@ -126,12 +136,17 @@ import { PullToRefresh } from "./components/PullToRefresh";
 import { SyncedLyricsView } from "./components/SyncedLyricsView";
 import { YouTubeView } from "./components/YouTubeView";
 import {
+  AURA_QUICK_THEMES,
   AURA_THEMES,
   AURA_THEME_LIST,
   DEFAULT_WIDGET_APPEARANCE,
   EQ_PRESETS,
   art,
   collections,
+  hexToHsl,
+  hslToHex,
+  normalizeHexColor,
+  resolveAuraTheme,
   time,
   tracks,
   type AuraThemeId,
@@ -142,6 +157,51 @@ import {
   type WidgetKind,
   type WidgetPackId,
 } from "./data";
+
+const CROSSFADE_DURATION_SEC = 3;
+
+const DISCOVERY_DEMO_POOL: Track[] = [
+  {
+    id: "disc-demo-1",
+    title: "Giữa Đại Lộ Đông Tây",
+    artist: "Uyên Linh",
+    image: art.night,
+    duration: 245,
+    album: "Tuyển chọn Khám phá",
+    accent: "#a855f7",
+    mood: "Gợi ý hợp gu",
+  },
+  {
+    id: "disc-demo-2",
+    title: "Chuyện Đôi Ta",
+    artist: "Emcee L, Muộii",
+    image: art.sunset,
+    duration: 208,
+    album: "Tuyển chọn Khám phá",
+    accent: "#ff5ea8",
+    mood: "Gợi ý hợp gu",
+  },
+  {
+    id: "disc-demo-3",
+    title: "Đoạn Kết Mới",
+    artist: "Hoàng Dũng",
+    image: art.mountain,
+    duration: 262,
+    album: "Tuyển chọn Khám phá",
+    accent: "#3cc8ff",
+    mood: "Gợi ý hợp gu",
+  },
+  {
+    id: "disc-demo-4",
+    title: "Lần Cuối",
+    artist: "Ngọt",
+    image: art.forest,
+    duration: 229,
+    album: "Tuyển chọn Khám phá",
+    accent: "#22d39b",
+    mood: "Gợi ý hợp gu",
+  },
+];
 
 type Page =
   | "home"
@@ -325,12 +385,28 @@ export default function App() {
   const [history, setHistory] = useState<string[]>([]);
   const [preferencesReady, setPreferencesReady] = useState(false);
   const [current, setCurrent] = useState<Track>(native ? { id: "idle", title: "Chọn bài hát", artist: "DMusic", image: art.placeholder, duration: 0, album: "" } : tracks[0]);
-  const [queue, setQueue] = useState<Track[]>(native ? [] : tracks);
+  const [queueState, setQueueState] = useState<PlaybackQueueState>(() => {
+    const storedRepeat = saved<string>("dmusic-repeat-mode", "off");
+    const repeatMode: RepeatMode =
+      storedRepeat === "all" || storedRepeat === "one" ? storedRepeat : "off";
+    return initQueue(native ? [] : tracks, native ? "idle" : tracks[0].id, {
+      shuffle: false,
+      repeatMode,
+      autoRadio: saved("dmusic-auto-radio", true),
+      discoveryMode: saved("dmusic-discovery-mode", false),
+    });
+  });
+  const queue = queueState.playQueue;
+  const shuffle = queueState.shuffle;
+  const repeatMode = queueState.repeatMode;
+  const autoRadio = queueState.autoRadio;
+  const discoveryMode = queueState.discoveryMode;
+  const [crossfadeEnabled, setCrossfadeEnabled] = useState(() =>
+    saved("dmusic-crossfade-enabled", false),
+  );
   const [playing, setPlaying] = useState(false);
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(1);
-  const [shuffle, setShuffle] = useState(false);
-  const [repeat, setRepeat] = useState(false);
   const [rightOpen, setRightOpen] = useState(true);
   const [rightTab, setRightTab] = useState<"playing" | "queue" | "lyrics">("playing");
   const [lyricsData, setLyricsData] = useState<{
@@ -364,8 +440,11 @@ export default function App() {
   );
   const [auraTheme, setAuraTheme] = useState<AuraThemeId>(() => {
     const stored = saved<AuraThemeId>("dmusic-aura-theme", "crimson");
-    return stored in AURA_THEMES ? stored : "crimson";
+    return stored === "custom" || stored in AURA_THEMES ? stored : "crimson";
   });
+  const [customAuraColor, setCustomAuraColor] = useState(() =>
+    normalizeHexColor(saved<string>("dmusic-aura-custom", "#a855f7")),
+  );
   const [glassTuning, setGlassTuning] = useState<GlassTuning>(() => {
     const stored = saved<Partial<GlassTuning>>("dmusic-glass-tuning", {});
     return {
@@ -418,7 +497,7 @@ export default function App() {
   const [openTrackMenu, setOpenTrackMenu] = useState<string | null>(null);
   const [homeRec, setHomeRec] = useState<HomeRecommendations | null>(null);
   const [homeRecLoading, setHomeRecLoading] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.5.2");
+  const [appVersion, setAppVersion] = useState("0.5.3");
   const [ytMiniActive, setYtMiniActive] = useState(false);
   const [ytWatchOpen, setYtWatchOpen] = useState(false);
   const [ytPauseSignal, setYtPauseSignal] = useState(0);
@@ -450,6 +529,18 @@ export default function App() {
   const [analyser, setAnalyser] = useState<AnalyserNode | null>(null);
 
   const audio = useRef<HTMLAudioElement>(null);
+  const standbyAudio = useRef<HTMLAudioElement | null>(null);
+  const activeDeckRef = useRef<"A" | "B">("A");
+  const preloadedNextRef = useRef<{
+    trackId: string;
+    url: string;
+    ready: boolean;
+    deck: "A" | "B";
+    crossOrigin: boolean;
+  } | null>(null);
+  const preloadingForIdRef = useRef<string | null>(null);
+  const crossfadingRef = useRef(false);
+  const crossfadeCleanupRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchBoxRef = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const importPicker = useRef<HTMLInputElement>(null);
@@ -458,6 +549,11 @@ export default function App() {
   const nativeReady = useRef("");
   const nativeStarting = useRef(false);
   const nativeSleepActive = useRef(false);
+  const lastAndroidCycleEndId = useRef<string | null>(null);
+  const lastPrevPressAt = useRef(0);
+  const discoveryFetchingRef = useRef<string | null>(null);
+  const queueStateRef = useRef<PlaybackQueueState>(queueState);
+  queueStateRef.current = queueState;
   const nativeActions = useRef({
     togglePlay: () => {},
     skip: (_: number) => {},
@@ -472,7 +568,7 @@ export default function App() {
     playPlaylistById: (_id: string) => {},
     openLyrics: () => {},
   });
-  const liveQueue = useRef(queue);
+  const liveQueue = useRef<QueueEntry[]>(queue);
   liveQueue.current = queue;
   const nativeError = useRef("");
   const nativeWrites = useRef(Promise.resolve());
@@ -508,13 +604,20 @@ export default function App() {
   const objectUrls = useRef(new Set<string>());
   const fullPlayerDialog = useRef<HTMLDivElement>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const deckNodesRef = useRef<{
+    A: { gain: GainNode } | null;
+    B: { gain: GainNode } | null;
+  }>({ A: null, B: null });
   const eqFiltersRef = useRef<{
     bass: BiquadFilterNode;
     mid: BiquadFilterNode;
     treble: BiquadFilterNode;
   } | null>(null);
 
-  const activeTheme = AURA_THEMES[auraTheme];
+  const activeTheme = useMemo(
+    () => resolveAuraTheme(auraTheme, customAuraColor),
+    [auraTheme, customAuraColor],
+  );
   const trackAccent = current.accent ?? activeTheme.accent;
   const allTracks = useMemo(
     () => [
@@ -530,7 +633,13 @@ export default function App() {
   const deviceTracks = allTracks.filter(
     (track) => track.id.startsWith("local:") || track.id.startsWith("local-"),
   );
-  const currentIndex = queue.findIndex((t) => t.id === current.id);
+  const currentIndex = useMemo(() => {
+    const idx = queueState.currentIndex;
+    if (idx >= 0 && idx < queue.length && queue[idx]?.id === current.id) {
+      return idx;
+    }
+    return queue.findIndex((t) => t.id === current.id);
+  }, [queueState.currentIndex, queue, current.id]);
   const liked = favorites.includes(current.id);
   const effectiveDuration = duration || current.duration || 1;
 
@@ -582,17 +691,58 @@ export default function App() {
       .preferences<{
         reduced?: boolean;
         auraTheme?: AuraThemeId;
+        customAuraColor?: string;
         glassTuning?: GlassTuning;
         widgetAppearance?: Partial<WidgetAppearance>;
         volume?: number;
         eqPreset?: EqPresetId;
         eqBands?: { bass?: unknown; mid?: unknown; treble?: unknown };
+        repeat?: boolean;
+        repeatMode?: RepeatMode;
+        autoRadio?: boolean;
+        discoveryMode?: boolean;
+        crossfadeEnabled?: boolean;
       }>()
       .then((prefs) => {
         if (!active) return;
         if (typeof prefs?.reduced === "boolean") setReduced(prefs.reduced);
-        if (prefs?.auraTheme && Object.hasOwn(AURA_THEMES, prefs.auraTheme))
+        if (
+          prefs?.auraTheme &&
+          (prefs.auraTheme === "custom" || Object.hasOwn(AURA_THEMES, prefs.auraTheme))
+        )
           setAuraTheme(prefs.auraTheme);
+        if (typeof prefs?.customAuraColor === "string" && prefs.customAuraColor.trim()) {
+          setCustomAuraColor(normalizeHexColor(prefs.customAuraColor));
+        }
+        const resolvedRepeat: RepeatMode =
+          prefs?.repeatMode === "all" || prefs?.repeatMode === "one" || prefs?.repeatMode === "off"
+            ? prefs.repeatMode
+            : prefs?.repeat
+              ? "one"
+              : queueStateRef.current.repeatMode;
+        const resolvedAutoRadio =
+          typeof prefs?.autoRadio === "boolean"
+            ? prefs.autoRadio
+            : queueStateRef.current.autoRadio;
+        const resolvedDiscovery =
+          typeof prefs?.discoveryMode === "boolean"
+            ? prefs.discoveryMode
+            : queueStateRef.current.discoveryMode;
+        if (
+          resolvedRepeat !== queueStateRef.current.repeatMode ||
+          resolvedAutoRadio !== queueStateRef.current.autoRadio ||
+          resolvedDiscovery !== queueStateRef.current.discoveryMode
+        ) {
+          commitQueueState({
+            ...queueStateRef.current,
+            repeatMode: resolvedRepeat,
+            autoRadio: resolvedAutoRadio,
+            discoveryMode: resolvedDiscovery,
+          });
+        }
+        if (typeof prefs?.crossfadeEnabled === "boolean") {
+          setCrossfadeEnabled(prefs.crossfadeEnabled);
+        }
         if (prefs?.glassTuning) setGlassTuning(prefs.glassTuning);
         if (prefs?.widgetAppearance) {
           const w = prefs.widgetAppearance;
@@ -717,11 +867,16 @@ export default function App() {
         .setPreferences({
           reduced,
           auraTheme,
+          customAuraColor,
           glassTuning,
           widgetAppearance,
           volume,
           eqPreset,
           eqBands,
+          repeatMode,
+          autoRadio,
+          discoveryMode,
+          crossfadeEnabled,
         })
         .catch((error) => showNotice(backendMessage(error)));
     }, 250);
@@ -730,12 +885,78 @@ export default function App() {
     preferencesReady,
     reduced,
     auraTheme,
+    customAuraColor,
     glassTuning,
     widgetAppearance,
     volume,
     eqPreset,
     eqBands,
+    repeatMode,
+    autoRadio,
+    discoveryMode,
+    crossfadeEnabled,
   ]);
+
+  function getDeckEl(deck: "A" | "B"): HTMLAudioElement | null {
+    if (deck === "A") return audio.current;
+    if (!standbyAudio.current && typeof Audio !== "undefined") {
+      const el = new Audio();
+      el.preload = "auto";
+      el.volume = volume;
+      standbyAudio.current = el;
+    }
+    return standbyAudio.current;
+  }
+
+  function getActiveAudio(): HTMLAudioElement | null {
+    return getDeckEl(activeDeckRef.current) ?? audio.current;
+  }
+
+  function getStandbyDeck(): "A" | "B" {
+    return activeDeckRef.current === "A" ? "B" : "A";
+  }
+
+  function commitQueueState(next: PlaybackQueueState, syncAndroid = false) {
+    queueStateRef.current = next;
+    liveQueue.current = next.playQueue;
+    setQueueState(next);
+    if (syncAndroid && android && nativeReady.current) {
+      const activeId = nativeReady.current;
+      const retained = next.playQueue.some((t) => t.id === activeId)
+        ? next.playQueue
+        : [current, ...next.playQueue];
+      nativeWrites.current = nativeWrites.current
+        .catch(() => {})
+        .then(() => backend.startPlayer(retained, activeId, true))
+        .catch((e) => showNotice(backendMessage(e)));
+    }
+  }
+
+  function cancelCrossfade() {
+    if (crossfadeCleanupRef.current) {
+      clearTimeout(crossfadeCleanupRef.current);
+      crossfadeCleanupRef.current = null;
+    }
+    const wasFading = crossfadingRef.current;
+    crossfadingRef.current = false;
+    const ctx = audioCtxRef.current;
+    if (ctx) {
+      const now = ctx.currentTime;
+      for (const node of [deckNodesRef.current.A, deckNodesRef.current.B]) {
+        if (node) {
+          node.gain.gain.cancelScheduledValues(now);
+          node.gain.gain.setValueAtTime(1, now);
+        }
+      }
+    }
+    if (wasFading) {
+      const standby = getDeckEl(getStandbyDeck());
+      if (standby && !standby.paused) {
+        standby.pause();
+        standby.currentTime = 0;
+      }
+    }
+  }
 
   function focusSearchInput() {
     searchBoxRef.current?.querySelector<HTMLInputElement>("input")?.focus();
@@ -743,63 +964,100 @@ export default function App() {
 
   const selectFirstPlayable = useCallback((list: Track[]) => {
     if (!list.length || pendingPlayback.current > 0) return;
-    setCurrent((current) => (current.id === tracks[0].id || current.id === "idle") ? list[0] : current);
-    setQueue((queue) => (queue === tracks || queue.length === 0) ? list : queue);
+    setCurrent((current) =>
+      current.id === tracks[0].id || current.id === "idle" ? list[0] : current,
+    );
+    const cur = queueStateRef.current;
+    if (cur.playQueue === tracks || cur.playQueue.length === 0) {
+      commitQueueState(
+        initQueue(list, list[0].id, {
+          shuffle: cur.shuffle,
+          repeatMode: cur.repeatMode,
+          autoRadio: cur.autoRadio,
+          discoveryMode: cur.discoveryMode,
+          dismissedDiscoveryIds: cur.dismissedDiscoveryIds,
+        }),
+      );
+    }
   }, []);
 
   const pauseAudio = useCallback(() => {
+    cancelCrossfade();
     audio.current?.pause();
+    standbyAudio.current?.pause();
     if (android) void backend.player("pause").catch(() => {});
   }, []);
 
-  function ensureWebAudio() {
+  function ensureWebAudio(targetDeck: "A" | "B" = activeDeckRef.current) {
     if (android) return;
-    if (audioCtxRef.current || !audio.current) return;
+    const targetEl = getDeckEl(targetDeck);
+    if (!targetEl) return;
     try {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext })
-          .webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const source = ctx.createMediaElementSource(audio.current);
-      const bass = ctx.createBiquadFilter();
-      bass.type = "lowshelf";
-      bass.frequency.value = 120;
-      bass.gain.value = eqBands.bass;
+      let ctx = audioCtxRef.current;
+      let bass = eqFiltersRef.current?.bass;
+      if (!ctx || !bass) {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext })
+            .webkitAudioContext;
+        if (!AudioCtx) return;
+        ctx = new AudioCtx();
+        bass = ctx.createBiquadFilter();
+        bass.type = "lowshelf";
+        bass.frequency.value = 120;
+        bass.gain.value = eqBands.bass;
 
-      const mid = ctx.createBiquadFilter();
-      mid.type = "peaking";
-      mid.frequency.value = 1200;
-      mid.Q.value = 0.9;
-      mid.gain.value = eqBands.mid;
+        const mid = ctx.createBiquadFilter();
+        mid.type = "peaking";
+        mid.frequency.value = 1200;
+        mid.Q.value = 0.9;
+        mid.gain.value = eqBands.mid;
 
-      const treble = ctx.createBiquadFilter();
-      treble.type = "highshelf";
-      treble.frequency.value = 7200;
-      treble.gain.value = eqBands.treble;
+        const treble = ctx.createBiquadFilter();
+        treble.type = "highshelf";
+        treble.frequency.value = 7200;
+        treble.gain.value = eqBands.treble;
 
-      const limiter = ctx.createDynamicsCompressor();
-      limiter.threshold.value = -3;
-      limiter.knee.value = 12;
-      limiter.ratio.value = 4;
-      limiter.attack.value = 0.005;
-      limiter.release.value = 0.12;
+        const limiter = ctx.createDynamicsCompressor();
+        limiter.threshold.value = -3;
+        limiter.knee.value = 12;
+        limiter.ratio.value = 4;
+        limiter.attack.value = 0.005;
+        limiter.release.value = 0.12;
 
-      const node = ctx.createAnalyser();
-      node.fftSize = 128;
-      node.smoothingTimeConstant = 0.78;
+        const node = ctx.createAnalyser();
+        node.fftSize = 128;
+        node.smoothingTimeConstant = 0.78;
 
-      source.connect(bass);
-      bass.connect(mid);
-      mid.connect(treble);
-      treble.connect(limiter);
-      limiter.connect(node);
-      node.connect(ctx.destination);
+        bass.connect(mid);
+        mid.connect(treble);
+        treble.connect(limiter);
+        limiter.connect(node);
+        node.connect(ctx.destination);
 
-      audioCtxRef.current = ctx;
-      eqFiltersRef.current = { bass, mid, treble };
-      setAnalyser(node);
+        audioCtxRef.current = ctx;
+        eqFiltersRef.current = { bass, mid, treble };
+        setAnalyser(node);
+      }
+
+      if (targetDeck === "A" && !deckNodesRef.current.A && audio.current) {
+        const srcA = ctx.createMediaElementSource(audio.current);
+        const gainA = ctx.createGain();
+        gainA.gain.value = 1;
+        srcA.connect(gainA);
+        gainA.connect(bass);
+        deckNodesRef.current.A = { gain: gainA };
+      } else if (targetDeck === "B" && !deckNodesRef.current.B) {
+        const deckBEl = getDeckEl("B");
+        if (deckBEl) {
+          const srcB = ctx.createMediaElementSource(deckBEl);
+          const gainB = ctx.createGain();
+          gainB.gain.value = 1;
+          srcB.connect(gainB);
+          gainB.connect(bass);
+          deckNodesRef.current.B = { gain: gainB };
+        }
+      }
     } catch {
       // Safe fallback when Web Audio API is unavailable or restricted
     }
@@ -819,8 +1077,21 @@ export default function App() {
   }, [reduced]);
   useEffect(() => {
     document.documentElement.dataset.aura = auraTheme;
+    document.documentElement.style.setProperty("--accent", activeTheme.accent);
+    document.documentElement.style.setProperty("--accent-soft", activeTheme.accentSoft);
     localStorage.setItem("dmusic-aura-theme", JSON.stringify(auraTheme));
-  }, [auraTheme]);
+  }, [auraTheme, activeTheme.accent, activeTheme.accentSoft]);
+  useEffect(() => {
+    localStorage.setItem("dmusic-aura-custom", JSON.stringify(customAuraColor));
+  }, [customAuraColor]);
+  useEffect(() => {
+    localStorage.setItem("dmusic-repeat-mode", JSON.stringify(repeatMode));
+    localStorage.setItem("dmusic-auto-radio", JSON.stringify(autoRadio));
+    localStorage.setItem("dmusic-discovery-mode", JSON.stringify(discoveryMode));
+  }, [repeatMode, autoRadio, discoveryMode]);
+  useEffect(() => {
+    localStorage.setItem("dmusic-crossfade-enabled", JSON.stringify(crossfadeEnabled));
+  }, [crossfadeEnabled]);
   useEffect(() => {
     localStorage.setItem("dmusic-glass-tuning", JSON.stringify(glassTuning));
   }, [glassTuning]);
@@ -852,7 +1123,9 @@ export default function App() {
       const remaining = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
       setSleepRemainingSec(remaining || null);
       if (remaining === 0) {
+        cancelCrossfade();
         audio.current?.pause();
+        standbyAudio.current?.pause();
         setPlaying(false);
         setSleepMinutesState(null);
         showNotice("Đã tạm dừng phát nhạc theo hẹn giờ.");
@@ -867,6 +1140,7 @@ export default function App() {
   }, [notice]);
   useEffect(() => {
     if (audio.current) audio.current.volume = volume;
+    if (standbyAudio.current) standbyAudio.current.volume = volume;
   }, [volume]);
   useEffect(() => {
     scroll.current?.scrollTo({ top: 0 });
@@ -992,9 +1266,30 @@ export default function App() {
   }
   useBackHandler(goBack);
 
+  const standbyBoundRef = useRef(new WeakSet<HTMLAudioElement>());
+  const deckHandlersRef = useRef({
+    onPlay: (_deck: "A" | "B") => {},
+    onPause: (_deck: "A" | "B") => {},
+    onTimeUpdate: (_deck: "A" | "B") => {},
+    onLoadedMetadata: (_deck: "A" | "B") => {},
+    onEnded: (_deck: "A" | "B") => {},
+    onError: (_deck: "A" | "B") => {},
+  });
+
+  function ensureStandbyListeners(el: HTMLAudioElement | null) {
+    if (!el || standbyBoundRef.current.has(el)) return;
+    standbyBoundRef.current.add(el);
+    el.addEventListener("play", () => deckHandlersRef.current.onPlay("B"));
+    el.addEventListener("pause", () => deckHandlersRef.current.onPause("B"));
+    el.addEventListener("timeupdate", () => deckHandlersRef.current.onTimeUpdate("B"));
+    el.addEventListener("loadedmetadata", () => deckHandlersRef.current.onLoadedMetadata("B"));
+    el.addEventListener("ended", () => deckHandlersRef.current.onEnded("B"));
+    el.addEventListener("error", () => deckHandlersRef.current.onError("B"));
+  }
+
   function changeAura(next: AuraThemeId, control?: Element | null) {
-    if (next === auraTheme) return;
-    const nextTheme = AURA_THEMES[next];
+    if (next === auraTheme && next !== "custom") return;
+    const nextTheme = resolveAuraTheme(next, customAuraColor);
     triggerAuraSweep(
       control ?? null,
       "center",
@@ -1002,6 +1297,12 @@ export default function App() {
       () => setAuraTheme(next),
       reduced,
     );
+  }
+
+  function applyCustomAuraColor(hex: string) {
+    const clean = normalizeHexColor(hex, customAuraColor);
+    setCustomAuraColor(clean);
+    setAuraTheme("custom");
   }
 
   function toggleFavorite(id: string) {
@@ -1030,7 +1331,7 @@ export default function App() {
       return;
     }
     if (resolvedTrack(current) && !current.url) {
-      void playResolved(current, ++pendingPlayback.current);
+      void playResolved(current, ++pendingPlayback.current, activeDeckRef.current);
       return;
     }
     if (!current.url) {
@@ -1039,12 +1340,12 @@ export default function App() {
       );
       return;
     }
-    ensureWebAudio();
+    ensureWebAudio(activeDeckRef.current);
     try {
       if (audioCtxRef.current?.state === "suspended") {
         await audioCtxRef.current.resume();
       }
-      await audio.current?.play();
+      await getActiveAudio()?.play();
     } catch {
       setPlaying(false);
       showNotice(
@@ -1059,14 +1360,16 @@ export default function App() {
 
   function togglePlay() {
     if (android) { if (playing) void backend.player("pause").catch(e => showNotice(backendMessage(e))); else void playCurrent(); return; }
-    if (playing) audio.current?.pause();
+    if (playing) pauseAudio();
     else void playCurrent();
   }
 
   function seekTo(value: number) {
     if (android) { void backend.player("seek", { position: value }).catch(e => showNotice(backendMessage(e))); playbackTimeStore.setPosition(value); return; }
-    if (audio.current && current.url && duration) {
-      audio.current.currentTime = value;
+    const active = getActiveAudio();
+    if (active && current.url && duration) {
+      cancelCrossfade();
+      active.currentTime = value;
       playbackTimeStore.setPosition(value);
     } else if (!current.url) {
       playbackTimeStore.setPosition(value);
@@ -1105,28 +1408,154 @@ export default function App() {
       .then((related) => {
         if (android && (requestGeneration !== pendingPlayback.current || (nativeReady.current && nativeReady.current !== seed.id))) return;
         if (!related.length) return;
-        setQueue((prev) => {
-          const base = replaceAfterSeed ? [seed] : prev;
-          const seen = new Set(base.map((x) => x.id));
-          const additions = related.map(decorate).filter((x) => !seen.has(x.id));
-          if (!additions.length) return base;
-          const next = [...base, ...additions];
-          if (android && nativeReady.current) {
-            nativeWrites.current = nativeWrites.current
-              .catch(() => {})
-              .then(() => {
-                if (requestGeneration !== pendingPlayback.current || nativeReady.current !== seed.id) return;
-                return backend.startPlayer(next, seed.id, true);
-              })
-              .catch(() => {});
-          }
-          return next;
-        });
+        const additions = related.map(decorate);
+        const cur = queueStateRef.current;
+        const nextQ = replaceAfterSeed
+          ? appendRadioTracks(
+              initQueue([seed], seed.id, {
+                shuffle: cur.shuffle,
+                repeatMode: cur.repeatMode,
+                autoRadio: cur.autoRadio,
+                discoveryMode: cur.discoveryMode,
+                dismissedDiscoveryIds: cur.dismissedDiscoveryIds,
+              }),
+              additions,
+            )
+          : appendRadioTracks(cur, additions);
+        if (nextQ === cur) return;
+        commitQueueState(nextQ, false);
+        if (android && nativeReady.current && requestGeneration === pendingPlayback.current && nativeReady.current === seed.id) {
+          nativeWrites.current = nativeWrites.current
+            .catch(() => {})
+            .then(() => {
+              if (requestGeneration !== pendingPlayback.current || nativeReady.current !== seed.id) return;
+              return backend.startPlayer(nextQ.playQueue, seed.id, true);
+            })
+            .catch(() => {});
+        }
       })
       .catch(() => {})
       .finally(() => {
         if (radioFetchingFor.current === seed.id) radioFetchingFor.current = null;
       });
+  }
+
+  async function scheduleDiscoveryInjection(seedTrack: Track, snapshot = queueStateRef.current) {
+    if (!snapshot.discoveryMode || snapshot.baseQueue.length < 4) return;
+    const seed =
+      resolvedTrack(seedTrack)
+        ? seedTrack
+        : snapshot.baseQueue.find((t) => resolvedTrack(t)) ?? seedTrack;
+    const key = `${seed.id}:${snapshot.baseQueue.length}`;
+    if (discoveryFetchingRef.current === key) return;
+    discoveryFetchingRef.current = key;
+    try {
+      let candidates: Track[] = [];
+      if (native && resolvedTrack(seed)) {
+        candidates = (
+          await backend.radio(seed.id, {
+            title: seed.title,
+            artist: seed.artist,
+            excludeIds: [
+              ...snapshot.playQueue.map((x) => x.id),
+              ...history,
+              ...snapshot.dismissedDiscoveryIds,
+            ],
+          })
+        ).map(decorate);
+      } else if (native) {
+        candidates = [
+          ...(homeRec?.discover ?? []),
+          ...(homeRec?.newReleases ?? []),
+          ...allTracks,
+        ].map(decorate);
+      } else {
+        candidates = [...tracks, ...DISCOVERY_DEMO_POOL];
+      }
+      const latest = queueStateRef.current;
+      if (!latest.discoveryMode) return;
+      const injected = injectDiscoverySuggestions(latest, candidates, history, 4);
+      if (injected !== latest) {
+        commitQueueState(injected, true);
+      }
+    } catch {
+      // Ignore transient discovery errors without disrupting active playback
+    } finally {
+      if (discoveryFetchingRef.current === key) discoveryFetchingRef.current = null;
+    }
+  }
+
+  function toggleShuffleMode() {
+    const prevShuffle = queueStateRef.current.shuffle;
+    const nextQ = toggleQueueShuffle(queueStateRef.current);
+    commitQueueState(nextQ, true);
+    if (nextQ.discoveryMode && nextQ.baseQueue.length >= 4) {
+      void scheduleDiscoveryInjection(current, nextQ);
+    }
+    showNotice(!prevShuffle ? "Đã bật phát ngẫu nhiên." : "Đã tắt phát ngẫu nhiên.");
+  }
+
+  function cycleRepeatMode() {
+    const order: RepeatMode[] = ["off", "all", "one"];
+    const next = order[(order.indexOf(queueStateRef.current.repeatMode) + 1) % order.length];
+    commitQueueState({ ...queueStateRef.current, repeatMode: next }, false);
+    showNotice(
+      next === "all"
+        ? "Lặp toàn bộ danh sách."
+        : next === "one"
+          ? "Lặp lại 1 bài."
+          : "Đã tắt lặp lại.",
+    );
+  }
+
+  function toggleAutoRadioMode() {
+    const next = !queueStateRef.current.autoRadio;
+    commitQueueState({ ...queueStateRef.current, autoRadio: next }, false);
+    showNotice(next ? "Đã bật Auto Radio cuối danh sách." : "Đã tắt Auto Radio.");
+  }
+
+  function toggleDiscoveryMode(forced?: boolean) {
+    const next = forced ?? !queueStateRef.current.discoveryMode;
+    if (next === queueStateRef.current.discoveryMode) return;
+    if (!next) {
+      const stripped = stripUnplayedDiscovery({
+        ...queueStateRef.current,
+        discoveryMode: false,
+      });
+      commitQueueState(stripped, true);
+      showNotice("Đã tắt Khám phá và gỡ gợi ý chưa phát.");
+      return;
+    }
+    const enabledState: PlaybackQueueState = {
+      ...queueStateRef.current,
+      discoveryMode: true,
+    };
+    commitQueueState(enabledState, false);
+    void scheduleDiscoveryInjection(current, enabledState);
+    showNotice("Đã bật Khám phá: xen 1 bài hợp gu sau mỗi 4 bài.");
+  }
+
+  function saveDiscoveryTrack(track: QueueEntry) {
+    if (selectedPlaylist && activePlaylist) {
+      addToPlaylist(activePlaylist.id, track);
+    } else if (!favorites.includes(track.id)) {
+      toggleFavorite(track.id);
+    }
+    const promoted = promoteSavedDiscovery(queueStateRef.current, track.id);
+    commitQueueState(promoted, true);
+    showNotice(`Đã lưu "${track.title}".`);
+  }
+
+  function dismissDiscoveryTrack(index: number) {
+    const cur = queueStateRef.current;
+    const target = cur.playQueue[index];
+    if (!target) return;
+    const nextQ = dismissDiscoveryAt(cur, index);
+    commitQueueState(nextQ, true);
+    if (target.id === current.id && nextQ.playQueue.length > 0 && nextQ.currentIndex >= 0) {
+      choose(nextQ.playQueue[nextQ.currentIndex]);
+    }
+    showNotice(`Đã bỏ qua "${target.title}".`);
   }
 
   const refreshHomeRecommendations = useCallback((): Promise<void> => {
@@ -1309,7 +1738,214 @@ export default function App() {
     }
   }
 
-  function choose(track: Track, list?: Track[], options?: { radio?: boolean }) {
+  async function prepareStandbyDeck(nextTrack: Track | null) {
+    if (android || !nextTrack || nextTrack.id === "idle") return;
+    if (
+      preloadedNextRef.current?.trackId === nextTrack.id ||
+      preloadingForIdRef.current === nextTrack.id
+    ) {
+      return;
+    }
+    const targetDeck = getStandbyDeck();
+    const standbyEl = getDeckEl(targetDeck);
+    if (!standbyEl) return;
+
+    preloadingForIdRef.current = nextTrack.id;
+    try {
+      let srcUrl: string;
+      let useCrossOrigin = false;
+      if (resolvedTrack(nextTrack)) {
+        srcUrl = await backend.playback(nextTrack.id);
+        useCrossOrigin = true;
+      } else if (nextTrack.url) {
+        srcUrl = nextTrack.url;
+      } else {
+        return;
+      }
+
+      if (preloadingForIdRef.current !== nextTrack.id) return;
+      ensureStandbyListeners(standbyAudio.current);
+      ensureWebAudio(targetDeck);
+      if (useCrossOrigin) standbyEl.crossOrigin = "anonymous";
+      else standbyEl.removeAttribute("crossorigin");
+      standbyEl.preload = "auto";
+      standbyEl.volume = volume;
+      preloadedNextRef.current = {
+        trackId: nextTrack.id,
+        url: srcUrl,
+        ready: false,
+        deck: targetDeck,
+        crossOrigin: useCrossOrigin,
+      };
+      const markReady = () => {
+        if (preloadedNextRef.current?.trackId === nextTrack.id) {
+          preloadedNextRef.current.ready = true;
+        }
+      };
+      standbyEl.addEventListener("canplay", markReady, { once: true });
+      standbyEl.addEventListener("loadeddata", markReady, { once: true });
+      standbyEl.src = srcUrl;
+      standbyEl.load();
+      if (standbyEl.readyState >= 2) markReady();
+    } catch {
+      // Preload failure falls back safely to on-demand play at track end.
+    } finally {
+      if (preloadingForIdRef.current === nextTrack.id) {
+        preloadingForIdRef.current = null;
+      }
+    }
+  }
+
+  function swapToPreloadedDeck(targetTrack: QueueEntry): boolean {
+    const pre = preloadedNextRef.current;
+    if (!pre || pre.trackId !== targetTrack.id) return false;
+    const targetEl = getDeckEl(pre.deck);
+    if (!targetEl || !targetEl.src) return false;
+
+    const oldEl = getActiveAudio();
+    const request = ++pendingPlayback.current;
+    activeDeckRef.current = pre.deck;
+    preloadedNextRef.current = null;
+    preloadingForIdRef.current = null;
+    recordedTrack.current = null;
+    recorded30sTrack.current = null;
+    heard.current = { last: 0, total: 0 };
+
+    if (oldEl && oldEl !== targetEl && !oldEl.paused) {
+      oldEl.pause();
+      oldEl.currentTime = 0;
+    }
+
+    ensureWebAudio(pre.deck);
+    const ctx = audioCtxRef.current;
+    const incomingNode = pre.deck === "A" ? deckNodesRef.current.A : deckNodesRef.current.B;
+    const outgoingNode = pre.deck === "A" ? deckNodesRef.current.B : deckNodesRef.current.A;
+    if (ctx && incomingNode) {
+      incomingNode.gain.gain.cancelScheduledValues(ctx.currentTime);
+      incomingNode.gain.gain.setValueAtTime(1, ctx.currentTime);
+    }
+    if (ctx && outgoingNode) {
+      outgoingNode.gain.gain.cancelScheduledValues(ctx.currentTime);
+      outgoingNode.gain.gain.setValueAtTime(1, ctx.currentTime);
+    }
+
+    targetEl.volume = volume;
+    const dur = Number.isFinite(targetEl.duration) ? targetEl.duration : targetTrack.duration;
+    setCurrent({ ...targetTrack, url: pre.url });
+    setDuration(dur);
+    playbackTimeStore.setTime(0, dur);
+    void ctx?.resume().catch(() => {});
+    void targetEl.play().catch(() => {
+      if (request === pendingPlayback.current) {
+        void playCurrent();
+      }
+    });
+    return true;
+  }
+
+  function startSoftCrossfade(targetTrack: QueueEntry, remainingSec: number): boolean {
+    const pre = preloadedNextRef.current;
+    if (!pre || pre.trackId !== targetTrack.id) return false;
+    const targetEl = getDeckEl(pre.deck);
+    const oldDeck = activeDeckRef.current;
+    const oldEl = getDeckEl(oldDeck);
+    if (!targetEl || !oldEl || targetEl === oldEl || targetEl.readyState < 2) return false;
+
+    crossfadingRef.current = true;
+    ensureWebAudio("A");
+    ensureWebAudio("B");
+    const ctx = audioCtxRef.current;
+    const inNode = pre.deck === "A" ? deckNodesRef.current.A : deckNodesRef.current.B;
+    const outNode = oldDeck === "A" ? deckNodesRef.current.A : deckNodesRef.current.B;
+    const fadeSec = Math.max(0.4, Math.min(CROSSFADE_DURATION_SEC, remainingSec));
+
+    if (ctx && inNode && outNode) {
+      const now = ctx.currentTime;
+      inNode.gain.gain.cancelScheduledValues(now);
+      inNode.gain.gain.setValueAtTime(0.001, now);
+      inNode.gain.gain.linearRampToValueAtTime(1, now + fadeSec);
+      outNode.gain.gain.cancelScheduledValues(now);
+      outNode.gain.gain.setValueAtTime(outNode.gain.gain.value || 1, now);
+      outNode.gain.gain.linearRampToValueAtTime(0.0001, now + fadeSec);
+    }
+
+    activeDeckRef.current = pre.deck;
+    preloadedNextRef.current = null;
+    preloadingForIdRef.current = null;
+    recordedTrack.current = null;
+    recorded30sTrack.current = null;
+    heard.current = { last: 0, total: 0 };
+
+    targetEl.volume = volume;
+    const dur = Number.isFinite(targetEl.duration) ? targetEl.duration : targetTrack.duration;
+    setCurrent({ ...targetTrack, url: pre.url });
+    setDuration(dur);
+    playbackTimeStore.setTime(0, dur);
+    void ctx?.resume().catch(() => {});
+    void targetEl.play().catch(() => {});
+
+    if (crossfadeCleanupRef.current) clearTimeout(crossfadeCleanupRef.current);
+    crossfadeCleanupRef.current = setTimeout(() => {
+      crossfadeCleanupRef.current = null;
+      crossfadingRef.current = false;
+      oldEl.pause();
+      oldEl.currentTime = 0;
+      const c = audioCtxRef.current;
+      const oNode = oldDeck === "A" ? deckNodesRef.current.A : deckNodesRef.current.B;
+      if (c && oNode) {
+        oNode.gain.gain.cancelScheduledValues(c.currentTime);
+        oNode.gain.gain.setValueAtTime(1, c.currentTime);
+      }
+    }, Math.round(fadeSec * 1000) + 60);
+
+    return true;
+  }
+
+  function handleEndOfCycleRadio(seed: Track) {
+    if (!native || !resolvedTrack(seed)) {
+      if (!native) {
+        setPlaying(false);
+        return;
+      }
+      setPlaying(false);
+      return;
+    }
+    void backend
+      .radio(seed.id, {
+        title: seed.title,
+        artist: seed.artist,
+        excludeIds: queueStateRef.current.playQueue.map((x) => x.id),
+      })
+      .then((related) => {
+        if (!related.length) {
+          setPlaying(false);
+          return;
+        }
+        const decorated = related.map(decorate);
+        const appended = appendRadioTracks(queueStateRef.current, decorated);
+        const firstNew = appended.playQueue.find(
+          (t) => !queueStateRef.current.playQueue.some((old) => old.id === t.id),
+        );
+        if (!firstNew) {
+          setPlaying(false);
+          return;
+        }
+        const newIdx = appended.playQueue.findIndex((t) => t.id === firstNew.id);
+        const readyState = jumpToTrack(appended, newIdx);
+        commitQueueState(readyState, false);
+        choose(firstNew);
+      })
+      .catch(() => setPlaying(false));
+  }
+
+  function choose(
+    track: Track,
+    list?: Track[],
+    options?: { radio?: boolean; preserveQueueOrder?: boolean },
+  ) {
+    cancelCrossfade();
+    preloadedNextRef.current = null;
+    preloadingForIdRef.current = null;
     setYtPauseSignal((n) => n + 1);
     if (current.id !== track.id) {
       flushPlayEvent(false);
@@ -1319,28 +1955,64 @@ export default function App() {
     recorded30sTrack.current = null;
     heard.current = { last: 0, total: 0 };
     audio.current?.pause();
+    standbyAudio.current?.pause();
+    activeDeckRef.current = "A";
     setCurrent(track);
     playbackTimeStore.setTime(0, 0);
     setDuration(0);
     setPlaying(false);
+
+    const cur = queueStateRef.current;
     const shouldStartRadio = Boolean(
       native &&
         resolvedTrack(track) &&
         (!android || !persistentLocal(track)) &&
         (options?.radio || (list && list.length === 1)),
     );
+
+    let nextQueueState: PlaybackQueueState = cur;
     if (shouldStartRadio) {
       radioModeRef.current = true;
-      setQueue([track]);
+      nextQueueState = initQueue([track], track.id, {
+        shuffle: cur.shuffle,
+        repeatMode: cur.repeatMode,
+        autoRadio: cur.autoRadio,
+        discoveryMode: cur.discoveryMode,
+        dismissedDiscoveryIds: cur.dismissedDiscoveryIds,
+      });
+      commitQueueState(nextQueueState, false);
       populateRelatedRadio(track, [track.id], true);
     } else if (list) {
       radioModeRef.current = false;
-      setQueue(list);
+      nextQueueState = initQueue(list, track.id, {
+        shuffle: cur.shuffle,
+        repeatMode: cur.repeatMode,
+        autoRadio: cur.autoRadio,
+        discoveryMode: cur.discoveryMode,
+        dismissedDiscoveryIds: cur.dismissedDiscoveryIds,
+      });
+      commitQueueState(nextQueueState, false);
+      if (nextQueueState.discoveryMode && nextQueueState.baseQueue.length >= 4) {
+        void scheduleDiscoveryInjection(track, nextQueueState);
+      }
+    } else if (!options?.preserveQueueOrder) {
+      const idxInPlay = cur.playQueue.findIndex((t) => t.id === track.id);
+      if (idxInPlay >= 0) {
+        nextQueueState = jumpToTrack(cur, idxInPlay);
+      } else {
+        nextQueueState = initQueue([track, ...cur.baseQueue], track.id, {
+          shuffle: cur.shuffle,
+          repeatMode: cur.repeatMode,
+          autoRadio: cur.autoRadio,
+          discoveryMode: cur.discoveryMode,
+          dismissedDiscoveryIds: cur.dismissedDiscoveryIds,
+        });
+      }
+      commitQueueState(nextQueueState, false);
     }
+
     if (android) {
-      const playlist = shouldStartRadio
-        ? [track]
-        : list ?? (queue.some(t => t.id === track.id) ? queue : [track, ...queue]);
+      const playlist = shouldStartRadio ? [track] : nextQueueState.playQueue;
       nativeReady.current = "";
       nativeStarting.current = true;
       nativeWrites.current = nativeWrites.current.catch(() => {}).then(async () => {
@@ -1350,7 +2022,12 @@ export default function App() {
           if (request !== pendingPlayback.current) return;
           nativeReady.current = track.id;
           setCurrent({ ...track, url: "native:player" });
-          await backend.player("options", { shuffle, repeat });
+          await backend.player("options", {
+            shuffle: false,
+            repeat: nextQueueState.repeatMode === "one",
+            repeatMode: nextQueueState.repeatMode,
+            autoRadio: nextQueueState.autoRadio,
+          });
           await backend.player("volume", { volume });
           await backend.player("equalizer", eqBands);
         } catch (e) { if (request === pendingPlayback.current) showNotice(backendMessage(e)); }
@@ -1363,13 +2040,14 @@ export default function App() {
         audio.current.removeAttribute("src");
         audio.current.load();
       }
-      void playResolved(track, request);
+      void playResolved(track, request, "A");
     } else if (track.url) {
-      ensureWebAudio();
+      ensureWebAudio("A");
       const player = audio.current;
       if (player) {
         player.removeAttribute("crossorigin");
         player.src = track.url;
+        player.volume = volume;
         void audioCtxRef.current?.resume().catch(() => {});
         void player.play().catch(() => {
           if (request === pendingPlayback.current)
@@ -1386,30 +2064,36 @@ export default function App() {
     }
   }
 
-  async function playResolved(track: Track, request: number) {
+  async function playResolved(track: Track, request: number, deck: "A" | "B" = activeDeckRef.current) {
     try {
-      ensureWebAudio();
+      ensureWebAudio(deck);
       const resume = audioCtxRef.current?.resume();
       const src = await backend.playback(track.id);
       await resume;
-      if (request !== pendingPlayback.current || !audio.current) return;
+      const player = getDeckEl(deck);
+      if (request !== pendingPlayback.current || !player) return;
       setCurrent({ ...track, url: src });
-      const player = audio.current;
       // Keep one owner of the media source. React must not rewrite src while play() waits.
       player.crossOrigin = "anonymous";
       player.src = src;
+      player.volume = volume;
       await player.play();
 
-      if (native) {
-        const idxInQueue = liveQueue.current.findIndex((x) => x.id === track.id);
+      const nextPeek = peekNextTrack(queueStateRef.current);
+      if (nextPeek) {
+        void prepareStandbyDeck(nextPeek);
+      }
+
+      if (native && radioModeRef.current) {
+        const idxInQueue = queueStateRef.current.playQueue.findIndex((x) => x.id === track.id);
         if (
           resolvedTrack(track) &&
-          (liveQueue.current.length <= 2 ||
-            (idxInQueue >= 0 && idxInQueue >= liveQueue.current.length - 2))
+          (queueStateRef.current.playQueue.length <= 2 ||
+            (idxInQueue >= 0 && idxInQueue >= queueStateRef.current.playQueue.length - 2))
         ) {
           populateRelatedRadio(
             track,
-            liveQueue.current.map((x) => x.id),
+            queueStateRef.current.playQueue.map((x) => x.id),
           );
         }
       }
@@ -1418,7 +2102,7 @@ export default function App() {
         setCurrent((current) =>
           current.id === track.id ? { ...current, url: undefined } : current,
         );
-        if (audio.current?.error) return;
+        if (getDeckEl(deck)?.error) return;
         showNotice(
           error instanceof DOMException
             ? directAudius(track)
@@ -1448,17 +2132,56 @@ export default function App() {
     }
   }
 
-  function updatePlaybackTime() {
-    const next = audio.current?.currentTime ?? 0;
+  function updatePlaybackTime(deck: "A" | "B" = activeDeckRef.current) {
+    if (deck !== activeDeckRef.current) return;
+    const activeEl = getDeckEl(deck);
+    const next = activeEl?.currentTime ?? 0;
     playbackTimeStore.setPosition(next);
     const delta = next - heard.current.last;
     heard.current.last = next;
-    if (delta > 0 && delta < 1.5 && !audio.current?.seeking)
+    if (delta > 0 && delta < 1.5 && !activeEl?.seeking)
       heard.current.total += delta;
+
+    // Preload next deterministic track cleanly before track finishes
+    const activeDur =
+      activeEl && Number.isFinite(activeEl.duration) && activeEl.duration > 0
+        ? activeEl.duration
+        : duration;
+    const remaining = activeDur > 0 ? activeDur - next : 999;
+    const nextUp = peekNextTrack(queueStateRef.current);
+    if (
+      !android &&
+      nextUp &&
+      (remaining <= 18 || (activeDur > 0 && activeDur < 25 && next >= 0.08))
+    ) {
+      void prepareStandbyDeck(nextUp);
+    }
+
+    // Optional soft 3-second crossfade (default OFF)
+    if (
+      crossfadeEnabled &&
+      !android &&
+      !crossfadingRef.current &&
+      !activeEl?.seeking &&
+      queueStateRef.current.repeatMode !== "one" &&
+      activeDur >= 10 &&
+      remaining <= CROSSFADE_DURATION_SEC &&
+      remaining > 0.25 &&
+      nextUp &&
+      preloadedNextRef.current?.trackId === nextUp.id
+    ) {
+      const res = advanceNext(queueStateRef.current, "ended");
+      if (res.action === "play" && startSoftCrossfade(res.track, remaining)) {
+        flushPlayEvent(true);
+        commitQueueState(res.state, false);
+        return;
+      }
+    }
+
     if (
       !resolvedTrack(current) ||
       heard.current.total < 5 ||
-      audio.current?.seeking
+      activeEl?.seeking
     )
       return;
     if (heard.current.total >= 30 && recorded30sTrack.current !== current.id) {
@@ -1532,14 +2255,131 @@ export default function App() {
   }
 
   function skip(offset: number) {
-    if (android && nativeReady.current) { void backend.player(offset > 0 ? "next" : "previous").catch(e => showNotice(backendMessage(e))); return; }
-    if (!queue.length) return;
-    const next = shuffle
-      ? Math.floor(Math.random() * queue.length)
-      : (((currentIndex + offset) % queue.length) + queue.length) %
-        queue.length;
-    choose(queue[next]);
+    if (android && nativeReady.current) {
+      void backend
+        .player(offset > 0 ? "next" : "previous")
+        .catch((e) => showNotice(backendMessage(e)));
+      return;
+    }
+    const cur = queueStateRef.current;
+    if (!cur.playQueue.length) return;
+    if (offset < 0) {
+      const activeEl = getActiveAudio();
+      const now = Date.now();
+      if (
+        activeEl &&
+        activeEl.currentTime > 3.5 &&
+        now - lastPrevPressAt.current > 1200
+      ) {
+        lastPrevPressAt.current = now;
+        activeEl.currentTime = 0;
+        playbackTimeStore.setPosition(0);
+        return;
+      }
+      lastPrevPressAt.current = now;
+      const prevRes = stepPrevious(cur);
+      if (prevRes.action === "repeat_current") {
+        if (activeEl) {
+          activeEl.currentTime = 0;
+          void playCurrent();
+        }
+        return;
+      }
+      if (prevRes.action === "play") {
+        commitQueueState(prevRes.state, false);
+        choose(prevRes.track, undefined, { preserveQueueOrder: true });
+      }
+      return;
+    }
+
+    // Manual Next ALWAYS advances past Repeat One instead of trapping user.
+    const nextRes = advanceNext(cur, "manual");
+    if (nextRes.action === "play") {
+      commitQueueState(nextRes.state, false);
+      if (!swapToPreloadedDeck(nextRes.track)) {
+        choose(nextRes.track, undefined, { preserveQueueOrder: true });
+      }
+    } else if (nextRes.action === "request_radio") {
+      handleEndOfCycleRadio(nextRes.seed);
+    } else {
+      pauseAudio();
+      showNotice("Đã hết danh sách phát.");
+    }
   }
+
+  function handleTrackEnded(deck: "A" | "B") {
+    if (deck !== activeDeckRef.current) return;
+    const activeEl = getDeckEl(deck);
+    const cur = queueStateRef.current;
+    const res = advanceNext(cur, "ended");
+    if (res.action === "repeat_current") {
+      if (activeEl) {
+        activeEl.currentTime = 0;
+        void playCurrent();
+      }
+      return;
+    }
+    flushPlayEvent(true);
+    if (res.action === "play") {
+      commitQueueState(res.state, false);
+      if (!swapToPreloadedDeck(res.track)) {
+        choose(res.track, undefined, { preserveQueueOrder: true });
+      }
+      return;
+    }
+    if (res.action === "request_radio") {
+      handleEndOfCycleRadio(res.seed);
+      return;
+    }
+    setPlaying(false);
+  }
+
+  deckHandlersRef.current = {
+    onPlay: (deck) => {
+      if (deck !== activeDeckRef.current) return;
+      setYtPauseSignal((n) => n + 1);
+      setPlaying(true);
+    },
+    onPause: (deck) => {
+      if (deck !== activeDeckRef.current || crossfadingRef.current) return;
+      setPlaying(false);
+    },
+    onTimeUpdate: (deck) => {
+      updatePlaybackTime(deck);
+    },
+    onLoadedMetadata: (deck) => {
+      if (deck !== activeDeckRef.current) return;
+      const el = getDeckEl(deck);
+      const dur = Number.isFinite(el?.duration) ? el!.duration : 0;
+      setDuration(dur);
+      playbackTimeStore.setTime(el?.currentTime ?? 0, dur);
+      if (dur > 0 && dur < 25) {
+        const nextUp = peekNextTrack(queueStateRef.current);
+        if (nextUp) void prepareStandbyDeck(nextUp);
+      }
+    },
+    onEnded: (deck) => {
+      handleTrackEnded(deck);
+    },
+    onError: (deck) => {
+      if (deck !== activeDeckRef.current) return;
+      const el = getDeckEl(deck);
+      if (!el?.hasAttribute("src") && !el?.src) return;
+      setPlaying(false);
+      if (resolvedTrack(current)) {
+        setCurrent({ ...current, url: undefined });
+        showNotice(
+          directAudius(current)
+            ? "Mất kết nối với Audius. Hãy bấm Phát để thử lại."
+            : online(current)
+              ? "Mất kết nối luồng YouTube. Hãy bấm Phát để thử lại."
+              : "Không đọc được file âm thanh. Hãy chọn file khác.",
+        );
+      } else {
+        showNotice("Không đọc được file âm thanh. Hãy chọn file khác.");
+      }
+    },
+  };
 
   function addFiles(files: FileList | null) {
     if (!files?.length) return;
@@ -1566,7 +2406,6 @@ export default function App() {
     }
     next.forEach((t) => objectUrls.current.add(t.url));
     setLocalTracks((prev) => [...prev, ...next]);
-    setQueue(next);
     choose(next[0], next);
     navigate("local");
     if (picker.current) picker.current.value = "";
@@ -1724,14 +2563,20 @@ export default function App() {
     [allTracks, playlists],
   );
 
-  function updateQueue(next: Track[]) {
-    liveQueue.current = next;
-    setQueue(next);
-    if (android && nativeReady.current) {
-      const id = nativeReady.current;
-      const retained = next.some(t => t.id === id) ? next : [current, ...next];
-      nativeWrites.current = nativeWrites.current.catch(() => {}).then(() => backend.startPlayer(retained, id, true)).catch(e => showNotice(backendMessage(e)));
-    }
+  function updateQueue(next: QueueEntry[]) {
+    const cur = queueStateRef.current;
+    const currTrack = cur.playQueue[cur.currentIndex] ?? current;
+    const baseQueue = next.filter((t) => !t.discovery?.suggested);
+    const nextIdx = next.findIndex((t) => t.id === currTrack.id);
+    commitQueueState(
+      {
+        ...cur,
+        baseQueue,
+        playQueue: next,
+        currentIndex: nextIdx,
+      },
+      true,
+    );
   }
   nativeActions.current = {
     togglePlay,
@@ -1760,13 +2605,14 @@ export default function App() {
       }
     },
     removeQueuedTrack: (id: string, index: number) => {
-      const latest = liveQueue.current;
+      const cur = queueStateRef.current;
+      const latest = cur.playQueue;
       const activeId = android && nativeReady.current ? nativeReady.current : current.id;
       const activeIndex = latest.findIndex((track) => track.id === activeId);
       const target = index > activeIndex && latest[index]?.id === id
         ? index
         : latest.findIndex((track, at) => at > activeIndex && track.id === id);
-      if (target >= 0) updateQueue(latest.filter((_, at) => at !== target));
+      if (target >= 0) commitQueueState(removeAt(cur, target), true);
     },
     selectEqPreset,
     setSleepMinutes,
@@ -2104,8 +2950,15 @@ export default function App() {
   }, [volume]);
   useEffect(() => {
     if (!android) return;
-    void backend.player("options", { shuffle, repeat }).catch(() => {});
-  }, [shuffle, repeat]);
+    void backend
+      .player("options", {
+        shuffle: false,
+        repeat: repeatMode === "one",
+        repeatMode,
+        autoRadio,
+      })
+      .catch(() => {});
+  }, [repeatMode, autoRadio]);
   useEffect(() => {
     if (!android) return;
     void backend.player("equalizer", eqBands).catch(() => {});
@@ -2124,8 +2977,23 @@ export default function App() {
         else if (nativeSleepActive.current) { nativeSleepActive.current = false; setSleepMinutesState(null); }
         if (state.id && !nativeStarting.current) {
           nativeReady.current = state.id;
+          const idxInPlay = queueStateRef.current.playQueue.findIndex((t) => t.id === state.id);
+          if (idxInPlay >= 0 && idxInPlay !== queueStateRef.current.currentIndex) {
+            commitQueueState({ ...queueStateRef.current, currentIndex: idxInPlay }, false);
+          }
           setCurrent(prev => prev.id === state.id ? (prev.url === "native:player" ? prev : { ...prev, url: "native:player" }) : { ...(liveQueue.current.find(t => t.id === state.id) ?? { id: state.id, title: state.title, artist: state.artist, image: "", duration: state.duration, album: "" }), url: "native:player" });
           setPlaying(prev => prev === state.playing ? prev : state.playing);
+          if (state.cycleEnded && lastAndroidCycleEndId.current !== state.id) {
+            lastAndroidCycleEndId.current = state.id;
+            if (queueStateRef.current.repeatMode === "off" && queueStateRef.current.autoRadio) {
+              const seed = liveQueue.current.find((t) => t.id === state.id) ?? current;
+              if (resolvedTrack(seed)) {
+                handleEndOfCycleRadio(seed);
+              }
+            }
+          } else if (!state.cycleEnded) {
+            lastAndroidCycleEndId.current = null;
+          }
           if (state.eqPreset && EQ_PRESETS.some((p) => p.id === state.eqPreset)) {
             const pId = state.eqPreset;
             setEqPreset((prev) => (prev === pId ? prev : pId));
@@ -2150,7 +3018,7 @@ export default function App() {
     navigator.mediaSession.metadata = new MediaMetadata({ title: current.title, artist: current.artist, album: current.album, artwork: current.image ? [{ src: current.image }] : [] });
     navigator.mediaSession.playbackState = playing ? "playing" : "paused";
     navigator.mediaSession.setActionHandler("play", () => { void playCurrent(); });
-    navigator.mediaSession.setActionHandler("pause", () => audio.current?.pause());
+    navigator.mediaSession.setActionHandler("pause", () => pauseAudio());
     navigator.mediaSession.setActionHandler("previoustrack", () => skip(-1));
     navigator.mediaSession.setActionHandler("nexttrack", () => skip(1));
     navigator.mediaSession.setActionHandler("seekto", e => { if (e.seekTime !== undefined) seekTo(e.seekTime); });
@@ -2173,6 +3041,7 @@ export default function App() {
     sleepMinutes,
     sleepRemainingSec,
     auraTheme,
+    customAuraColor,
     glassTuning,
     widgetAppearance,
     syncedLyrics: lyricsData.result?.syncedLyrics || current.syncedLyrics || "",
@@ -2185,7 +3054,7 @@ export default function App() {
     onSkip: skip,
     onSeek: seekTo,
     onToggleFavorite: toggleFavorite,
-    onChooseTrack: (t: Track) => choose(t, liveQueue.current),
+    onChooseTrack: (t: Track) => choose(t),
     onPlayTrackById: (id: string) => nativeActions.current.playTrackById(id),
     onRemoveQueuedTrack: (id: string, index: number) =>
       nativeActions.current.removeQueuedTrack(id, index),
@@ -2332,7 +3201,7 @@ export default function App() {
                       className="popover-action-btn"
                       onClick={() => {
                         setOpenTrackMenu(null);
-                        updateQueue([...queue, track]);
+                        commitQueueState(appendManualTrack(queueStateRef.current, track), true);
                         showNotice("Đã thêm vào hàng đợi.");
                       }}
                     >
@@ -2552,8 +3421,8 @@ export default function App() {
           <div className="settings-group">
             <h2>Chủ đề ánh sáng Aura</h2>
             <p>
-              Chuyển chủ đề để kích hoạt hiệu ứng sóng khúc xạ{" "}
-              <strong>sweepPage</strong> toàn màn hình.
+              Chọn từ 12 bảng màu đa sắc hoặc tự pha bất kỳ màu nào với hiệu ứng sóng khúc xạ{" "}
+              <strong>sweepPage</strong>.
             </p>
             <div className="aura-picker-grid">
               {AURA_THEME_LIST.map((t) => (
@@ -2572,7 +3441,79 @@ export default function App() {
                   <small>{t.subtitle}</small>
                 </button>
               ))}
+              <div className={`aura-theme-card aura-custom-card ${auraTheme === "custom" ? "is-active" : ""}`}>
+                <div className="aura-custom-card-head">
+                  <span className="aura-swatches">
+                    {resolveAuraTheme("custom", customAuraColor).swatchColors.map((hex, i) => (
+                      <i key={i} style={{ background: hex }} />
+                    ))}
+                  </span>
+                  <input
+                    type="color"
+                    aria-label="Màu chủ đề tự do"
+                    className="aura-color-input"
+                    value={customAuraColor}
+                    onChange={(e) => applyCustomAuraColor(e.target.value)}
+                  />
+                </div>
+                <strong>Màu tự chọn</strong>
+                <small>{customAuraColor.toUpperCase()}</small>
+              </div>
             </div>
+          </div>
+
+          <div className="settings-group">
+            <h2>Phát nhạc & Âm thanh</h2>
+            <div className="setting-row">
+              <span>
+                <strong>Chế độ Khám phá</strong>
+                <small>
+                  Xen 1 bài hợp gu có nhãn Gợi ý sau mỗi 4 bài gốc trong hàng đợi (tắt đi sẽ gỡ gợi ý chưa phát).
+                </small>
+              </span>
+              <GlassSwitch
+                label="Chế độ Khám phá"
+                checked={discoveryMode}
+                onChange={(v) => toggleDiscoveryMode(v)}
+                color={activeTheme.accent}
+                size="md"
+                theme="dark"
+              />
+            </div>
+            <div className="setting-row">
+              <span>
+                <strong>Auto Radio cuối danh sách</strong>
+                <small>
+                  Hết vòng danh sách (khi không lặp lại toàn bộ) sẽ tự nối nhạc liên quan hợp gu.
+                </small>
+              </span>
+              <GlassSwitch
+                label="Auto Radio cuối danh sách"
+                checked={autoRadio}
+                onChange={(v) => commitQueueState({ ...queueStateRef.current, autoRadio: v }, false)}
+                color={activeTheme.accent}
+                size="md"
+                theme="dark"
+              />
+            </div>
+            {!android && (
+              <div className="setting-row">
+                <span>
+                  <strong>Chồng tiếng nhẹ (3 giây)</strong>
+                  <small>
+                    Chuẩn bị sẵn bài kế tiếp luôn hoạt động; bật tùy chọn này để hòa âm nhẹ 3 giây cuối bài (mặc định tắt).
+                  </small>
+                </span>
+                <GlassSwitch
+                  label="Chồng tiếng nhẹ (3 giây)"
+                  checked={crossfadeEnabled}
+                  onChange={setCrossfadeEnabled}
+                  color={activeTheme.accent}
+                  size="md"
+                  theme="dark"
+                />
+              </div>
+            )}
           </div>
 
           <div className="settings-group">
@@ -3429,65 +4370,12 @@ export default function App() {
         <audio
           ref={audio}
           crossOrigin="anonymous"
-          onPlay={() => {
-            setYtPauseSignal((n) => n + 1);
-            setPlaying(true);
-          }}
-          onPause={() => setPlaying(false)}
-          onTimeUpdate={updatePlaybackTime}
-          onLoadedMetadata={() => {
-            const dur = Number.isFinite(audio.current?.duration)
-              ? audio.current!.duration
-              : 0;
-            setDuration(dur);
-            playbackTimeStore.setTime(audio.current?.currentTime ?? 0, dur);
-          }}
-          onEnded={() => {
-            if (repeat && audio.current) {
-              audio.current.currentTime = 0;
-              void playCurrent();
-              return;
-            }
-            flushPlayEvent(true);
-            if (currentIndex < queue.length - 1) {
-              skip(1);
-            } else if (native && resolvedTrack(current)) {
-              void backend
-                .radio(current.id, {
-                  title: current.title,
-                  artist: current.artist,
-                  excludeIds: queue.map((x) => x.id),
-                })
-                .then((related) => {
-                  if (!related.length) {
-                    setPlaying(false);
-                    return;
-                  }
-                  const decorated = related.map(decorate);
-                  const nextQueue = [...queue, ...decorated];
-                  choose(decorated[0], nextQueue);
-                })
-                .catch(() => setPlaying(false));
-            } else {
-              setPlaying(false);
-            }
-          }}
-          onError={() => {
-            if (!audio.current?.hasAttribute("src")) return;
-            setPlaying(false);
-            if (resolvedTrack(current)) {
-              setCurrent({ ...current, url: undefined });
-              showNotice(
-                directAudius(current)
-                  ? "Mất kết nối với Audius. Hãy bấm Phát để thử lại."
-                  : online(current)
-                    ? "Mất kết nối luồng YouTube. Hãy bấm Phát để thử lại."
-                    : "Không đọc được file âm thanh. Hãy chọn file khác.",
-              );
-            } else {
-              showNotice("Không đọc được file âm thanh. Hãy chọn file khác.");
-            }
-          }}
+          onPlay={() => deckHandlersRef.current.onPlay("A")}
+          onPause={() => deckHandlersRef.current.onPause("A")}
+          onTimeUpdate={() => deckHandlersRef.current.onTimeUpdate("A")}
+          onLoadedMetadata={() => deckHandlersRef.current.onLoadedMetadata("A")}
+          onEnded={() => deckHandlersRef.current.onEnded("A")}
+          onError={() => deckHandlersRef.current.onError("A")}
         />
 
         <header className="topbar">
@@ -3551,7 +4439,7 @@ export default function App() {
 
           <div className="top-actions">
             <div className="aura-quick-bar" aria-label="Chuyển màu Aura">
-              {AURA_THEME_LIST.map((t) => (
+              {AURA_QUICK_THEMES.map((t) => (
                 <button
                   key={t.id}
                   type="button"
@@ -3562,6 +4450,16 @@ export default function App() {
                   onClick={(e) => changeAura(t.id, e.currentTarget)}
                 />
               ))}
+              {!AURA_QUICK_THEMES.some((t) => t.id === auraTheme) && (
+                <button
+                  type="button"
+                  title={activeTheme.name}
+                  aria-label={`Chủ đề ${activeTheme.name}`}
+                  className="aura-dot-btn is-active"
+                  style={{ background: activeTheme.accent }}
+                  onClick={(e) => changeAura(auraTheme, e.currentTarget)}
+                />
+              )}
             </div>
 
             <div className="desktop-only-action">
@@ -3575,41 +4473,84 @@ export default function App() {
             </div>
 
             <div className="desktop-only-action">
-              <GlassMenu>
-                <GlassMenuTrigger
-                  aria-label="Menu nhanh DMusic"
+              <GlassPopover from="top">
+                <GlassPopoverTrigger
+                  aria-label="Bảng màu giao diện"
                   className="topbar-menu-trigger !h-10 w-10 !px-0"
                 >
                   <Palette size={17} />
-                </GlassMenuTrigger>
-                <GlassMenuContent align="end" side="bottom">
-                  <GlassMenuGroup>
-                    <GlassMenuLabel>Chủ đề Aura</GlassMenuLabel>
-                    <GlassMenuRadioGroup
-                      value={auraTheme}
-                      onValueChange={(val) =>
-                        changeAura(val as AuraThemeId, null)
-                      }
+                </GlassPopoverTrigger>
+                <GlassPopoverContent
+                  over="edge"
+                  align="end"
+                  side="bottom"
+                  className="aura-palette-popover"
+                >
+                  <div className="aura-palette-head">
+                    <GlassPopoverTitle className="text-[14px] font-semibold">
+                      Bảng màu Aura
+                    </GlassPopoverTitle>
+                    <span
+                      className="aura-active-pill"
+                      style={{
+                        borderColor: `${activeTheme.accent}66`,
+                        color: activeTheme.accentSoft,
+                      }}
                     >
-                      {AURA_THEME_LIST.map((t) => (
-                        <GlassMenuRadioItem key={t.id} value={t.id}>
-                          {t.name}
-                        </GlassMenuRadioItem>
-                      ))}
-                    </GlassMenuRadioGroup>
-                  </GlassMenuGroup>
-                  <GlassMenuSeparator />
-                  <GlassMenuItem onSelect={() => pinSystemWidget()}>
-                    {android ? "Ghim ra màn hình chính" : "Ghim widget ra Desktop"}
-                  </GlassMenuItem>
-                  <GlassMenuItem onSelect={() => navigate("widgets")}>
-                    Mở Studio Widget
-                  </GlassMenuItem>
-                  <GlassMenuItem onSelect={() => navigate("settings")}>
-                    Cài đặt hệ thống
-                  </GlassMenuItem>
-                </GlassMenuContent>
-              </GlassMenu>
+                      {activeTheme.name}
+                    </span>
+                  </div>
+                  <div className="aura-swatch-grid" role="group" aria-label="Bảng màu đa sắc">
+                    {AURA_THEME_LIST.map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        aria-label={`Chọn màu ${t.name}`}
+                        title={`${t.name} · ${t.subtitle}`}
+                        className={`aura-color-tile ${auraTheme === t.id ? "is-active" : ""}`}
+                        onClick={(e) => changeAura(t.id, e.currentTarget)}
+                      >
+                        <span
+                          className="aura-color-orb"
+                          style={{
+                            background: `linear-gradient(135deg, ${t.accent} 0%, ${t.swatchColors[2]} 100%)`,
+                          }}
+                        >
+                          {auraTheme === t.id && <Check size={13} strokeWidth={3} />}
+                        </span>
+                        <span className="aura-color-name">{t.name.split(" ")[0]}</span>
+                      </button>
+                    ))}
+                  </div>
+                  <div className="aura-custom-picker">
+                    <div className="aura-custom-header">
+                      <span>Màu tự chọn toàn phổ</span>
+                      <code>{activeTheme.accent.toUpperCase()}</code>
+                    </div>
+                    <div className="aura-custom-controls">
+                      <input
+                        type="range"
+                        min={0}
+                        max={360}
+                        value={hexToHsl(auraTheme === "custom" ? customAuraColor : activeTheme.accent)[0]}
+                        aria-label="Thanh dải màu tự do"
+                        className="aura-hue-slider"
+                        onChange={(e) => {
+                          const hue = Number(e.target.value);
+                          applyCustomAuraColor(hslToHex(hue, 86, 62));
+                        }}
+                      />
+                      <input
+                        type="color"
+                        value={auraTheme === "custom" ? customAuraColor : activeTheme.accent}
+                        aria-label="Chọn màu tự do"
+                        className="aura-color-input"
+                        onChange={(e) => applyCustomAuraColor(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                </GlassPopoverContent>
+              </GlassPopover>
             </div>
 
             <button
@@ -3983,32 +4924,77 @@ export default function App() {
                   <h2>
                     Hàng đợi của bạn <span>{queue.length}</span>
                   </h2>
-                  {queue.map((t, i) => (
-                    <div
-                      className={`queue-item ${t.id === current.id ? "queue-current" : ""}`}
-                      key={`${t.id}-${i}`}
+                  <div className="queue-mode-bar" role="group" aria-label="Chế độ hàng đợi">
+                    <button
+                      type="button"
+                      className={`queue-mode-pill ${discoveryMode ? "is-active" : ""}`}
+                      aria-pressed={discoveryMode}
+                      title="Xen 1 bài hợp gu sau mỗi 4 bài gốc"
+                      onClick={() => toggleDiscoveryMode()}
                     >
-                      <button
-                        type="button"
-                        className="next-track"
-                        onClick={() => choose(t)}
+                      <Sparkles size={13} />
+                      <span>Khám phá</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`queue-mode-pill ${autoRadio ? "is-active" : ""}`}
+                      aria-pressed={autoRadio}
+                      title="Tự nối Radio khi hết vòng danh sách"
+                      onClick={toggleAutoRadioMode}
+                    >
+                      <Radio size={13} />
+                      <span>Auto Radio</span>
+                    </button>
+                  </div>
+                  {queue.map((t, i) => {
+                    const isSuggested = Boolean(t.discovery?.suggested);
+                    return (
+                      <div
+                        className={`queue-item ${t.id === current.id ? "queue-current" : ""} ${isSuggested ? "is-suggested" : ""}`}
+                        key={`${t.id}-${i}`}
                       >
-                        <Artwork src={t.image} loading="lazy" />
-                        <span>
-                          <strong>{t.title}</strong>
-                          <small>{t.artist}</small>
-                        </span>
-                      </button>
-                      <IconButton
-                        label={`Xóa ${t.title} khỏi hàng đợi`}
-                        onClick={() =>
-                          updateQueue(queue.filter((_, index) => index !== i))
-                        }
-                      >
-                        <X size={15} />
-                      </IconButton>
-                    </div>
-                  ))}
+                        <button
+                          type="button"
+                          className="next-track"
+                          onClick={() => choose(t)}
+                        >
+                          <Artwork src={t.image} loading="lazy" />
+                          <span>
+                            <span className="queue-title-row">
+                              <strong>{t.title}</strong>
+                              {isSuggested && <em className="queue-discovery-badge">Gợi ý</em>}
+                            </span>
+                            <small>{t.artist}</small>
+                          </span>
+                        </button>
+                        {isSuggested ? (
+                          <div className="queue-discovery-actions">
+                            <IconButton
+                              label={`Lưu bài gợi ý ${t.title}`}
+                              onClick={() => saveDiscoveryTrack(t)}
+                            >
+                              <BookmarkPlus size={14} />
+                            </IconButton>
+                            <IconButton
+                              label={`Bỏ qua bài gợi ý ${t.title}`}
+                              onClick={() => dismissDiscoveryTrack(i)}
+                            >
+                              <X size={15} />
+                            </IconButton>
+                          </div>
+                        ) : (
+                          <IconButton
+                            label={`Xóa ${t.title} khỏi hàng đợi`}
+                            onClick={() =>
+                              commitQueueState(removeAt(queueStateRef.current, i), true)
+                            }
+                          >
+                            <X size={15} />
+                          </IconButton>
+                        )}
+                      </div>
+                    );
+                  })}
                   {!queue.length && (
                     <p className="muted">Chưa có bài hát trong hàng đợi.</p>
                   )}
@@ -4054,7 +5040,7 @@ export default function App() {
                 <IconButton
                   label={shuffle ? "Tắt phát ngẫu nhiên" : "Phát ngẫu nhiên"}
                   active={shuffle}
-                  onClick={() => setShuffle(!shuffle)}
+                  onClick={toggleShuffleMode}
                 >
                   <Shuffle size={17} />
                 </IconButton>
@@ -4086,11 +5072,17 @@ export default function App() {
                   <SkipForward size={20} fill="currentColor" />
                 </IconButton>
                 <IconButton
-                  label={repeat ? "Tắt lặp lại" : "Lặp lại bài hát"}
-                  active={repeat}
-                  onClick={() => setRepeat(!repeat)}
+                  label={
+                    repeatMode === "one"
+                      ? "Lặp lại: Một bài"
+                      : repeatMode === "all"
+                        ? "Lặp lại: Toàn bộ danh sách"
+                        : "Lặp lại: Tắt"
+                  }
+                  active={repeatMode !== "off"}
+                  onClick={cycleRepeatMode}
                 >
-                  <Repeat2 size={18} />
+                  {repeatMode === "one" ? <Repeat1 size={18} /> : <Repeat size={18} />}
                 </IconButton>
               </div>
               <PlayerProgressBar
@@ -4200,6 +5192,19 @@ export default function App() {
                       ))}
                     </div>
                   </div>
+                  {!android && (
+                    <div className="eq-crossfade-row">
+                      <span>Chồng tiếng nhẹ (3s)</span>
+                      <GlassSwitch
+                        label="Chồng tiếng nhẹ 3 giây"
+                        checked={crossfadeEnabled}
+                        onChange={setCrossfadeEnabled}
+                        color={activeTheme.accent}
+                        size="sm"
+                        theme="dark"
+                      />
+                    </div>
+                  )}
                   <GlassPopoverClose variant="solid" className="mt-1">
                     Xong
                   </GlassPopoverClose>
@@ -4332,10 +5337,13 @@ export default function App() {
             duration={duration}
             liked={liked}
             shuffle={shuffle}
-            repeat={repeat}
+            repeatMode={repeatMode}
+            autoRadio={autoRadio}
+            discoveryMode={discoveryMode}
             analyser={analyser}
             reduced={reduced}
             auraTheme={auraTheme}
+            customAuraColor={customAuraColor}
             trackAccent={trackAccent}
             eqPreset={eqPreset}
             eqBands={eqBands}
@@ -4362,9 +5370,13 @@ export default function App() {
             onSkip={skip}
             onSeek={seekTo}
             onToggleFavorite={toggleFavorite}
-            onToggleShuffle={() => setShuffle(!shuffle)}
-            onToggleRepeat={() => setRepeat(!repeat)}
-            onChooseTrack={(t) => choose(t, liveQueue.current)}
+            onToggleShuffle={toggleShuffleMode}
+            onCycleRepeat={cycleRepeatMode}
+            onToggleAutoRadio={toggleAutoRadioMode}
+            onToggleDiscovery={() => toggleDiscoveryMode()}
+            onSaveDiscovery={saveDiscoveryTrack}
+            onDismissDiscovery={dismissDiscoveryTrack}
+            onChooseTrack={(t) => choose(t)}
             onRemoveQueuedTrack={(id, index) =>
               nativeActions.current.removeQueuedTrack(id, index)
             }

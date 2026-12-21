@@ -43,6 +43,8 @@ export type NativePlayerState = {
   duration: number;
   sleepRemaining: number;
   eqPreset?: EqPresetId;
+  cycleEnded?: boolean;
+  repeatMode?: string;
   error: string;
 };
 export type CatalogKind = "tracks" | "videos" | "albums" | "artists" | "playlists";
@@ -195,6 +197,7 @@ export type YtLiveChatMessage = {
   amount?: string | null;
   accentColor?: string | null;
   timestampText: string;
+  timestampUsec?: string | null;
 };
 
 export type YtLiveChatResponse = {

@@ -220,7 +220,21 @@ export const collections: Collection[] = [
   },
 ];
 
-export type AuraThemeId = "crimson" | "prism" | "velvet";
+export type AuraPresetId =
+  | "crimson"
+  | "prism"
+  | "velvet"
+  | "emerald"
+  | "violet"
+  | "rose"
+  | "gold"
+  | "cobalt"
+  | "mint"
+  | "coral"
+  | "indigo"
+  | "lime";
+
+export type AuraThemeId = AuraPresetId | "custom";
 
 export interface AuraOrb {
   left: string;
@@ -244,7 +258,131 @@ export interface AuraTheme {
   glassTint: string;
 }
 
-export const AURA_THEMES: Record<AuraThemeId, AuraTheme> = {
+export function normalizeHexColor(raw: string | undefined | null, fallback = "#a855f7"): string {
+  const s = (raw ?? "").trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(s)) return s.toLowerCase();
+  if (/^#[0-9a-fA-F]{3}$/.test(s)) {
+    const r = s[1], g = s[2], b = s[3];
+    return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+  }
+  return fallback;
+}
+
+export function hexToRgb(hex: string): [number, number, number] {
+  const clean = normalizeHexColor(hex).slice(1);
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+export function hexToHsl(hex: string): [number, number, number] {
+  const [r8, g8, b8] = hexToRgb(hex);
+  const r = r8 / 255;
+  const g = g8 / 255;
+  const b = b8 / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  if (max === min) return [0, 0, Math.round(l * 100)];
+  const d = max - min;
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h = 0;
+  if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
+  else if (max === g) h = ((b - r) / d + 2) / 6;
+  else h = ((r - g) / d + 4) / 6;
+  return [Math.round(h * 360), Math.round(s * 100), Math.round(l * 100)];
+}
+
+export function hslToHex(h: number, s: number, l: number): string {
+  const hh = ((h % 360) + 360) % 360;
+  const ss = Math.max(0, Math.min(100, s)) / 100;
+  const ll = Math.max(0, Math.min(100, l)) / 100;
+  const a = ss * Math.min(ll, 1 - ll);
+  const f = (n: number) => {
+    const k = (n + hh / 30) % 12;
+    const color = ll - a * Math.max(Math.min(k - 3, 9 - k, 1), -1);
+    return Math.round(255 * color)
+      .toString(16)
+      .padStart(2, "0");
+  };
+  return `#${f(0)}${f(8)}${f(4)}`;
+}
+
+function buildAuraPreset(opts: {
+  id: AuraThemeId;
+  name: string;
+  subtitle: string;
+  accentHex: string;
+  partnerHueOffset?: number;
+}): AuraTheme {
+  const accent = normalizeHexColor(opts.accentHex);
+  const [h, s, l] = hexToHsl(accent);
+  const sat = Math.max(48, s);
+  const partnerH = (h + (opts.partnerHueOffset ?? 38) + 360) % 360;
+  const warmH = (h - 28 + 360) % 360;
+  const partnerHex = hslToHex(partnerH, Math.min(92, sat), Math.max(54, Math.min(68, l + 4)));
+  const softHex = hslToHex(h, Math.min(95, sat), Math.min(82, Math.max(68, l + 16)));
+  const deepHex = hslToHex(h, Math.min(58, Math.round(sat * 0.65)), 6);
+  const baseHex = hslToHex(h, Math.min(48, Math.round(sat * 0.5)), 4);
+  const glassTint = hslToHex(h, Math.min(45, Math.round(sat * 0.45)), 8);
+  const sweep0 = hslToHex(h, Math.min(84, sat), 22);
+  const sweep3 = hslToHex(h, Math.min(96, sat), 86);
+  const [ar, ag, ab] = hexToRgb(accent);
+  const [pr, pg, pb] = hexToRgb(partnerHex);
+  const [wr, wg, wb] = hexToRgb(hslToHex(warmH, sat, 62));
+
+  return {
+    id: opts.id,
+    name: opts.name,
+    subtitle: opts.subtitle,
+    base: baseHex,
+    accent,
+    accentSoft: softHex,
+    swatchColors: [deepHex, accent, partnerHex],
+    sweepColors: [sweep0, accent, partnerHex, sweep3],
+    gradients: [
+      `radial-gradient(ellipse 68% 62% at 14% 18%, rgba(${ar}, ${ag}, ${ab}, 0.34) 0%, rgba(${ar}, ${ag}, ${ab}, 0.13) 38%, transparent 72%)`,
+      `radial-gradient(ellipse 62% 58% at 86% 24%, rgba(${pr}, ${pg}, ${pb}, 0.26) 0%, rgba(${pr}, ${pg}, ${pb}, 0.1) 38%, transparent 72%)`,
+      `radial-gradient(ellipse 58% 55% at 62% 88%, rgba(${wr}, ${wg}, ${wb}, 0.22) 0%, rgba(${ar}, ${ag}, ${ab}, 0.08) 40%, transparent 72%)`,
+      `radial-gradient(ellipse 46% 42% at 32% 76%, rgba(${pr}, ${pg}, ${pb}, 0.15) 0%, transparent 68%)`,
+    ],
+    orbs: [
+      {
+        left: "6%",
+        top: "12%",
+        size: 270,
+        background: `radial-gradient(circle, rgba(${ar}, ${ag}, ${ab}, 0.48) 0%, rgba(${ar}, ${ag}, ${ab}, 0.08) 55%, transparent 74%)`,
+        opacity: 0.9,
+      },
+      {
+        left: "72%",
+        top: "8%",
+        size: 315,
+        background: `radial-gradient(circle, rgba(${pr}, ${pg}, ${pb}, 0.40) 0%, rgba(${pr}, ${pg}, ${pb}, 0.07) 56%, transparent 75%)`,
+        opacity: 0.86,
+      },
+      {
+        left: "44%",
+        top: "62%",
+        size: 280,
+        background: `radial-gradient(circle, rgba(${wr}, ${wg}, ${wb}, 0.35) 0%, rgba(${ar}, ${ag}, ${ab}, 0.08) 52%, transparent 74%)`,
+        opacity: 0.8,
+      },
+      {
+        left: "20%",
+        top: "74%",
+        size: 170,
+        background: `radial-gradient(circle, rgba(${pr}, ${pg}, ${pb}, 0.32) 0%, transparent 72%)`,
+        opacity: 0.72,
+      },
+    ],
+    glassTint,
+  };
+}
+
+export const AURA_THEMES: Record<AuraPresetId, AuraTheme> = {
   crimson: {
     id: "crimson",
     name: "Crimson Obsidian",
@@ -386,9 +524,93 @@ export const AURA_THEMES: Record<AuraThemeId, AuraTheme> = {
     ],
     glassTint: "#120c14",
   },
+  emerald: buildAuraPreset({
+    id: "emerald",
+    name: "Emerald Mist",
+    subtitle: "Ngọc lục bảo · Sương rừng đêm",
+    accentHex: "#22d39b",
+    partnerHueOffset: 42,
+  }),
+  violet: buildAuraPreset({
+    id: "violet",
+    name: "Neon Violet",
+    subtitle: "Tím thiên hà · Điện quang",
+    accentHex: "#a855f7",
+    partnerHueOffset: 46,
+  }),
+  rose: buildAuraPreset({
+    id: "rose",
+    name: "Sakura Rose",
+    subtitle: "Hồng phấn · Phản quang tím",
+    accentHex: "#ff5ea8",
+    partnerHueOffset: -36,
+  }),
+  gold: buildAuraPreset({
+    id: "gold",
+    name: "Amber Gold",
+    subtitle: "Vàng hổ phách · Ánh đồng ấm",
+    accentHex: "#f5b938",
+    partnerHueOffset: -26,
+  }),
+  cobalt: buildAuraPreset({
+    id: "cobalt",
+    name: "Deep Cobalt",
+    subtitle: "Xanh cobalt · Tĩnh lặng sâu",
+    accentHex: "#4f7cff",
+    partnerHueOffset: -34,
+  }),
+  mint: buildAuraPreset({
+    id: "mint",
+    name: "Arctic Mint",
+    subtitle: "Bạc hà băng · Thanh khiết",
+    accentHex: "#2dd4bf",
+    partnerHueOffset: 30,
+  }),
+  coral: buildAuraPreset({
+    id: "coral",
+    name: "Sunset Coral",
+    subtitle: "San hô hoàng hôn · Nhiệt đới",
+    accentHex: "#ff6347",
+    partnerHueOffset: 32,
+  }),
+  indigo: buildAuraPreset({
+    id: "indigo",
+    name: "Midnight Indigo",
+    subtitle: "Chàm đêm khuya · Ngân hà",
+    accentHex: "#6366f1",
+    partnerHueOffset: 40,
+  }),
+  lime: buildAuraPreset({
+    id: "lime",
+    name: "Electric Lime",
+    subtitle: "Chanh neon · Năng lượng xanh",
+    accentHex: "#84cc16",
+    partnerHueOffset: 48,
+  }),
 };
 
-export const AURA_THEME_LIST = Object.values(AURA_THEMES);
+export const AURA_THEME_LIST: AuraTheme[] = Object.values(AURA_THEMES);
+export const AURA_QUICK_THEMES: AuraTheme[] = [
+  AURA_THEMES.crimson,
+  AURA_THEMES.prism,
+  AURA_THEMES.velvet,
+];
+
+export function createCustomAuraTheme(customHex: string): AuraTheme {
+  const hex = normalizeHexColor(customHex, "#a855f7");
+  return buildAuraPreset({
+    id: "custom",
+    name: "Màu tự chọn",
+    subtitle: `Tùy biến tự do · ${hex.toUpperCase()}`,
+    accentHex: hex,
+    partnerHueOffset: 36,
+  });
+}
+
+export function resolveAuraTheme(id: AuraThemeId, customHex?: string): AuraTheme {
+  if (id === "custom") return createCustomAuraTheme(customHex || "#a855f7");
+  return AURA_THEMES[id] ?? AURA_THEMES.crimson;
+}
 
 export type WidgetWallpaperId =
   | "midnight-silk"

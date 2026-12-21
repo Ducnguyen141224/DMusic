@@ -4572,3 +4572,281 @@ html.yt-is-fullscreen .yt-watch-sidebar {
   background: #fff;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
 }
+
+
+/* =========================================================================
+   v0.5.3 Expanded Aura Color Palette, Discovery Mode & Crossfade UI
+   ========================================================================= */
+.aura-picker-grid {
+  grid-template-columns: repeat(auto-fill, minmax(178px, 1fr));
+}
+.aura-custom-card {
+  border: 1px dashed rgba(255, 255, 255, 0.28);
+}
+.aura-custom-card-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.aura-palette-popover {
+  width: 312px !important;
+  max-width: min(92vw, 320px);
+  padding: 14px !important;
+}
+.aura-palette-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.aura-active-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.08);
+  white-space: nowrap;
+}
+.aura-swatch-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.aura-color-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 4px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #e6e9f5;
+  transition: transform 0.16s ease, border-color 0.16s ease, background 0.16s ease;
+}
+.aura-color-tile:hover {
+  transform: translateY(-1px);
+  background: rgba(255, 255, 255, 0.12);
+}
+.aura-color-tile.is-active {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.65);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.35);
+}
+.aura-color-orb {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.45), 0 4px 10px rgba(0, 0, 0, 0.35);
+}
+.aura-color-name {
+  font-size: 10.5px;
+  font-weight: 600;
+  opacity: 0.9;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aura-custom-picker {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.aura-custom-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(236, 240, 252, 0.92);
+}
+.aura-custom-header code {
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+}
+.aura-custom-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.aura-hue-slider {
+  flex: 1;
+  height: 12px;
+  border-radius: 999px;
+  appearance: none;
+  -webkit-appearance: none;
+  background: linear-gradient(
+    90deg,
+    #ff3b30 0%,
+    #ff9500 17%,
+    #ffcc00 33%,
+    #34c759 50%,
+    #00c7be 67%,
+    #007aff 82%,
+    #af52de 92%,
+    #ff2d55 100%
+  );
+  outline: none;
+  cursor: pointer;
+}
+.aura-hue-slider::-webkit-slider-thumb {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #fff;
+  border: 2px solid #121218;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+.aura-color-input {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1.5px solid rgba(255, 255, 255, 0.35);
+  border-radius: 10px;
+  background: transparent;
+  cursor: pointer;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.aura-color-input::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+.aura-color-input::-webkit-color-swatch {
+  border: none;
+  border-radius: 8px;
+}
+
+/* Queue Modes & Discovery ("Khám phá" -> "Gợi ý") */
+.queue-mode-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+.queue-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 650;
+  color: rgba(236, 240, 252, 0.85);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+.queue-mode-pill:hover {
+  background: rgba(255, 255, 255, 0.15);
+  color: #fff;
+}
+.queue-mode-pill.is-active {
+  background: var(--accent, #ff4769);
+  border-color: rgba(255, 255, 255, 0.36);
+  color: #fff;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.3);
+}
+.queue-item.is-suggested,
+.fp-queue-row.is-suggested {
+  background: rgba(255, 255, 255, 0.05);
+  border-radius: 14px;
+  border: 1px dashed rgba(255, 255, 255, 0.22);
+}
+.queue-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.queue-title-row strong {
+  min-width: 0;
+  flex: 0 1 auto;
+}
+.queue-discovery-badge {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  padding: 3px 6px;
+  border-radius: 999px;
+  color: #fff;
+  background: var(--accent, #ff4769);
+}
+.queue-discovery-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.fp-queue-save {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: var(--accent-soft, #ff8fa3);
+  background: rgba(255, 255, 255, 0.08);
+}
+.fp-queue-save:hover {
+  background: rgba(255, 255, 255, 0.18);
+  color: #fff;
+}
+
+.eq-crossfade-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 2px 2px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(235, 238, 248, 0.9);
+}
+.yt-chat-time {
+  font-size: 10.5px;
+  color: rgba(188, 194, 214, 0.56);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Hide redundant right-hand duplicate label next to Settings & EQ switches while preserving a11y <label for=...> */
+.settings-group .setting-row > div > label,
+.eq-crossfade-row > div > label {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+.settings-group .setting-row > div,
+.eq-crossfade-row > div {
+  gap: 0 !important;
+  flex-shrink: 0;
+}

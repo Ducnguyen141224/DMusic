@@ -69,6 +69,15 @@ const DEMO_CHAT_MESSAGES: YtLiveChatMessage[] = [
   },
 ];
 
+function formatChatTimestamp(text: string, usec?: string | null): string {
+  if (text) return text;
+  if (!usec) return "";
+  const ms = Number(usec) / 1000;
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
 export const YouTubeLiveChat = memo(function YouTubeLiveChat({
   videoId,
   isLive,
@@ -91,8 +100,9 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
   const pinnedToBottomRef = useRef(true);
   const contRef = useRef<string | null>(null);
   const modeContsRef = useRef<{ top?: string | null; live?: string | null }>({});
-  const pollMsRef = useRef(3000);
+  const pollMsRef = useRef(2800);
   const seenIdsRef = useRef(new Set<string>());
+  const consecutiveErrorsRef = useRef(0);
 
   const scrollToBottom = useCallback(() => {
     const el = listRef.current;
@@ -106,8 +116,9 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
     seenIdsRef.current.clear();
     contRef.current = null;
     modeContsRef.current = {};
-    pollMsRef.current = 3000;
+    pollMsRef.current = 2800;
     pinnedToBottomRef.current = true;
+    consecutiveErrorsRef.current = 0;
     setHasUnread(false);
     if (!native) {
       setMessages(isLive ? DEMO_CHAT_MESSAGES : []);
@@ -162,9 +173,10 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
           : contRef.current;
         const res = await backend.ytLiveChat(videoId, token, mode);
         if (cancelled) return;
+        consecutiveErrorsRef.current = 0;
         setLoading(false);
         if (!res.available) {
-          if (messages.length === 0 && !isLive) {
+          if (seenIdsRef.current.size === 0 && !isLive) {
             setAvailable(false);
           }
           return;
@@ -173,16 +185,21 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
         if (res.topContinuation) modeContsRef.current.top = res.topContinuation;
         if (res.liveContinuation) modeContsRef.current.live = res.liveContinuation;
         contRef.current = res.continuation ?? null;
-        pollMsRef.current = Math.max(1500, Math.min(10_000, res.pollMs || 3000));
+        pollMsRef.current = Math.max(1500, Math.min(6000, res.pollMs || 2800));
         appendBatch(res.messages);
         if (contRef.current && !res.isReplay) {
           timer = setTimeout(() => void poll(false), pollMsRef.current);
         }
       } catch {
         if (cancelled) return;
+        consecutiveErrorsRef.current += 1;
+        if (consecutiveErrorsRef.current >= 2) {
+          contRef.current = null;
+          consecutiveErrorsRef.current = 0;
+        }
         setLoading(false);
         if (isLive) {
-          timer = setTimeout(() => void poll(!contRef.current), 5000);
+          timer = setTimeout(() => void poll(!contRef.current), 3500);
         }
       }
     };
@@ -325,6 +342,7 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
               const hasOwner = msg.badges.some((b) => b.kind === "owner");
               const hasMod = msg.badges.some((b) => b.kind === "moderator");
               const hasMember = msg.badges.some((b) => b.kind === "member");
+              const formattedTime = formatChatTimestamp(msg.timestampText, msg.timestampUsec);
 
               return (
                 <div key={msg.id} className="yt-chat-row">
@@ -336,6 +354,9 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
                     )}
                   </span>
                   <div className="yt-chat-content">
+                    {formattedTime && (
+                      <span className="yt-chat-time">{formattedTime} </span>
+                    )}
                     <span
                       className={`yt-chat-author ${hasOwner ? "is-owner" : hasMod ? "is-mod" : hasMember ? "is-member" : ""}`}
                     >

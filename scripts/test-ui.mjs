@@ -1,5 +1,8 @@
 import { chromium, expect } from "@playwright/test";
 import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+
+await mkdir(".impeccable/review", { recursive: true });
 
 const browser = await chromium.launch({ channel: process.env.DMUSIC_BROWSER || "chrome", headless: true });
 const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
@@ -40,13 +43,30 @@ try {
   await deckSection.getByRole("button", { name: "Tắt", exact: true }).click();
   await expect(deckSection.locator(".sleep-pill")).toHaveCount(0);
 
-  // Switch aura theme
+  // Switch aura theme + expanded 12-color Aura Palette Popover (bottom 3 rows removed)
   await page.getByRole("button", { name: "Chủ đề Prism Aurora" }).click();
   await expect
     .poll(() =>
       page.evaluate(() => document.documentElement.dataset.aura),
     )
     .toBe("prism");
+  await page.getByRole("button", { name: "Bảng màu giao diện" }).click();
+  const palettePop = page.locator(".aura-palette-popover");
+  await expect(palettePop).toBeVisible();
+  await expect(palettePop.locator(".aura-color-tile")).toHaveCount(12);
+  await expect(palettePop.getByText("Ghim widget ra Desktop")).toHaveCount(0);
+  await expect(palettePop.getByText("Mở Studio Widget")).toHaveCount(0);
+  await expect(palettePop.getByText("Cài đặt hệ thống")).toHaveCount(0);
+  await palettePop.getByRole("button", { name: "Chọn màu Emerald Mist" }).click();
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.dataset.aura))
+    .toBe("emerald");
+  await palettePop.getByLabel("Chọn màu tự do").fill("#00e5ff");
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.dataset.aura))
+    .toBe("custom");
+  await page.screenshot({ path: ".impeccable/review/palette-popover.png", animations: "disabled" });
+  await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Chủ đề Crimson Obsidian" }).click();
   await expect
     .poll(() =>
@@ -222,7 +242,7 @@ try {
   await expect(page.getByText("Equalizer & Hẹn giờ")).toBeVisible();
   await page.getByRole("button", { name: "Xong" }).click();
 
-  // Queue
+  // Queue + Discovery Mode ("Khám phá" -> "Gợi ý") + 3-state Repeat + Shuffle/Prev history
   await page
     .getByRole("button", { name: "Hiện hàng đợi", exact: true })
     .click();
@@ -235,6 +255,34 @@ try {
     .getByRole("button", { name: /Xóa .*khỏi hàng đợi/ })
     .click();
   await expect(page.locator(".queue-item")).toHaveCount(5);
+
+  const discoveryPill = page.locator(".queue-mode-bar").getByRole("button", { name: "Khám phá" });
+  await discoveryPill.click();
+  await expect(discoveryPill).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator(".queue-discovery-badge").first()).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Lưu bài gợi ý / }).first()).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Bỏ qua bài gợi ý / }).first()).toBeVisible();
+  await page.screenshot({ path: ".impeccable/review/queue-discovery.png", animations: "disabled" });
+  await discoveryPill.click();
+  await expect(discoveryPill).toHaveAttribute("aria-pressed", "false");
+  await expect(page.locator(".queue-discovery-badge")).toHaveCount(0);
+
+  // Select a track currently present in queue, then verify Repeat cycles off -> all -> one -> off and Repeat One never blocks manual Next
+  await page.locator(".queue-item .next-track").first().click();
+  const repeatBtn = page.locator(".transport-buttons").getByRole("button", { name: /Lặp lại:/ });
+  await expect(repeatBtn).toHaveAttribute("aria-label", "Lặp lại: Tắt");
+  await repeatBtn.click();
+  await expect(repeatBtn).toHaveAttribute("aria-label", "Lặp lại: Toàn bộ danh sách");
+  await repeatBtn.click();
+  await expect(repeatBtn).toHaveAttribute("aria-label", "Lặp lại: Một bài");
+  const titleBeforeSkip = await page.locator(".player-track-info strong").textContent();
+  await page.locator(".transport-buttons").getByRole("button", { name: "Bài tiếp theo" }).click();
+  const titleAfterNext = await page.locator(".player-track-info strong").textContent();
+  assert.notEqual(titleAfterNext, titleBeforeSkip, "Repeat One must NOT trap manual Next");
+  await page.locator(".transport-buttons").getByRole("button", { name: "Bài trước" }).click();
+  await expect(page.locator(".player-track-info strong")).toHaveText(titleBeforeSkip);
+  await repeatBtn.click();
+  await expect(repeatBtn).toHaveAttribute("aria-label", "Lặp lại: Tắt");
 
   // Silent WAV playback test
   const rate = 8000,
@@ -345,8 +393,12 @@ try {
     await wp.close();
   }
 
-  // Reduced effects persistence
+  // Reduced effects persistence & Crossfade default OFF
   await page.getByRole("button", { name: "Mở cài đặt", exact: true }).click();
+  const cfSwitch = page.getByRole("switch", { name: "Chồng tiếng nhẹ (3 giây)" });
+  await cfSwitch.scrollIntoViewIfNeeded();
+  await expect(cfSwitch).toHaveAttribute("aria-checked", "false");
+  await page.screenshot({ path: ".impeccable/review/settings-v053.png", animations: "disabled" });
   await page.getByRole("switch", { name: "Giảm hiệu ứng" }).click();
   await page.getByRole("button", { name: "DMusic — Trang chủ" }).click();
   await expect(

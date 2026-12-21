@@ -221,6 +221,12 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                 .putString("image", curImage)
                 .putString("picks", picks.toString())
                 .apply()
+            player.shuffleModeEnabled = false
+            if (!update) {
+                PlaybackService.instance?.clearHistoryAndResetCycle(target)
+            } else {
+                PlaybackService.instance?.cycleEnded = false
+            }
             player.setMediaItems(items, startIndex, position)
             player.volume = 1.0f
             player.prepare()
@@ -235,13 +241,28 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
         val payload = args.optJSONObject("payload") ?: org.json.JSONObject()
         withPlayer(invoke) { player ->
             when (args.getString("action")) {
-                "play" -> { if (player.playbackState == Player.STATE_IDLE) player.prepare(); if (player.playbackState == Player.STATE_ENDED) player.seekTo(0); player.play() }
+                "play" -> { PlaybackService.instance?.cycleEnded = false; if (player.playbackState == Player.STATE_IDLE) player.prepare(); if (player.playbackState == Player.STATE_ENDED) player.seekTo(0); player.play() }
                 "pause" -> player.pause()
                 "seek" -> player.seekTo((payload.optDouble("position", 0.0).coerceAtLeast(0.0) * 1000).toLong())
-                "next" -> if (player.hasNextMediaItem()) player.seekToNextMediaItem()
-                "previous" -> player.seekToPrevious()
+                "next" -> PlaybackService.instance?.skipNextManual() ?: run { if (player.hasNextMediaItem()) player.seekToNextMediaItem() }
+                "previous" -> PlaybackService.instance?.skipPreviousSmart() ?: player.seekToPrevious()
                 "volume" -> player.volume = payload.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f)
-                "options" -> { player.shuffleModeEnabled = payload.optBoolean("shuffle"); player.repeatMode = if (payload.optBoolean("repeat")) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF }
+                "options" -> {
+                    val mode = payload.optString("repeatMode", "").ifEmpty {
+                        if (payload.optBoolean("repeat")) "one" else "off"
+                    }
+                    PlaybackService.instance?.let { svc ->
+                        svc.autoRadioEnabled = payload.optBoolean("autoRadio", true)
+                        svc.applyRepeatMode(mode)
+                    } ?: run {
+                        player.shuffleModeEnabled = false
+                        player.repeatMode = when (mode) {
+                            "one" -> Player.REPEAT_MODE_ONE
+                            "all" -> Player.REPEAT_MODE_ALL
+                            else -> Player.REPEAT_MODE_OFF
+                        }
+                    }
+                }
                 "sleep" -> PlaybackService.instance?.setSleep(payload.optLong("seconds", 0).coerceIn(0, 86400))
                 "equalizer" -> PlaybackService.instance?.setEqualizer(payload.optDouble("bass"), payload.optDouble("mid"), payload.optDouble("treble"))
             }
@@ -254,6 +275,8 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                 .put("duration", if (player.duration == C.TIME_UNSET) 0 else player.duration.coerceAtLeast(0) / 1000.0)
                 .put("sleepRemaining", ((PlaybackService.sleepUntil - SystemClock.elapsedRealtime()).coerceAtLeast(0) / 1000))
                 .put("eqPreset", eqPreset)
+                .put("cycleEnded", PlaybackService.instance?.cycleEnded ?: false)
+                .put("repeatMode", PlaybackService.instance?.repeatModeName ?: "off")
                 .put("error", PlaybackService.lastError))
         }
     }

@@ -1,5 +1,6 @@
 import { useMemo, useState, type RefObject } from "react";
 import {
+  BookmarkPlus,
   ChevronDown,
   Disc3,
   Heart,
@@ -9,23 +10,27 @@ import {
   Pause,
   Pin,
   Play,
+  Radio,
   RefreshCw,
-  Repeat2,
+  Repeat,
+  Repeat1,
   Shuffle,
   SkipBack,
   SkipForward,
   SlidersHorizontal,
+  Sparkles,
   X,
 } from "lucide-react";
 import type { LyricsResult } from "../backend";
 import {
-  AURA_THEMES,
   EQ_PRESETS,
+  resolveAuraTheme,
   time,
   type AuraThemeId,
   type EqPresetId,
   type Track,
 } from "../data";
+import type { QueueEntry, RepeatMode } from "../playbackQueue";
 import { usePlaybackTime } from "../playbackTime";
 import { Artwork } from "./Artwork";
 import { AudioSpectrum } from "./AudioSpectrum";
@@ -41,15 +46,18 @@ export type FullPlayerTab = "playing" | "lyrics" | "queue";
 interface FullPlayerModalProps {
   dialogRef: RefObject<HTMLDivElement | null>;
   current: Track;
-  queue: Track[];
+  queue: QueueEntry[];
   playing: boolean;
   duration: number;
   liked: boolean;
   shuffle: boolean;
-  repeat: boolean;
+  repeatMode: RepeatMode;
+  autoRadio: boolean;
+  discoveryMode: boolean;
   analyser: AnalyserNode | null;
   reduced: boolean;
   auraTheme: AuraThemeId;
+  customAuraColor?: string;
   trackAccent: string;
   eqPreset: EqPresetId;
   eqBands: { bass: number; mid: number; treble: number };
@@ -67,7 +75,11 @@ interface FullPlayerModalProps {
   onSeek: (value: number) => void;
   onToggleFavorite: (id: string) => void;
   onToggleShuffle: () => void;
-  onToggleRepeat: () => void;
+  onCycleRepeat: () => void;
+  onToggleAutoRadio: () => void;
+  onToggleDiscovery: () => void;
+  onSaveDiscovery: (track: QueueEntry) => void;
+  onDismissDiscovery: (index: number) => void;
   onChooseTrack: (track: Track) => void;
   onRemoveQueuedTrack: (id: string, index: number) => void;
   onSelectEqPreset: (preset: EqPresetId) => void;
@@ -184,10 +196,13 @@ export function FullPlayerModal(props: FullPlayerModalProps) {
     duration,
     liked,
     shuffle,
-    repeat,
+    repeatMode,
+    autoRadio,
+    discoveryMode,
     analyser,
     reduced,
     auraTheme,
+    customAuraColor,
     trackAccent,
     eqPreset,
     sleepMinutes,
@@ -204,7 +219,11 @@ export function FullPlayerModal(props: FullPlayerModalProps) {
     onSeek,
     onToggleFavorite,
     onToggleShuffle,
-    onToggleRepeat,
+    onCycleRepeat,
+    onToggleAutoRadio,
+    onToggleDiscovery,
+    onSaveDiscovery,
+    onDismissDiscovery,
     onChooseTrack,
     onRemoveQueuedTrack,
     onSelectEqPreset,
@@ -215,7 +234,13 @@ export function FullPlayerModal(props: FullPlayerModalProps) {
 
   const [showSoundSheet, setShowSoundSheet] = useState(false);
   const [desktopSideTab, setDesktopSideTab] = useState<"lyrics" | "queue">("lyrics");
-  const theme = AURA_THEMES[auraTheme];
+  const theme = resolveAuraTheme(auraTheme, customAuraColor);
+  const repeatLabel =
+    repeatMode === "one"
+      ? "Lặp lại: Một bài"
+      : repeatMode === "all"
+        ? "Lặp lại: Toàn bộ danh sách"
+        : "Lặp lại: Tắt";
   const syncedText = lyricsData.result?.syncedLyrics || current.syncedLyrics || "";
   const plainText = lyricsData.result?.plainLyrics || "";
   const lyricsSource =
@@ -280,34 +305,83 @@ export function FullPlayerModal(props: FullPlayerModalProps) {
 
   const renderQueueBody = () => (
     <div className="fp-queue-list">
-      {queue.map((t, i) => (
-        <div
-          key={`${t.id}-${i}`}
-          className={`fp-queue-row ${t.id === current.id ? "is-current" : ""}`}
+      <div className="queue-mode-bar" role="group" aria-label="Chế độ hàng đợi">
+        <button
+          type="button"
+          className={`queue-mode-pill ${discoveryMode ? "is-active" : ""}`}
+          aria-pressed={discoveryMode}
+          onClick={onToggleDiscovery}
         >
-          <button
-            type="button"
-            className="fp-queue-pick"
-            onClick={() => onChooseTrack(t)}
+          <Sparkles size={13} />
+          <span>Khám phá</span>
+        </button>
+        <button
+          type="button"
+          className={`queue-mode-pill ${autoRadio ? "is-active" : ""}`}
+          aria-pressed={autoRadio}
+          onClick={onToggleAutoRadio}
+        >
+          <Radio size={13} />
+          <span>Auto Radio</span>
+        </button>
+      </div>
+      {queue.map((t, i) => {
+        const isSuggested = Boolean(t.discovery?.suggested);
+        return (
+          <div
+            key={`${t.id}-${i}`}
+            className={`fp-queue-row ${t.id === current.id ? "is-current" : ""} ${isSuggested ? "is-suggested" : ""}`}
           >
-            <Artwork src={t.image} loading="lazy" />
-            <span>
-              <strong>{t.title}</strong>
-              <small>{t.artist}</small>
-            </span>
-          </button>
-          {t.id !== current.id && (
             <button
               type="button"
-              className="fp-queue-remove"
-              aria-label={`Xóa ${t.title} khỏi hàng đợi`}
-              onClick={() => onRemoveQueuedTrack(t.id, i)}
+              className="fp-queue-pick"
+              onClick={() => onChooseTrack(t)}
             >
-              <X size={15} />
+              <Artwork src={t.image} loading="lazy" />
+              <span>
+                <span className="queue-title-row">
+                  <strong>{t.title}</strong>
+                  {isSuggested && <em className="queue-discovery-badge">Gợi ý</em>}
+                </span>
+                <small>{t.artist}</small>
+              </span>
             </button>
-          )}
-        </div>
-      ))}
+            {isSuggested ? (
+              <div className="queue-discovery-actions">
+                <button
+                  type="button"
+                  className="fp-queue-save"
+                  aria-label={`Lưu bài gợi ý ${t.title}`}
+                  title="Lưu vào thư viện"
+                  onClick={() => onSaveDiscovery(t)}
+                >
+                  <BookmarkPlus size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="fp-queue-remove"
+                  aria-label={`Bỏ qua bài gợi ý ${t.title}`}
+                  title="Bỏ qua gợi ý"
+                  onClick={() => onDismissDiscovery(i)}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            ) : (
+              t.id !== current.id && (
+                <button
+                  type="button"
+                  className="fp-queue-remove"
+                  aria-label={`Xóa ${t.title} khỏi hàng đợi`}
+                  onClick={() => onRemoveQueuedTrack(t.id, i)}
+                >
+                  <X size={15} />
+                </button>
+              )
+            )}
+          </div>
+        );
+      })}
       {!queue.length && (
         <p className="muted p-4 text-center">Chưa có bài hát trong hàng đợi.</p>
       )}
@@ -621,11 +695,12 @@ export function FullPlayerModal(props: FullPlayerModalProps) {
                 </button>
                 <button
                   type="button"
-                  className={`fp-icon-btn ${repeat ? "is-active" : ""}`}
-                  aria-label={repeat ? "Tắt lặp lại" : "Lặp lại bài hát"}
-                  onClick={onToggleRepeat}
+                  className={`fp-icon-btn ${repeatMode !== "off" ? "is-active" : ""}`}
+                  aria-label={repeatLabel}
+                  title={repeatLabel}
+                  onClick={onCycleRepeat}
                 >
-                  <Repeat2 size={20} />
+                  {repeatMode === "one" ? <Repeat1 size={20} /> : <Repeat size={20} />}
                 </button>
               </div>
 

@@ -39,11 +39,11 @@ import {
 } from "./DesktopWidget";
 import { usePlaybackTime } from "../playbackTime";
 import {
-  AURA_THEMES,
   DEFAULT_WIDGET_APPEARANCE,
   EQ_PRESETS,
   WIDGET_WALLPAPERS,
   collections,
+  resolveAuraTheme,
   time,
   type AuraThemeId,
   type Collection,
@@ -71,6 +71,7 @@ export interface WidgetCommonProps {
   sleepMinutes: number | null;
   sleepRemainingSec: number | null;
   auraTheme: AuraThemeId;
+  customAuraColor?: string;
   glassTuning: GlassTuning;
   widgetAppearance: WidgetAppearance;
   syncedLyrics: string;
@@ -233,13 +234,14 @@ export const HomeWidgetDeck = memo(function HomeWidgetDeck(
     analyser,
     reduced,
     auraTheme,
+    customAuraColor,
     onTogglePlay,
     onSkip,
     onOpenCollection,
     onOpenWidgetStudio,
   } = props;
 
-  const theme = AURA_THEMES[auraTheme];
+  const theme = resolveAuraTheme(auraTheme, customAuraColor);
   const accent = current.accent ?? theme.accent;
   const effectiveDuration = duration || current.duration || 1;
   const favoriteGoal = Math.max(6, favoritesCount + 3);
@@ -539,7 +541,7 @@ export const WidgetStudioPage = memo(function WidgetStudioPage(
   const { position } = usePlaybackTime();
   const wallpaper =
     WIDGET_WALLPAPERS.find((w) => w.id === wallpaperId) ?? WIDGET_WALLPAPERS[0];
-  const theme = AURA_THEMES[auraTheme];
+  const theme = resolveAuraTheme(auraTheme, props.customAuraColor);
   const accent = current.accent ?? theme.accent;
   const effectiveDuration = duration || current.duration || 1;
   const currentIndex = queue.findIndex((t) => t.id === current.id);

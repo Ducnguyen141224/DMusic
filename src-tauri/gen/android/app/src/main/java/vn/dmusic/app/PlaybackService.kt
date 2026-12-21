@@ -33,6 +33,13 @@ class PlaybackService : MediaSessionService() {
         }
     }
     private var gains = doubleArrayOf(0.0, 0.0, 0.0)
+    var repeatModeName: String = "off"
+        private set
+    var autoRadioEnabled: Boolean = true
+    var cycleEnded: Boolean = false
+    private val playedHistory = ArrayDeque<String>()
+    private var lastActiveMediaId: String? = null
+    private var isSteppingBack: Boolean = false
     companion object {
         var instance: PlaybackService? = null
         var sleepUntil: Long = 0
@@ -52,9 +59,27 @@ class PlaybackService : MediaSessionService() {
             setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
             setHandleAudioBecomingNoisy(true)
             setWakeMode(C.WAKE_MODE_LOCAL)
+            shuffleModeEnabled = false
             addListener(object : Player.Listener {
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                    val newId = mediaItem?.mediaId
+                    val prevId = lastActiveMediaId
+                    if (!prevId.isNullOrEmpty() && !newId.isNullOrEmpty() && prevId != newId) {
+                        if (!isSteppingBack) {
+                            playedHistory.addLast(prevId)
+                            while (playedHistory.size > 100) playedHistory.removeFirst()
+                        }
+                    }
+                    isSteppingBack = false
+                    lastActiveMediaId = newId
+                    cycleEnded = false
                     syncWidgetPicks(this@apply)
+                    DMusicWidget.updateAll(this@PlaybackService, this@apply)
+                }
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (playbackState == Player.STATE_ENDED && repeatModeName == "off") {
+                        cycleEnded = true
+                    }
                     DMusicWidget.updateAll(this@PlaybackService, this@apply)
                 }
                 override fun onEvents(player: Player, events: Player.Events) {
@@ -74,6 +99,90 @@ class PlaybackService : MediaSessionService() {
         session = MediaSession.Builder(this, player).setSessionActivity(open).build()
     }
     fun currentPlayer(): Player? = session?.player
+
+    fun clearHistoryAndResetCycle(currentId: String) {
+        playedHistory.clear()
+        lastActiveMediaId = currentId.ifEmpty { null }
+        cycleEnded = false
+        isSteppingBack = false
+    }
+
+    fun applyRepeatMode(mode: String) {
+        val player = session?.player ?: return
+        repeatModeName = when (mode) {
+            "one", "all", "off" -> mode
+            else -> "off"
+        }
+        player.repeatMode = when (repeatModeName) {
+            "one" -> Player.REPEAT_MODE_ONE
+            "all" -> Player.REPEAT_MODE_ALL
+            else -> Player.REPEAT_MODE_OFF
+        }
+        player.shuffleModeEnabled = false
+    }
+
+    fun skipNextManual() {
+        val player = session?.player ?: return
+        val count = player.mediaItemCount
+        if (count <= 0) return
+        val cur = player.currentMediaItemIndex.coerceIn(0, count - 1)
+        if (cur + 1 < count) {
+            cycleEnded = false
+            player.seekTo(cur + 1, 0L)
+            if (player.playbackState == Player.STATE_IDLE || player.playbackState == Player.STATE_ENDED) {
+                player.prepare()
+            }
+            player.play()
+        } else if (repeatModeName == "all") {
+            cycleEnded = false
+            player.seekTo(0, 0L)
+            if (player.playbackState == Player.STATE_IDLE || player.playbackState == Player.STATE_ENDED) {
+                player.prepare()
+            }
+            player.play()
+        } else if (repeatModeName == "off") {
+            cycleEnded = true
+            player.pause()
+        }
+    }
+
+    fun skipPreviousSmart() {
+        val player = session?.player ?: return
+        val count = player.mediaItemCount
+        if (count <= 0) return
+        if (player.currentPosition > 3500L) {
+            player.seekTo(0L)
+            return
+        }
+        while (playedHistory.isNotEmpty()) {
+            val prevId = playedHistory.removeLast()
+            val matchIdx = (0 until count).firstOrNull { player.getMediaItemAt(it).mediaId == prevId }
+            if (matchIdx != null) {
+                isSteppingBack = true
+                cycleEnded = false
+                player.seekTo(matchIdx, 0L)
+                if (player.playbackState == Player.STATE_IDLE || player.playbackState == Player.STATE_ENDED) {
+                    player.prepare()
+                }
+                player.play()
+                return
+            }
+        }
+        val cur = player.currentMediaItemIndex.coerceIn(0, count - 1)
+        if (cur > 0) {
+            isSteppingBack = true
+            player.seekTo(cur - 1, 0L)
+        } else if (repeatModeName == "all" && count > 1) {
+            isSteppingBack = true
+            player.seekTo(count - 1, 0L)
+        } else {
+            player.seekTo(0L)
+        }
+        if (player.playbackState == Player.STATE_IDLE || player.playbackState == Player.STATE_ENDED) {
+            player.prepare()
+        }
+        player.play()
+    }
 
     fun syncWidgetPicks(player: Player) {
         val count = player.mediaItemCount
@@ -132,16 +241,10 @@ class PlaybackService : MediaSessionService() {
                     }
                 }
                 "next" -> {
-                    if (player.hasNextMediaItem()) {
-                        player.seekToNextMediaItem()
-                        if (player.playbackState == Player.STATE_IDLE) player.prepare()
-                        player.play()
-                    }
+                    skipNextManual()
                 }
                 "previous" -> {
-                    player.seekToPrevious()
-                    if (player.playbackState == Player.STATE_IDLE) player.prepare()
-                    player.play()
+                    skipPreviousSmart()
                 }
                 "play_pick" -> {
                     val count = player.mediaItemCount

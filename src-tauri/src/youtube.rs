@@ -140,6 +140,8 @@ pub struct YtLiveChatMessage {
     pub amount: Option<String>,
     pub accent_color: Option<String>,
     pub timestamp_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp_usec: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -431,13 +433,64 @@ fn argb_u64_to_hex(val: Option<&serde_json::Value>) -> Option<String> {
     Some(format!("#{rgb:06x}"))
 }
 
+fn extract_timestamp_usec(val: &serde_json::Value) -> Option<String> {
+    val.get("timestampUsec")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        .map(str::to_owned)
+}
+
+fn extract_continuation_token(val: &serde_json::Value) -> Option<String> {
+    val.pointer("/reloadContinuationData/continuation")
+        .or_else(|| val.pointer("/invalidationContinuationData/continuation"))
+        .or_else(|| val.pointer("/timedContinuationData/continuation"))
+        .or_else(|| val.pointer("/liveChatReplayContinuationData/continuation"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn extract_valid_mode_tokens(lc: &serde_json::Value) -> (Option<String>, Option<String>) {
+    let mut top_cont: Option<String> = None;
+    let mut live_cont: Option<String> = None;
+    let Some(items) = lc
+        .pointer("/header/liveChatHeaderRenderer/viewSelector/sortFilterSubMenuRenderer/subMenuItems")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return (None, None);
+    };
+    for (idx, item) in items.iter().enumerate() {
+        let Some(tok) = item
+            .get("continuation")
+            .and_then(extract_continuation_token)
+            .filter(|t| t.len() >= 48)
+        else {
+            continue;
+        };
+        let title = item
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        if title.contains("trực tiếp") || title.contains("live chat") || (live_cont.is_none() && idx == 1) {
+            live_cont = Some(tok);
+        } else if title.contains("hàng đầu") || title.contains("top chat") || (top_cont.is_none() && idx == 0) {
+            top_cont = Some(tok);
+        }
+    }
+    (top_cont, live_cont)
+}
+
 pub fn parse_live_chat_payload(
     json: &serde_json::Value,
-) -> (Vec<YtLiveChatMessage>, Option<String>, u32) {
+) -> (Vec<YtLiveChatMessage>, Option<String>, u32, Option<String>, Option<String>) {
     let Some(lc) = json.pointer("/continuationContents/liveChatContinuation") else {
-        return (Vec::new(), None, 3000);
+        return (Vec::new(), None, 3000, None, None);
     };
 
+    let (top_cont, live_cont) = extract_valid_mode_tokens(lc);
     let mut messages = Vec::new();
     let mut seq = 0usize;
     if let Some(actions) = lc.get("actions").and_then(serde_json::Value::as_array) {
@@ -470,6 +523,7 @@ pub fn parse_live_chat_payload(
                 );
                 let badges = parse_chat_badges(r.get("authorBadges"));
                 let timestamp_text = extract_simple_or_runs_text(r.get("timestampText"));
+                let timestamp_usec = extract_timestamp_usec(r);
                 messages.push(YtLiveChatMessage {
                     id,
                     kind: "text".into(),
@@ -484,6 +538,7 @@ pub fn parse_live_chat_payload(
                     amount: None,
                     accent_color: None,
                     timestamp_text,
+                    timestamp_usec,
                 });
             } else if let Some(r) = item.get("liveChatPaidMessageRenderer") {
                 let id = r
@@ -502,6 +557,7 @@ pub fn parse_live_chat_payload(
                 let accent_color = argb_u64_to_hex(r.get("headerBackgroundColor"));
                 let runs = parse_chat_runs(r.get("message"));
                 let timestamp_text = extract_simple_or_runs_text(r.get("timestampText"));
+                let timestamp_usec = extract_timestamp_usec(r);
                 messages.push(YtLiveChatMessage {
                     id,
                     kind: "superchat".into(),
@@ -516,6 +572,58 @@ pub fn parse_live_chat_payload(
                     amount: (!amount.is_empty()).then_some(amount),
                     accent_color,
                     timestamp_text,
+                    timestamp_usec,
+                });
+            } else if let Some(r) = item.get("liveChatPaidStickerRenderer") {
+                let id = r
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("sticker-{seq}"));
+                let author_name = extract_simple_or_runs_text(r.get("authorName"));
+                let author_avatar = best_source_url(
+                    r.pointer("/authorPhoto/thumbnails")
+                        .and_then(serde_json::Value::as_array),
+                );
+                let badges = parse_chat_badges(r.get("authorBadges"));
+                let amount = extract_simple_or_runs_text(r.get("purchaseAmountText"));
+                let accent_color = argb_u64_to_hex(
+                    r.get("backgroundColor")
+                        .or_else(|| r.get("moneyChipBackgroundColor")),
+                );
+                let sticker_url = best_source_url(
+                    r.pointer("/sticker/thumbnails")
+                        .and_then(serde_json::Value::as_array),
+                );
+                let sticker_alt = r
+                    .pointer("/sticker/accessibility/accessibilityData/label")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Super Sticker")
+                    .to_owned();
+                let runs = if !sticker_url.is_empty() {
+                    vec![YtChatRun::Emoji {
+                        url: sticker_url,
+                        alt: sticker_alt,
+                    }]
+                } else {
+                    vec![YtChatRun::Text { text: sticker_alt }]
+                };
+                messages.push(YtLiveChatMessage {
+                    id,
+                    kind: "superchat".into(),
+                    author_name: if author_name.is_empty() {
+                        "Người ủng hộ".into()
+                    } else {
+                        author_name
+                    },
+                    author_avatar,
+                    badges,
+                    runs,
+                    amount: (!amount.is_empty()).then_some(amount),
+                    accent_color,
+                    timestamp_text: extract_simple_or_runs_text(r.get("timestampText")),
+                    timestamp_usec: extract_timestamp_usec(r),
                 });
             } else if let Some(r) = item.get("liveChatMembershipItemRenderer") {
                 let id = r
@@ -554,6 +662,43 @@ pub fn parse_live_chat_payload(
                     amount: None,
                     accent_color: None,
                     timestamp_text: extract_simple_or_runs_text(r.get("timestampText")),
+                    timestamp_usec: extract_timestamp_usec(r),
+                });
+            } else if let Some(r) = item.get("liveChatSponsorshipsGiftPurchaseAnnouncementRenderer") {
+                let Some(hdr) = r.pointer("/header/liveChatSponsorshipsHeaderRenderer") else {
+                    continue;
+                };
+                let runs = parse_chat_runs(hdr.get("primaryText"));
+                if runs.is_empty() {
+                    continue;
+                }
+                let id = r
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("gift-{seq}"));
+                let author_name = extract_simple_or_runs_text(hdr.get("authorName"));
+                let author_avatar = best_source_url(
+                    hdr.pointer("/authorPhoto/thumbnails")
+                        .and_then(serde_json::Value::as_array),
+                );
+                let badges = parse_chat_badges(hdr.get("authorBadges"));
+                messages.push(YtLiveChatMessage {
+                    id,
+                    kind: "membership".into(),
+                    author_name: if author_name.is_empty() {
+                        "Tặng hội viên".into()
+                    } else {
+                        author_name
+                    },
+                    author_avatar,
+                    badges,
+                    runs,
+                    amount: None,
+                    accent_color: Some("#0f9d58".into()),
+                    timestamp_text: String::new(),
+                    timestamp_usec: extract_timestamp_usec(r),
                 });
             } else if let Some(r) = item.get("liveChatViewerEngagementMessageRenderer") {
                 let runs = parse_chat_runs(r.get("message"));
@@ -574,6 +719,7 @@ pub fn parse_live_chat_payload(
                         amount: None,
                         accent_color: None,
                         timestamp_text: String::new(),
+                        timestamp_usec: extract_timestamp_usec(r),
                     });
                 }
             }
@@ -581,15 +727,24 @@ pub fn parse_live_chat_payload(
     }
 
     let mut next_cont: Option<String> = None;
-    let mut poll_ms: u32 = 3000;
+    let mut poll_ms: u32 = 2800;
     if let Some(conts) = lc
         .get("continuations")
         .and_then(serde_json::Value::as_array)
     {
         for c in conts {
+            if let Some(e) = c.get("invalidationContinuationData") {
+                if let Some(tok) = e.get("continuation").and_then(serde_json::Value::as_str) {
+                    if !tok.is_empty() {
+                        next_cont = Some(tok.to_owned());
+                        let ms = e.get("timeoutMs").and_then(serde_json::Value::as_u64).unwrap_or(2800) as u32;
+                        poll_ms = ms.clamp(2000, 3500);
+                        break;
+                    }
+                }
+            }
             let entry = c
-                .get("invalidationContinuationData")
-                .or_else(|| c.get("timedContinuationData"))
+                .get("timedContinuationData")
                 .or_else(|| c.get("liveChatReplayContinuationData"))
                 .or_else(|| c.get("reloadContinuationData"));
             if let Some(e) = entry {
@@ -597,7 +752,7 @@ pub fn parse_live_chat_payload(
                     if !tok.is_empty() {
                         next_cont = Some(tok.to_owned());
                         if let Some(ms) = e.get("timeoutMs").and_then(serde_json::Value::as_u64) {
-                            poll_ms = (ms as u32).clamp(1500, 10_000);
+                            poll_ms = (ms as u32).clamp(1500, 6000);
                         }
                         break;
                     }
@@ -606,7 +761,7 @@ pub fn parse_live_chat_payload(
         }
     }
 
-    (messages, next_cont, poll_ms)
+    (messages, next_cont, poll_ms, top_cont, live_cont)
 }
 
 fn parse_clock_duration(raw: &str) -> u32 {
@@ -2247,8 +2402,10 @@ impl YouTube {
             _ => "top",
         };
         let mut is_replay = false;
-        let mut top_cont: Option<String> = None;
-        let mut live_cont: Option<String> = None;
+
+        let had_explicit_continuation = continuation
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
 
         let active_cont = if let Some(c) = continuation.filter(|s| !s.trim().is_empty()) {
             c
@@ -2303,43 +2460,21 @@ impl YouTube {
                 .get("isReplay")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
+            // CRITICAL: Read ONLY the real bootstrap continuation in lc.continuations (e.g. ~192+ chars).
+            // Never read lc.header.sortFilterSubMenuRenderer from /next because /next embeds 24-char stub tokens that return HTTP 400!
             let default_cont = lc_renderer
-                .pointer("/continuations/0/reloadContinuationData/continuation")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned);
-            if let Some(items) = lc_renderer
-                .pointer("/header/liveChatHeaderRenderer/viewSelector/sortFilterSubMenuRenderer/subMenuItems")
+                .get("continuations")
                 .and_then(serde_json::Value::as_array)
-            {
-                if let Some(c0) = items
-                    .first()
-                    .and_then(|i| i.pointer("/continuation/reloadContinuationData/continuation"))
-                    .and_then(serde_json::Value::as_str)
-                {
-                    top_cont = Some(c0.to_owned());
-                }
-                if let Some(c1) = items
-                    .get(1)
-                    .and_then(|i| i.pointer("/continuation/reloadContinuationData/continuation"))
-                    .and_then(serde_json::Value::as_str)
-                {
-                    live_cont = Some(c1.to_owned());
-                }
-            }
-            let chosen = if requested_mode == "live" {
-                live_cont.clone().or_else(|| default_cont.clone())
-            } else {
-                top_cont.clone().or_else(|| default_cont.clone())
-            };
-            let Some(tok) = chosen else {
+                .and_then(|arr| arr.iter().find_map(extract_continuation_token));
+            let Some(tok) = default_cont else {
                 return Ok(YtLiveChatResponse {
                     available: false,
                     is_replay,
                     mode: requested_mode.into(),
                     continuation: None,
-                    top_continuation: top_cont,
-                    live_continuation: live_cont,
-                    poll_ms: 4000,
+                    top_continuation: None,
+                    live_continuation: None,
+                    poll_ms: 3000,
                     messages: Vec::new(),
                 });
             };
@@ -2351,39 +2486,69 @@ impl YouTube {
         } else {
             LIVE_CHAT_API_URL
         };
-        let chat_body = serde_json::json!({
-            "context": {
-                "client": {
-                    "clientName": "WEB",
-                    "clientVersion": "2.20260101.00.00",
-                    "hl": "vi",
-                    "gl": "VN"
+        let fetch_chat_page = |tok: &str| {
+            let body = serde_json::json!({
+                "context": {
+                    "client": {
+                        "clientName": "WEB",
+                        "clientVersion": "2.20260101.00.00",
+                        "hl": "vi",
+                        "gl": "VN"
+                    }
+                },
+                "continuation": tok
+            });
+            let http = self.http.clone();
+            async move {
+                let Ok(chat_resp) = http
+                    .post(endpoint)
+                    .timeout(Duration::from_secs(8))
+                    .header("Content-Type", "application/json")
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                    )
+                    .json(&body)
+                    .send()
+                    .await
+                else {
+                    return Err(AppError::ProviderUnavailable);
+                };
+                if !chat_resp.status().is_success() {
+                    return Err(AppError::ProviderUnavailable);
                 }
-            },
-            "continuation": active_cont
-        });
-        let Ok(chat_resp) = self
-            .http
-            .post(endpoint)
-            .timeout(Duration::from_secs(8))
-            .header("Content-Type", "application/json")
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            )
-            .json(&chat_body)
-            .send()
-            .await
-        else {
-            return Err(AppError::ProviderUnavailable);
+                chat_resp
+                    .json::<serde_json::Value>()
+                    .await
+                    .map_err(|_| AppError::ProviderUnavailable)
+            }
         };
-        if !chat_resp.status().is_success() {
-            return Err(AppError::ProviderUnavailable);
+
+        let chat_json = fetch_chat_page(&active_cont).await?;
+        let (mut messages, mut next_continuation, mut poll_ms, mut top_cont, mut live_cont) =
+            parse_live_chat_payload(&chat_json);
+
+        // Real mode tokens (>= 48 chars) come from get_live_chat's header; when initializing in "live" mode,
+        // immediately follow the real live_cont token so "Tất cả" returns authentic uncurated messages right away.
+        if !had_explicit_continuation && requested_mode == "live" {
+            if let Some(ref live_tok) = live_cont {
+                if live_tok != &active_cont {
+                    if let Ok(live_json) = fetch_chat_page(live_tok).await {
+                        let (m2, nc2, pm2, tc2, lc2) = parse_live_chat_payload(&live_json);
+                        messages = m2;
+                        next_continuation = nc2;
+                        poll_ms = pm2;
+                        if tc2.is_some() {
+                            top_cont = tc2;
+                        }
+                        if lc2.is_some() {
+                            live_cont = lc2;
+                        }
+                    }
+                }
+            }
         }
-        let Ok(chat_json) = chat_resp.json::<serde_json::Value>().await else {
-            return Err(AppError::ProviderUnavailable);
-        };
-        let (messages, next_continuation, poll_ms) = parse_live_chat_payload(&chat_json);
+
         Ok(YtLiveChatResponse {
             available: true,
             is_replay,
@@ -2746,9 +2911,11 @@ mod tests {
                 }
             }
         });
-        let (msgs, cont, poll_ms) = parse_live_chat_payload(&payload);
+        let (msgs, cont, poll_ms, top_c, live_c) = parse_live_chat_payload(&payload);
         assert_eq!(cont.as_deref(), Some("next-tok-1"));
         assert_eq!(poll_ms, 2500);
+        assert!(top_c.is_none());
+        assert!(live_c.is_none());
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].kind, "text");
         assert_eq!(msgs[0].badges[0].kind, "owner");
@@ -2757,5 +2924,134 @@ mod tests {
         assert_eq!(msgs[1].kind, "superchat");
         assert_eq!(msgs[1].amount.as_deref(), Some("50.000 ₫"));
         assert_eq!(msgs[1].accent_color.as_deref(), Some("#e65100"));
+    }
+
+    #[test]
+    fn rejects_short_stub_mode_tokens_and_clamps_invalidation_poll() {
+        let short_stub = "0ofMyAMWGgAwAYIBDAgEGAAg"; // 24 chars from /next
+        let real_top = "0ofMyAOvAwomQ2lrcUp3b1lWVU5wWmxkQ1R6aElWakJKUzFoc2VHZDVSV1ZpVWpoM0VndE1hSFprYmxCRFJWSlJTUm9UNnFqZHVRRU5DZ3RNYUhaa2JsQkRSVkpSU1NBQk1BQSUzRDAB";
+        let real_live = "0ofMyAOvAwomQ2lrcUp3b1lWVU5wWmxkQ1R6aElWakJKUzFoc2VHZDVSV1ZpVWpoM0VndE1hSFprYmxCRFJWSlJTUm9UNnFqZHVRRU5DZ3RNYUhaa2JsQkRSVkpSU1NBQk1BRSUzRDAB";
+
+        let stub_payload = serde_json::json!({
+            "continuationContents": {
+                "liveChatContinuation": {
+                    "header": {
+                        "liveChatHeaderRenderer": {
+                            "viewSelector": {
+                                "sortFilterSubMenuRenderer": {
+                                    "subMenuItems": [
+                                        { "title": "Tin nhắn hàng đầu", "continuation": { "reloadContinuationData": { "continuation": short_stub } } },
+                                        { "title": "Trò chuyện trực tiếp", "continuation": { "reloadContinuationData": { "continuation": short_stub } } }
+                                    ]
+                                }
+                            }
+                        }
+                    },
+                    "continuations": [
+                        { "invalidationContinuationData": { "continuation": "inv-next", "timeoutMs": 10000 } }
+                    ]
+                }
+            }
+        });
+        let (_m, _nc, poll_stub, t1, l1) = parse_live_chat_payload(&stub_payload);
+        assert!(t1.is_none());
+        assert!(l1.is_none());
+        assert_eq!(poll_stub, 3500);
+
+        let real_payload = serde_json::json!({
+            "continuationContents": {
+                "liveChatContinuation": {
+                    "header": {
+                        "liveChatHeaderRenderer": {
+                            "viewSelector": {
+                                "sortFilterSubMenuRenderer": {
+                                    "subMenuItems": [
+                                        { "title": "Tin nhắn hàng đầu", "continuation": { "reloadContinuationData": { "continuation": real_top } } },
+                                        { "title": "Trò chuyện trực tiếp", "continuation": { "reloadContinuationData": { "continuation": real_live } } }
+                                    ]
+                                }
+                            }
+                        }
+                    },
+                    "actions": [
+                        {
+                            "addChatItemAction": {
+                                "item": {
+                                    "liveChatTextMessageRenderer": {
+                                        "id": "m_usec",
+                                        "authorName": { "simpleText": "@Boz" },
+                                        "timestampUsec": "1797861994671878",
+                                        "message": { "runs": [{ "text": "Alo 123" }] }
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "addChatItemAction": {
+                                "item": {
+                                    "liveChatPaidStickerRenderer": {
+                                        "id": "stk1",
+                                        "authorName": { "simpleText": "@Sup" },
+                                        "purchaseAmountText": { "simpleText": "20.000 ₫" },
+                                        "backgroundColor": 0xff1e88e5u64,
+                                        "sticker": { "accessibility": { "accessibilityData": { "label": "Fire" } } }
+                                    }
+                                }
+                            }
+                        }
+                    ],
+                    "continuations": []
+                }
+            }
+        });
+        let (msgs, _nc, _pm, t2, l2) = parse_live_chat_payload(&real_payload);
+        assert_eq!(t2.as_deref(), Some(real_top));
+        assert_eq!(l2.as_deref(), Some(real_live));
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].timestamp_usec.as_deref(), Some("1797861994671878"));
+        assert_eq!(msgs[1].kind, "superchat");
+        assert_eq!(msgs[1].accent_color.as_deref(), Some("#1e88e5"));
+    }
+
+    #[tokio::test]
+    #[ignore = "calls live YouTube network endpoints manually"]
+    async fn live_chat_fetches_real_messages_and_mode_tokens() {
+        let yt = YouTube::new(RustyPipe::new()).expect("youtube client");
+        // Find an active live stream on YouTube VN via RustyPipe search
+        let search_res = yt
+            .client
+            .query()
+            .search::<VideoItem, _>("trực tiếp")
+            .await
+            .expect("search live");
+        let vid = search_res
+            .items
+            .items
+            .iter()
+            .find(|v| v.is_live)
+            .map(|v| v.id.clone())
+            .expect("at least one active live video");
+        let top = yt
+            .live_chat(&vid, None, Some("top".to_owned()))
+            .await
+            .expect("top live chat");
+        assert!(top.available, "live chat should be available on live video {vid}");
+        assert!(
+            top.top_continuation.as_deref().is_some_and(|s| s.len() >= 48),
+            "expected valid top_continuation >= 48 chars"
+        );
+        assert!(
+            top.live_continuation.as_deref().is_some_and(|s| s.len() >= 48),
+            "expected valid live_continuation >= 48 chars"
+        );
+        let live = yt
+            .live_chat(&vid, top.live_continuation.clone(), Some("live".to_owned()))
+            .await
+            .expect("live mode chat");
+        assert!(live.available);
+        assert!(
+            !top.messages.is_empty() || !live.messages.is_empty(),
+            "expected real live chat messages from {vid}"
+        );
     }
 }
