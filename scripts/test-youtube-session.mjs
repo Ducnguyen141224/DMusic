@@ -155,6 +155,7 @@ try {
       await footer.getByRole("slider", { name: "Vị trí phát", exact: true }).press("Home");
       await expect.poll(() => video.evaluate(v => v.currentTime)).toBeLessThan(2);
       await footer.getByRole("slider", { name: "Âm lượng", exact: true }).press("Home");
+      await expect.poll(() => video.evaluate(v => v.volume)).toBe(0);
       await footer.getByRole("slider", { name: "Âm lượng", exact: true }).press("ArrowRight");
       await expect.poll(() => video.evaluate(v => v.volume)).toBeCloseTo(0.01, 2);
     }
