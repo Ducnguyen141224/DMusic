@@ -620,11 +620,15 @@ async fn request_playback(
 }
 
 #[tauri::command]
-fn open_source(app: AppHandle, id: String) -> Result<()> {
+async fn open_source(
+    app: AppHandle,
+    sc: State<'_, Arc<SoundCloud>>,
+    id: String,
+) -> Result<()> {
     let url = if let Some(vid) = video_id(&id) {
         format!("https://music.youtube.com/watch?v={vid}")
     } else if let Some(sc_id) = soundcloud_id(&id) {
-        format!("https://soundcloud.com/tracks/{sc_id}")
+        sc.track_permalink_url(sc_id).await?
     } else if id.len() == 11 && model::valid_id(&id, 11) {
         format!("https://www.youtube.com/watch?v={id}")
     } else {

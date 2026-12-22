@@ -83,6 +83,7 @@ pub enum SoundCloudResolveResult {
 pub struct SoundCloud {
     http: Client,
     client_id: Mutex<Option<(String, Instant)>>,
+    permalinks: Mutex<HashMap<String, String>>,
 }
 
 impl SoundCloud {
@@ -95,6 +96,7 @@ impl SoundCloud {
         Ok(Self {
             http,
             client_id: Mutex::new(None),
+            permalinks: Mutex::new(HashMap::new()),
         })
     }
 
@@ -518,6 +520,11 @@ impl SoundCloud {
         match kind {
             "track" => {
                 let track = normalize_track(&raw).ok_or(AppError::StreamUnavailable)?;
+                if let (Some(sc_id), Some(url)) =
+                    (soundcloud_id(&track.id), extract_permalink_url(&raw))
+                {
+                    self.permalinks.lock().await.insert(sc_id.to_owned(), url);
+                }
                 persist_resolved_tracks(store, std::slice::from_ref(&track))?;
                 Ok(SoundCloudResolveResult::Track { track })
             }
@@ -561,6 +568,24 @@ impl SoundCloud {
         Ok(tracks)
     }
 
+    pub async fn track_permalink_url(&self, sc_id: &str) -> Result<String> {
+        let full_id = format!("sc:{sc_id}");
+        if soundcloud_id(&full_id).is_none() {
+            return Err(AppError::InvalidInput);
+        }
+        if let Some(cached) = self.permalinks.lock().await.get(sc_id).cloned() {
+            return Ok(cached);
+        }
+        let raw = self.get_json(&format!("/tracks/{sc_id}"), Vec::new()).await?;
+        let permalink = extract_permalink_url(&raw).ok_or(AppError::NotFound)?;
+        let mut cache = self.permalinks.lock().await;
+        if cache.len() > 1000 {
+            cache.clear();
+        }
+        cache.insert(sc_id.to_owned(), permalink.clone());
+        Ok(permalink)
+    }
+
     pub async fn resolve_hls_url(
         &self,
         sc_id: &str,
@@ -570,6 +595,13 @@ impl SoundCloud {
             return Err(AppError::InvalidInput);
         }
         let raw = self.get_json(&format!("/tracks/{sc_id}"), Vec::new()).await?;
+        if let Some(permalink) = extract_permalink_url(&raw) {
+            let mut cache = self.permalinks.lock().await;
+            if cache.len() > 1000 {
+                cache.clear();
+            }
+            cache.insert(sc_id.to_owned(), permalink);
+        }
         let track_auth = raw
             .get("track_authorization")
             .and_then(Value::as_str)
@@ -603,6 +635,15 @@ impl SoundCloud {
         }
 
         Err(AppError::StreamUnavailable)
+    }
+}
+
+pub fn extract_permalink_url(raw: &Value) -> Option<String> {
+    let candidate = raw.get("permalink_url").and_then(Value::as_str)?.trim();
+    if candidate.starts_with("https://") && is_soundcloud_url(candidate) {
+        Some(candidate.to_owned())
+    } else {
+        None
     }
 }
 
@@ -975,5 +1016,25 @@ mod tests {
         store.record_play(&track.id).unwrap();
         assert!(store.history().unwrap().contains(&track.id));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_valid_https_soundcloud_permalink_only() {
+        let valid = json!({
+            "permalink_url": "https://soundcloud.com/tripled-duongdaiduong/son-tung-mtp-lac-troi-triple-d-remix"
+        });
+        assert_eq!(
+            extract_permalink_url(&valid).as_deref(),
+            Some("https://soundcloud.com/tripled-duongdaiduong/son-tung-mtp-lac-troi-triple-d-remix")
+        );
+        assert_eq!(
+            extract_permalink_url(&json!({ "permalink_url": "http://soundcloud.com/user/track" })),
+            None
+        );
+        assert_eq!(
+            extract_permalink_url(&json!({ "permalink_url": "https://evil.com/user/track" })),
+            None
+        );
+        assert_eq!(extract_permalink_url(&json!({})), None);
     }
 }
