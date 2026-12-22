@@ -1652,10 +1652,11 @@ export default function App() {
 
   async function scheduleDiscoveryInjection(seedTrack: Track, snapshot = queueStateRef.current) {
     if (!snapshot.discoveryMode || snapshot.baseQueue.length < 4) return;
-    const seed =
-      resolvedTrack(seedTrack)
-        ? seedTrack
-        : snapshot.baseQueue.find((t) => resolvedTrack(t)) ?? seedTrack;
+    const activeSeed = snapshot.baseQueue.find((track) => track.id === seedTrack.id);
+    const seed = (activeSeed && resolvedTrack(activeSeed) ? activeSeed : undefined)
+      ?? snapshot.baseQueue.find(resolvedTrack)
+      ?? activeSeed
+      ?? snapshot.baseQueue[0];
     const key = `${seed.id}:${snapshot.baseQueue.length}`;
     if (discoveryFetchingRef.current === key) return;
     discoveryFetchingRef.current = key;
