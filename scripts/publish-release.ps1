@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$Repo = 'Ducnguyen141224/DMusic',
     [string]$Notes = ''
 )
@@ -11,13 +11,32 @@ if (-not $Notes) {
     $Notes = "DMusic v${version} — Bản cài Windows và Android."
 }
 
+$androidManifestPath = 'releases\android\android-latest.json'
 $assets = @(
     "releases\windows\DMusic_${version}_x64-setup.exe",
     "releases\windows\DMusic_${version}_x64-setup.exe.sig",
     "releases\windows\latest.json",
-    "releases\android\DMusic_${version}_universal.apk",
-    "releases\android\android-latest.json"
+    $androidManifestPath
 )
+if (Test-Path -LiteralPath $androidManifestPath) {
+    $androidManifest = Get-Content $androidManifestPath -Raw | ConvertFrom-Json
+    $apkNames = New-Object System.Collections.Generic.HashSet[string]
+    if ($androidManifest.url) {
+        [void]$apkNames.Add([System.IO.Path]::GetFileName(([Uri]$androidManifest.url).AbsolutePath))
+    }
+    if ($androidManifest.PSObject.Properties['artifacts'] -and $androidManifest.artifacts) {
+        foreach ($prop in $androidManifest.artifacts.PSObject.Properties) {
+            if ($prop.Value.url) {
+                [void]$apkNames.Add([System.IO.Path]::GetFileName(([Uri]$prop.Value.url).AbsolutePath))
+            }
+        }
+    }
+    foreach ($name in $apkNames) {
+        $assets += (Join-Path 'releases\android' $name)
+    }
+} else {
+    $assets += "releases\android\DMusic_${version}_arm64-v8a.apk"
+}
 foreach ($asset in $assets) {
     if (-not (Test-Path -LiteralPath $asset)) {
         throw "Missing release asset: $asset"

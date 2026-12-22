@@ -1,4 +1,4 @@
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 use serde::Deserialize;
 use serde::Serialize;
 use tauri::AppHandle;
@@ -44,7 +44,14 @@ pub struct UpdateProgress {
     pub message: String,
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, Clone, Deserialize)]
+struct AndroidArtifact {
+    url: String,
+    sha256: String,
+}
+
+#[cfg(any(target_os = "android", test))]
 #[derive(Debug, Deserialize)]
 struct AndroidManifest {
     version: String,
@@ -54,6 +61,45 @@ struct AndroidManifest {
     pub_date: Option<String>,
     url: String,
     sha256: String,
+    #[serde(default)]
+    artifacts: std::collections::HashMap<String, AndroidArtifact>,
+}
+
+#[cfg(target_os = "android")]
+fn current_android_abi() -> &'static str {
+    #[cfg(target_arch = "aarch64")]
+    {
+        "arm64-v8a"
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        "x86_64"
+    }
+    #[cfg(target_arch = "arm")]
+    {
+        "armeabi-v7a"
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        "x86"
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "x86"
+    )))]
+    {
+        "universal"
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+fn resolve_android_artifact(manifest: &AndroidManifest, abi: &str) -> (String, String) {
+    if let Some(artifact) = manifest.artifacts.get(abi) {
+        return (artifact.url.clone(), artifact.sha256.clone());
+    }
+    (manifest.url.clone(), manifest.sha256.clone())
 }
 
 fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
@@ -163,10 +209,14 @@ async fn fetch_android_manifest() -> Result<AndroidManifest> {
     if !resp.status().is_success() {
         return Err(AppError::ProviderUnavailable);
     }
-    let manifest: AndroidManifest = resp.json().await.map_err(|_| AppError::ProviderUnavailable)?;
-    if !manifest.url.starts_with(ALLOWED_RELEASE_PREFIX) || !valid_sha256(&manifest.sha256) {
+    let mut manifest: AndroidManifest = resp.json().await.map_err(|_| AppError::ProviderUnavailable)?;
+    let (resolved_url, resolved_sha256) =
+        resolve_android_artifact(&manifest, current_android_abi());
+    if !resolved_url.starts_with(ALLOWED_RELEASE_PREFIX) || !valid_sha256(&resolved_sha256) {
         return Err(AppError::InvalidInput);
     }
+    manifest.url = resolved_url;
+    manifest.sha256 = resolved_sha256;
     Ok(manifest)
 }
 
@@ -396,5 +446,42 @@ mod tests {
         assert!(!is_newer_version("0.4.0", "0.4.0"));
         assert!(!is_newer_version("0.4.0", "0.3.9"));
         assert!(!is_newer_version("0.4.0", "invalid"));
+    }
+
+    #[test]
+    fn resolve_android_artifact_selects_matching_abi_or_falls_back() {
+        let mut artifacts = std::collections::HashMap::new();
+        artifacts.insert(
+            "x86_64".to_owned(),
+            AndroidArtifact {
+                url: "https://example.com/DMusic_0.6.0_x86_64.apk".to_owned(),
+                sha256: "b".repeat(64),
+            },
+        );
+        let manifest = AndroidManifest {
+            version: "0.6.0".to_owned(),
+            notes: "test".to_owned(),
+            pub_date: Some("2026-12-22T00:00:00Z".to_owned()),
+            url: "https://example.com/DMusic_0.6.0_arm64-v8a.apk".to_owned(),
+            sha256: "a".repeat(64),
+            artifacts,
+        };
+        assert_eq!(manifest.version, "0.6.0");
+        assert_eq!(manifest.notes, "test");
+        assert!(manifest.pub_date.is_some());
+        assert_eq!(
+            resolve_android_artifact(&manifest, "x86_64"),
+            (
+                "https://example.com/DMusic_0.6.0_x86_64.apk".to_owned(),
+                "b".repeat(64)
+            )
+        );
+        assert_eq!(
+            resolve_android_artifact(&manifest, "arm64-v8a"),
+            (
+                "https://example.com/DMusic_0.6.0_arm64-v8a.apk".to_owned(),
+                "a".repeat(64)
+            )
+        );
     }
 }

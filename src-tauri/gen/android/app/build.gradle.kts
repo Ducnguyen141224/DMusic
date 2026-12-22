@@ -54,12 +54,13 @@ android {
                     keyPassword = signingProperties.getProperty("keyPassword")
                 }
             }
-            // Keep names across Tauri reflection, Play Services and release instrumentation.
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
                 *fileTree(".") {
-                  include("**/*.pro")
-                  exclude("build/**")
+                    include("**/*.pro")
+                    exclude("build/**")
                 }.files.toTypedArray()
             )
         }

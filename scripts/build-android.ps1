@@ -1,4 +1,7 @@
-﻿param([string[]]$Targets = @('aarch64', 'x86_64'))
+param(
+    [string[]]$Targets = @('aarch64', 'x86_64'),
+    [switch]$Universal
+)
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
 $env:DMUSIC_NODE_BINARY = (Get-Command node.exe -ErrorAction Stop).Source
@@ -14,32 +17,72 @@ if (-not $env:NDK_HOME) {
 if (-not $env:LIBCLANG_PATH) { $env:LIBCLANG_PATH = Join-Path $env:LOCALAPPDATA 'DMusic-build\clang\clang\native' }
 if (-not (Test-Path -LiteralPath 'config\android-signing.local.properties')) { throw 'Missing release signing configuration. See RELEASE.md.' }
 $sysroot = ((Join-Path $env:NDK_HOME 'toolchains\llvm\prebuilt\windows-x86_64\sysroot') -replace '\\','/')
-$triples = @{ aarch64='aarch64-linux-android'; x86_64='x86_64-linux-android'; armv7='armv7-linux-androideabi'; i686='i686-linux-android' }
-foreach ($target in $Targets) {
-    if (-not $triples.ContainsKey($target)) { throw "Unknown Android target: $target" }
-    $triple = $triples[$target]
-    $includeTriple = if ($target -eq 'armv7') { 'arm-linux-androideabi' } else { $triple }
-    $bindgenArgs = '--sysroot="' + $sysroot + '" -isystem "' + $sysroot + '/usr/include/' + $includeTriple + '"'
-    Set-Item -LiteralPath ('Env:BINDGEN_EXTRA_CLANG_ARGS_' + ($triple -replace '-','_')) -Value $bindgenArgs
+$targetMeta = @{
+    aarch64 = @{ triple = 'aarch64-linux-android'; include = 'aarch64-linux-android'; flavor = 'arm64'; abi = 'arm64-v8a' }
+    x86_64  = @{ triple = 'x86_64-linux-android';  include = 'x86_64-linux-android';  flavor = 'x86_64'; abi = 'x86_64' }
+    armv7   = @{ triple = 'armv7-linux-androideabi'; include = 'arm-linux-androideabi'; flavor = 'arm'; abi = 'armeabi-v7a' }
+    i686    = @{ triple = 'i686-linux-android';    include = 'i686-linux-android';    flavor = 'x86'; abi = 'x86' }
 }
-& npm run tauri -- android build --target @Targets --apk --ci
+foreach ($target in $Targets) {
+    if (-not $targetMeta.ContainsKey($target)) { throw "Unknown Android target: $target" }
+    $meta = $targetMeta[$target]
+    $bindgenArgs = '--sysroot="' + $sysroot + '" -isystem "' + $sysroot + '/usr/include/' + $meta.include + '"'
+    Set-Item -LiteralPath ('Env:BINDGEN_EXTRA_CLANG_ARGS_' + ($meta.triple -replace '-','_')) -Value $bindgenArgs
+}
+$buildArgs = @('run', 'tauri', '--', 'android', 'build', '--target') + $Targets + @('--apk')
+if (-not $Universal) { $buildArgs += '--split-per-abi' }
+$buildArgs += '--ci'
+& npm @buildArgs
 if ($LASTEXITCODE -ne 0) { throw 'Android build failed.' }
+
 $output = 'releases\android'
 New-Item -ItemType Directory -Force $output | Out-Null
 $version = (Get-Content 'src-tauri\tauri.conf.json' -Raw | ConvertFrom-Json).version
-$apkName = "DMusic_${version}_universal.apk"
-$apkDest = Join-Path $output $apkName
-Copy-Item -LiteralPath 'src-tauri\gen\android\app\build\outputs\apk\universal\release\app-universal-release.apk' -Destination $apkDest -Force
-$sha256 = (Get-FileHash -LiteralPath $apkDest -Algorithm SHA256).Hash.ToLowerInvariant()
 $pubDate = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 $notes = if ($env:DMUSIC_RELEASE_NOTES) { $env:DMUSIC_RELEASE_NOTES } else { "DMusic v${version}" }
+$baseUrl = "https://github.com/Ducnguyen141224/DMusic/releases/download/v${version}"
+
+$artifacts = [ordered]@{}
+$primaryUrl = $null
+$primarySha256 = $null
+
+if ($Universal) {
+    $apkName = "DMusic_${version}_universal.apk"
+    $apkSrc = 'src-tauri\gen\android\app\build\outputs\apk\universal\release\app-universal-release.apk'
+    if (-not (Test-Path -LiteralPath $apkSrc)) { throw "Missing universal APK: $apkSrc" }
+    $apkDest = Join-Path $output $apkName
+    Copy-Item -LiteralPath $apkSrc -Destination $apkDest -Force
+    $primarySha256 = (Get-FileHash -LiteralPath $apkDest -Algorithm SHA256).Hash.ToLowerInvariant()
+    $primaryUrl = "${baseUrl}/${apkName}"
+} else {
+    foreach ($target in $Targets) {
+        $meta = $targetMeta[$target]
+        $apkSrc = "src-tauri\gen\android\app\build\outputs\apk\$($meta.flavor)\release\app-$($meta.flavor)-release.apk"
+        if (-not (Test-Path -LiteralPath $apkSrc)) { throw "Missing split APK for $($meta.abi): $apkSrc" }
+        $apkName = "DMusic_${version}_$($meta.abi).apk"
+        $apkDest = Join-Path $output $apkName
+        Copy-Item -LiteralPath $apkSrc -Destination $apkDest -Force
+        $sha256 = (Get-FileHash -LiteralPath $apkDest -Algorithm SHA256).Hash.ToLowerInvariant()
+        $url = "${baseUrl}/${apkName}"
+        $artifacts[$meta.abi] = [ordered]@{ url = $url; sha256 = $sha256 }
+        if ($meta.abi -eq 'arm64-v8a' -or -not $primaryUrl) {
+            $primaryUrl = $url
+            $primarySha256 = $sha256
+        }
+    }
+}
+
 $manifest = [ordered]@{
     version = $version
     notes = $notes
     pub_date = $pubDate
-    url = "https://github.com/Ducnguyen141224/DMusic/releases/download/v${version}/${apkName}"
-    sha256 = $sha256
+    url = $primaryUrl
+    sha256 = $primarySha256
+}
+if ($artifacts.Count -gt 0) {
+    $manifest['artifacts'] = $artifacts
 }
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-[System.IO.File]::WriteAllText((Join-Path (Resolve-Path $output).Path 'android-latest.json'), ($manifest | ConvertTo-Json -Depth 4), $utf8NoBom)
-Write-Output "Android APK: $((Resolve-Path $output).Path)"
+[System.IO.File]::WriteAllText((Join-Path (Resolve-Path $output).Path 'android-latest.json'), ($manifest | ConvertTo-Json -Depth 5), $utf8NoBom)
+Write-Output "Android APK(s): $((Resolve-Path $output).Path)"
+
