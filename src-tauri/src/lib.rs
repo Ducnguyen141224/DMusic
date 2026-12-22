@@ -1,6 +1,7 @@
 mod audius;
 mod device;
 mod catalog;
+mod jsc;
 mod model;
 mod oauth;
 mod recommend;
@@ -10,6 +11,8 @@ mod stream;
 mod live_hls;
 mod updater;
 mod youtube;
+mod yt_services;
+mod yt_tv;
 
 use std::path::{Path, PathBuf};
 
@@ -284,6 +287,103 @@ async fn youtube_watch(
 #[tauri::command]
 async fn youtube_sponsor_segments(yt: State<'_, YouTube>, id: String) -> Result<Vec<SponsorSegment>> {
     Ok(yt.sponsor_segments(&id).await)
+}
+
+#[tauri::command]
+async fn youtube_sponsor_viewed(yt: State<'_, YouTube>, uuid: String) -> Result<()> {
+    yt.sponsor_viewed(&uuid).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn youtube_dearrow_batch(
+    yt: State<'_, YouTube>,
+    ids: Vec<String>,
+) -> Result<std::collections::HashMap<String, yt_services::DeArrowBranding>> {
+    Ok(yt.dearrow_batch(ids).await)
+}
+
+#[tauri::command]
+async fn youtube_ryd_votes(
+    yt: State<'_, YouTube>,
+    id: String,
+) -> Result<Option<yt_services::RydVotes>> {
+    Ok(yt.ryd_votes(&id).await)
+}
+
+#[tauri::command]
+async fn youtube_feed_continue(
+    yt: State<'_, YouTube>,
+    store: State<'_, Store>,
+    kind: String,
+    token: String,
+) -> Result<YtFeedResult> {
+    yt.feed_continue(&store, &kind, &token).await
+}
+
+#[tauri::command]
+async fn youtube_music_feed(
+    yt: State<'_, YouTube>,
+    store: State<'_, Store>,
+    refresh: Option<bool>,
+) -> Result<YtFeedResult> {
+    yt.music_feed(&store, refresh.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn youtube_prefetch_stream(
+    stream_proxy: State<'_, StreamProxy>,
+    id: String,
+    live: Option<bool>,
+) -> Result<()> {
+    stream_proxy.prefetch_video(&id, live.unwrap_or(false)).await;
+    Ok(())
+}
+
+#[tauri::command]
+fn youtube_ip_family_status() -> yt_services::IpFamily {
+    yt_services::current_ip_family()
+}
+
+#[tauri::command]
+async fn youtube_set_ip_family(
+    stream_proxy: State<'_, StreamProxy>,
+    family: yt_services::IpFamily,
+) -> Result<yt_services::IpFamily> {
+    yt_services::set_ip_family(family);
+    stream_proxy.reset_family_http().await;
+    Ok(yt_services::current_ip_family())
+}
+
+#[tauri::command]
+fn yt_tv_status(store: State<'_, Store>) -> yt_tv::TvStatus {
+    yt_tv::status(&store)
+}
+
+#[tauri::command]
+async fn yt_tv_start_login() -> Result<yt_tv::TvDeviceCode> {
+    yt_tv::start_login().await
+}
+
+#[tauri::command]
+async fn yt_tv_poll_login(
+    store: State<'_, Store>,
+    device_code: String,
+) -> Result<yt_tv::TvPollResult> {
+    yt_tv::poll_login(&store, &device_code).await
+}
+
+#[tauri::command]
+async fn yt_tv_disconnect(store: State<'_, Store>) -> Result<()> {
+    yt_tv::disconnect(&store).await
+}
+
+#[tauri::command]
+async fn yt_tv_sync_channels(
+    yt: State<'_, YouTube>,
+    store: State<'_, Store>,
+) -> Result<Vec<Subscription>> {
+    yt_tv::sync_subscriptions(yt.http_client(), &store).await
 }
 
 #[tauri::command]
@@ -674,6 +774,7 @@ pub fn run() {
                 .map(PathBuf::from)
                 .unwrap_or(dir);
             std::fs::create_dir_all(dir.join("catalog"))?;
+            jsc::init_data_dir(dir.join("ejs"));
             let store = Store::open(&dir.join("dmusic.sqlite3")).map_err(|e| {
                 std::io::Error::other(format!("Could not open DMusic SQLite: {e:?}"))
             })?;
@@ -737,6 +838,19 @@ pub fn run() {
             youtube_channel,
             youtube_watch,
             youtube_sponsor_segments,
+            youtube_sponsor_viewed,
+            youtube_dearrow_batch,
+            youtube_ryd_votes,
+            youtube_feed_continue,
+            youtube_music_feed,
+            youtube_prefetch_stream,
+            youtube_ip_family_status,
+            youtube_set_ip_family,
+            yt_tv_status,
+            yt_tv_start_login,
+            yt_tv_poll_login,
+            yt_tv_disconnect,
+            yt_tv_sync_channels,
             youtube_live_chat,
             list_subscriptions,
             subscribe_channel,

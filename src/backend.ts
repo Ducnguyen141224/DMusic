@@ -155,7 +155,49 @@ export type YtFeedResult = {
   videos: YtVideo[];
   channels: YtChannel[];
   source: CatalogSource;
+  continuation?: string | null;
+  feedOrigin?: string | null;
 };
+
+export type YtTvAccount = {
+  name: string;
+  handle: string;
+  avatar: string;
+};
+
+export type YtTvStatus = {
+  connected: boolean;
+  account?: YtTvAccount | null;
+  lastSyncedAt?: number | null;
+};
+
+export type YtTvDeviceCode = {
+  deviceCode: string;
+  userCode: string;
+  verificationUrl: string;
+  interval: number;
+  expiresIn: number;
+};
+
+export type YtTvPollResult = {
+  status: "pending" | "slow_down" | "approved" | "expired" | "denied" | "error";
+  account?: YtTvAccount | null;
+};
+
+export type DeArrowBranding = {
+  title?: string;
+  thumbnailTime?: number;
+  thumbnailUrl?: string;
+};
+
+export type RydVotes = {
+  likes: number;
+  dislikes: number;
+  views: number;
+  rating: number;
+};
+
+export type IpFamily = "auto" | "ipv4" | "ipv6";
 
 export type YtChapter = {
   name: string;
@@ -199,6 +241,8 @@ export type SponsorSegment = {
   start: number;
   end: number;
   category: string;
+  action?: string;
+  uuid?: string;
 };
 
 export type VideoSubtitle = {
@@ -371,6 +415,26 @@ export const backend = {
   ytTrending: (refresh = false) =>
     invoke<YtFeedResult>("youtube_trending", { refresh }),
   ytHome: (refresh = false) => invoke<YtFeedResult>("youtube_home", { refresh }),
+  ytMusicFeed: (refresh = false) =>
+    invoke<YtFeedResult>("youtube_music_feed", { refresh }),
+  ytFeedContinue: (kind: "home" | "subscriptions" | "music", token: string) =>
+    invoke<YtFeedResult>("youtube_feed_continue", { kind, token }),
+  ytTvStatus: () => invoke<YtTvStatus>("yt_tv_status"),
+  ytTvStartLogin: () => invoke<YtTvDeviceCode>("yt_tv_start_login"),
+  ytTvPollLogin: (deviceCode: string) =>
+    invoke<YtTvPollResult>("yt_tv_poll_login", { deviceCode }),
+  ytTvDisconnect: () => invoke<void>("yt_tv_disconnect"),
+  ytTvSyncChannels: () => invoke<Subscription[]>("yt_tv_sync_channels"),
+  ytDeArrowBatch: (ids: string[]) =>
+    invoke<Record<string, DeArrowBranding>>("youtube_dearrow_batch", { ids }),
+  ytRydVotes: (id: string) => invoke<RydVotes | null>("youtube_ryd_votes", { id }),
+  ytSponsorViewed: (uuid: string) =>
+    invoke<void>("youtube_sponsor_viewed", { uuid }),
+  ytPrefetchStream: (id: string, live = false) =>
+    invoke<void>("youtube_prefetch_stream", { id, live }),
+  ytIpFamilyStatus: () => invoke<IpFamily>("youtube_ip_family_status"),
+  ytSetIpFamily: (family: IpFamily) =>
+    invoke<IpFamily>("youtube_set_ip_family", { family }),
   googleStatus: () => invoke<GoogleOAuthStatus>("google_oauth_status"),
   disconnectGoogle: () => invoke<void>("disconnect_google"),
   pinWidget: (kind: WidgetKind = "player") =>

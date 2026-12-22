@@ -125,6 +125,7 @@ pub fn safe_artwork(raw: &str) -> bool {
                         "theblueprint.xyz",
                         "figment.io",
                         "sndcdn.com",
+                        "dearrow-thumb.ajay.app",
                     ]
                     .iter()
                     .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))

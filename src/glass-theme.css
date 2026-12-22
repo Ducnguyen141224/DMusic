@@ -2421,6 +2421,40 @@ html.yt-is-fullscreen .yt-watch-sidebar {
   border-radius: 99px;
   background: linear-gradient(90deg, #ff0033 0%, #ff0033 78%, #ff2b6a 100%);
 }
+.yt-scrubber-sb {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 2px;
+  opacity: 0.92;
+  pointer-events: none;
+  z-index: 1;
+}
+.yt-scrubber-sb.is-poi {
+  border-radius: 999px;
+  box-shadow: 0 0 6px currentColor;
+}
+.yt-sb-ask-btn {
+  position: absolute;
+  right: 16px;
+  bottom: 72px;
+  z-index: 14;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #fff;
+  background: rgba(16, 18, 26, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+.yt-sb-ask-btn:hover {
+  background: rgba(34, 38, 54, 0.95);
+}
 .yt-scrubber-notch {
   position: absolute;
   top: -0.5px;
@@ -2648,7 +2682,7 @@ html.yt-is-fullscreen .yt-watch-sidebar {
   top: 56px;
   right: 16px;
   z-index: 16;
-  width: min(276px, calc(100% - 28px));
+  width: min(308px, calc(100% - 28px));
   padding: 12px 14px;
   border-radius: 16px;
   background: rgba(14, 15, 22, 0.94);
@@ -2659,8 +2693,39 @@ html.yt-is-fullscreen .yt-watch-sidebar {
   flex-direction: column;
   gap: 10px;
   font-size: 13px;
-  overflow: hidden;
+  max-height: calc(100% - 112px);
+  overflow-y: auto;
+  overflow-x: hidden;
   box-shadow: 0 18px 40px rgba(0, 0, 0, 0.6);
+}
+.yt-sb-details {
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  padding-top: 6px;
+}
+.yt-sb-details summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: #c8cde0;
+  user-select: none;
+  margin-bottom: 6px;
+}
+.yt-sb-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-left: 2px;
+}
+.yt-sb-cat-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.yt-sb-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
 }
 .yt-menu-head {
   display: flex;
@@ -2833,6 +2898,99 @@ html.yt-is-fullscreen .yt-watch-sidebar {
 }
 .yt-action-pill:hover {
   background: rgba(255, 255, 255, 0.18);
+}
+.yt-votes-pill {
+  gap: 10px;
+}
+.yt-vote-part {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.yt-vote-divider {
+  width: 1px;
+  height: 16px;
+  background: rgba(255, 255, 255, 0.2);
+}
+.yt-tv-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.8);
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.yt-tv-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+}
+.yt-tv-btn.is-connected {
+  color: #4ade80;
+  border-color: rgba(74, 222, 128, 0.45);
+  background: rgba(74, 222, 128, 0.12);
+}
+.yt-tv-code-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.yt-tv-code-desc {
+  margin: 0;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.86);
+}
+.yt-tv-code-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.yt-tv-code-row .secondary-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #fff;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.yt-tv-code-row .secondary-action:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+.yt-tabs-wrap {
+  flex-shrink: 0;
+}
+.yt-tabs-wrap [role="radio"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.yt-tv-user-code {
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  padding: 6px 14px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  color: #fff;
+}
+.yt-load-more-wrap {
+  display: flex;
+  justify-content: center;
+  margin: 20px 0 8px;
 }
 .yt-watch-channel-info {
   display: flex;
