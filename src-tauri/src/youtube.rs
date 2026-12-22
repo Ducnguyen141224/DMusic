@@ -103,6 +103,8 @@ pub struct YtChannelPage {
     pub videos: Vec<YtVideo>,
     #[serde(default)]
     pub source: CacheSource,
+    #[serde(default)]
+    pub live_tab_complete: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1308,6 +1310,7 @@ struct ParsedChannelTab {
     has_live_tab: bool,
     streams_params: Option<String>,
     selected_is_featured: bool,
+    live_tab_resolved: bool,
     channel_meta: Option<YtChannel>,
 }
 
@@ -1442,9 +1445,8 @@ fn parse_channel_browse_tab(
         return parsed;
     };
 
-    let mut selected_content: Option<&serde_json::Value> = None;
     let mut streams_content: Option<&serde_json::Value> = None;
-    let mut first_with_content: Option<&serde_json::Value> = None;
+    let mut selected_known_tab = false;
 
     for tab in tabs {
         let Some(tr) = tab
@@ -1476,25 +1478,17 @@ fn parse_channel_browse_tab(
                 streams_content = content;
             }
         }
-        if is_selected && url_path.ends_with("/featured") {
-            parsed.selected_is_featured = true;
-        }
-        if is_selected && content.is_some() {
-            selected_content = content;
-        }
-        if first_with_content.is_none() && content.is_some() {
-            first_with_content = content;
+        if is_selected {
+            parsed.selected_is_featured = url_path.ends_with("/featured");
+            selected_known_tab = !url_path.is_empty();
         }
     }
 
-    let target = if let Some(c) = streams_content {
-        Some(c)
-    } else if parsed.selected_is_featured {
-        None
-    } else {
-        selected_content.or(first_with_content)
-    };
-    if let Some(content) = target {
+    // A known channel page without a Streams tab is not a failed live lookup.
+    // An advertised Streams tab without its content is an incomplete response.
+    parsed.live_tab_resolved = streams_content.is_some()
+        || (!parsed.has_live_tab && parsed.channel_meta.is_some() && selected_known_tab);
+    if let Some(content) = streams_content {
         let mut seen = HashSet::new();
         collect_channel_tab_videos(content, &mut parsed.videos, &mut seen);
         sort_feed_videos(&mut parsed.videos);
@@ -1830,7 +1824,7 @@ fn subs_cache_key(subs: &[Subscription]) -> String {
     ids.sort_unstable();
     let mut hasher = DefaultHasher::new();
     ids.hash(&mut hasher);
-    format!("yt:subs:v2:{:x}", hasher.finish())
+    format!("yt:subs:v3:{:x}", hasher.finish())
 }
 
 impl YouTube {
@@ -2450,8 +2444,16 @@ fn should_cache_channel(live_failed: bool) -> bool {
     !live_failed
 }
 
-fn should_cache_subs_live(candidates_len: usize, live_ok: usize, live_aborted: usize) -> bool {
-    live_aborted == 0 && (candidates_len == 0 || live_ok > 0)
+fn should_cache_subs_live(candidates_len: usize, live_ok: usize) -> bool {
+    candidates_len == live_ok
+}
+
+fn require_resolved_live_tab(tab: ParsedChannelTab) -> Result<ParsedChannelTab> {
+    if tab.live_tab_resolved {
+        Ok(tab)
+    } else {
+        Err(AppError::ProviderUnavailable)
+    }
 }
 
 async fn fetch_channel_browse_json_http(
@@ -2517,10 +2519,10 @@ async fn fetch_channel_live_tab_http(
         {
             let retry_json =
                 fetch_channel_browse_json_http(http, channel_id, dynamic_params, timeout).await?;
-            return Ok(parse_channel_browse_tab(channel_id, &retry_json));
+            return require_resolved_live_tab(parse_channel_browse_tab(channel_id, &retry_json));
         }
     }
-    Ok(parsed)
+    require_resolved_live_tab(parsed)
 }
 
 impl YouTube {
@@ -2699,7 +2701,7 @@ impl YouTube {
             source: CacheSource::Live,
         };
         if !result.videos.is_empty()
-            && should_cache_subs_live(live_candidates_len, live_ok, live_aborted)
+            && should_cache_subs_live(live_candidates_len, live_ok)
         {
             store.cache_put_raw(
                 &key,
@@ -2797,7 +2799,7 @@ impl YouTube {
             }
         };
 
-        let key = format!("yt:channel:v2:{channel_id}");
+        let key = format!("yt:channel:v3:{channel_id}");
         let cache = cached::<YtChannelPage>(store, &key)?;
         if let Some((mut cached, true)) = cache.as_ref().filter(|_| !refresh).cloned() {
             cached.source = CacheSource::Cache;
@@ -2850,6 +2852,7 @@ impl YouTube {
                 channel,
                 videos: merge_videos_and_streams(reg_videos, live_videos),
                 source: CacheSource::Live,
+                live_tab_complete: !live_failed,
             };
             if should_cache_channel(live_failed) {
                 store.cache_put_raw(
@@ -3911,6 +3914,29 @@ mod tests {
         assert!(parsed.has_live_tab);
         assert_eq!(parsed.streams_params.as_deref(), Some("CUSTOM_STREAMS_PARAMS=="));
         assert!(parsed.videos.is_empty());
+        assert!(require_resolved_live_tab(parsed).is_err());
+    }
+
+    #[test]
+    fn resolves_empty_streams_and_channels_without_streams_but_not_unknown_payloads() {
+        let id = "UC1234567890123456789012";
+        let mut response = serde_json::json!({
+            "metadata": { "channelMetadataRenderer": { "externalId": id, "title": "Kênh" } },
+            "contents": { "twoColumnBrowseResultsRenderer": { "tabs": [{
+                "tabRenderer": {
+                    "selected": true,
+                    "endpoint": { "commandMetadata": { "webCommandMetadata": { "url": "/@test/featured" } } },
+                    "content": { "sectionListRenderer": { "contents": [] } }
+                }
+            }] } }
+        });
+        let no_streams = require_resolved_live_tab(parse_channel_browse_tab(id, &response)).unwrap();
+        assert!(no_streams.videos.is_empty());
+        response["contents"]["twoColumnBrowseResultsRenderer"]["tabs"][0]["tabRenderer"]["endpoint"]
+            ["commandMetadata"]["webCommandMetadata"]["url"] = serde_json::json!("/@test/streams");
+        let empty_streams = require_resolved_live_tab(parse_channel_browse_tab(id, &response)).unwrap();
+        assert!(empty_streams.videos.is_empty());
+        assert!(require_resolved_live_tab(parse_channel_browse_tab(id, &serde_json::json!({}))).is_err());
     }
 
     #[test]
@@ -3944,9 +3970,10 @@ mod tests {
     fn cache_guards_skip_incomplete_live_results() {
         assert!(should_cache_channel(false));
         assert!(!should_cache_channel(true));
-        assert!(should_cache_subs_live(0, 0, 0));
-        assert!(should_cache_subs_live(10, 8, 0));
-        assert!(!should_cache_subs_live(10, 8, 2));
-        assert!(!should_cache_subs_live(10, 0, 0));
+        assert!(should_cache_subs_live(0, 0));
+        assert!(should_cache_subs_live(10, 10));
+        assert!(!should_cache_subs_live(10, 8)); // failures or deadline cancellation
+        assert!(!should_cache_subs_live(10, 1));
+        assert!(!should_cache_subs_live(10, 0));
     }
 }
