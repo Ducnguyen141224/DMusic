@@ -306,8 +306,8 @@ try {
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.locator(".main-nav").getByRole("button", { name: /SoundCloud/ }).click();
     await expect(page.locator(".sc-page")).toBeVisible();
+    await expect(page.locator(".sc-hero")).toHaveCount(0);
     await expect(page.locator(".sc-refresh-btn")).toHaveCount(0);
-    await expect(page.locator(".sc-hero")).not.toContainText("Remix, Vinahouse");
     await page.evaluate(() => {
       const main = document.querySelector("#main-content");
       main.scrollTop = 0;

@@ -179,7 +179,8 @@ async function open({ mobile = false, cold = false, disabled = false, mock = tru
   await page.goto(base, { waitUntil: "domcontentloaded" });
   const nav = mobile ? page.locator(".mobile-nav") : page.locator(".main-nav");
   await nav.getByRole("button", { name: "Khám phá", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Tìm giai điệu của bạn" })).toBeVisible();
+  await expect(page.getByRole("group", { name: "Lọc nội dung Khám phá" })).toBeVisible();
+  await expect(page.locator(".discover-hero")).toHaveCount(0);
   return page;
 }
 const calls = (page, name) => page.evaluate(
@@ -263,7 +264,7 @@ try {
   await desktop.getByRole("button", { name: "Mở playlist Nhạc Việt nổi bật", exact: true }).click();
   await expect(main(desktop).getByRole("status")).toContainText("Đang tải danh sách");
   await main(desktop).getByRole("button", { name: "Khám phá", exact: true }).click();
-  await expect(desktop.getByRole("heading", { name: "Tìm giai điệu của bạn" })).toBeVisible();
+  await expect(desktop.getByRole("group", { name: "Lọc nội dung Khám phá" })).toBeVisible();
   await desktop.waitForTimeout(300);
   await expect(desktop.getByRole("heading", { name: "Nhạc Việt nổi bật", exact: true })).toHaveCount(0);
 

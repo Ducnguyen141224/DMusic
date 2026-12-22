@@ -579,18 +579,6 @@ export const SoundCloudView = memo(function SoundCloudView({
 
   return (
     <div className="sc-page">
-      <div className="sc-hero">
-        <div className="sc-hero-copy">
-          <span className="sc-badge">
-            <Cloud size={14} /> SoundCloud
-          </span>
-          <h1>SoundCloud</h1>
-          <p>
-            Tìm bài hát, playlist hoặc dán trực tiếp link SoundCloud.
-          </p>
-        </div>
-      </div>
-
       <form className="sc-search-bar" onSubmit={handleSubmit}>
         <div className="sc-search-input-wrap">
           {isSoundCloudUrl(input) ? (
