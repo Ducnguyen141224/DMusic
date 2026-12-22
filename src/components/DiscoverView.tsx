@@ -340,6 +340,7 @@ export function DiscoverView({
   artists,
   filter,
   homeRec,
+  homeRecResetKey = 0,
   libraryTracks,
   history,
   favorites,
@@ -357,6 +358,7 @@ export function DiscoverView({
   artists: readonly string[];
   filter: DiscoverFilter;
   homeRec?: HomeRecommendations | null;
+  homeRecResetKey?: number;
   libraryTracks: readonly Track[];
   history: readonly string[];
   favorites: readonly string[];
@@ -373,6 +375,7 @@ export function DiscoverView({
   const [seed, setSeed] = useState(0);
   const [localHomeRec, setLocalHomeRec] = useState<HomeRecommendations | null>(null);
   const activeHomeRec = localHomeRec ?? homeRec ?? null;
+  const lastResetKeyRef = useRef(homeRecResetKey);
   const albums = useAlbumsShelf(canLoad, artists);
   const charts = useChartsShelf(canLoad);
   const [detail, setDetail] = useState<DetailState>();
@@ -406,10 +409,17 @@ export function DiscoverView({
   }, [canLoad, onHomeRec]);
 
   useEffect(() => {
+    if (lastResetKeyRef.current !== homeRecResetKey) {
+      lastResetKeyRef.current = homeRecResetKey;
+      recEpoch.current++;
+      setLocalHomeRec(null);
+      if (canLoad) void loadHomeRec(true);
+      return;
+    }
     if (canLoad && !homeRec && !localHomeRec) {
       void loadHomeRec(false);
     }
-  }, [canLoad, homeRec, localHomeRec, loadHomeRec]);
+  }, [canLoad, homeRec, localHomeRec, loadHomeRec, homeRecResetKey]);
 
   const dynamicMixes = useMemo(
     () =>

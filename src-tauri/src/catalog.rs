@@ -21,6 +21,8 @@ use crate::{
 };
 
 const CURSOR_TTL: Duration = Duration::from_secs(600);
+const MAX_PLAYLIST_DETAIL_TRACKS: usize = 500;
+const MAX_PLAYLIST_DETAIL_PAGES: usize = 10;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -473,7 +475,26 @@ impl Catalog {
                 )
             }
             Kind::Playlists => {
-                let playlist = self.request(q.music_playlist(&id)).await?;
+                let mut playlist = self.request(q.music_playlist(&id)).await?;
+                let mut collected = std::mem::take(&mut playlist.tracks.items);
+                for _ in 1..MAX_PLAYLIST_DETAIL_PAGES {
+                    if playlist.tracks.is_exhausted() || collected.len() >= MAX_PLAYLIST_DETAIL_TRACKS {
+                        break;
+                    }
+                    let before = collected.len();
+                    if self.request(playlist.tracks.extend(&q)).await.is_err() {
+                        break;
+                    }
+                    let extra = std::mem::take(&mut playlist.tracks.items);
+                    if extra.is_empty() {
+                        break;
+                    }
+                    collected.extend(extra);
+                    if collected.len() == before {
+                        break;
+                    }
+                }
+                collected.truncate(MAX_PLAYLIST_DETAIL_TRACKS);
                 (
                     Entry {
                         id,
@@ -481,7 +502,7 @@ impl Catalog {
                         subtitle: "Playlist".into(),
                         image: artwork(&playlist.thumbnail),
                     },
-                    playlist.tracks.items,
+                    collected,
                 )
             }
             Kind::Tracks | Kind::Videos => return Err(AppError::InvalidInput),
@@ -551,13 +572,12 @@ impl Catalog {
             }
         }
 
-        let result = Results {
-            tracks: list.into_iter().take(25).collect(),
-            entries,
-            next_cursor: None,
-            source: CacheSource::Live,
-        };
-        if !result.tracks.is_empty() && !result.entries.is_empty() {
+        let cached_ref = cache.as_ref().map(|(c, _)| c);
+        let result = merge_charts_with_cache(list, entries, cached_ref);
+        if matches!(result.source, CacheSource::Live)
+            && !result.tracks.is_empty()
+            && !result.entries.is_empty()
+        {
             store.cache_put(
                 key,
                 &serde_json::to_string(&result).map_err(|_| AppError::Storage)?,
@@ -891,9 +911,85 @@ pub(crate) fn pick_best_lrclib_candidate(
     best.map(|(_, synced, plain)| (synced, plain))
 }
 
+fn merge_charts_with_cache(
+    list: Vec<Track>,
+    mut entries: Vec<Entry>,
+    cached: Option<&Results>,
+) -> Results {
+    let mut source = CacheSource::Live;
+    let mut final_tracks: Vec<Track> = list.into_iter().take(25).collect();
+    if final_tracks.is_empty() {
+        if let Some(prev) = cached.filter(|c| !c.tracks.is_empty()) {
+            final_tracks = prev.tracks.clone();
+            source = CacheSource::StaleCache;
+        }
+    }
+    if entries.is_empty() {
+        if let Some(prev) = cached.filter(|c| !c.entries.is_empty()) {
+            entries = prev.entries.clone();
+            source = CacheSource::StaleCache;
+        }
+    }
+    Results {
+        tracks: final_tracks,
+        entries,
+        next_cursor: None,
+        source,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn charts_preserve_cached_playlists_when_live_entries_missing() {
+        let cached = Results {
+            tracks: vec![Track {
+                id: "ytm:old00000001".into(),
+                title: "Cũ".into(),
+                artist: "A".into(),
+                image: String::new(),
+                duration: 180,
+                album: String::new(),
+            }],
+            entries: vec![Entry {
+                id: "VLPL123".into(),
+                title: "Top Việt".into(),
+                subtitle: "Bảng xếp hạng".into(),
+                image: String::new(),
+            }],
+            next_cursor: None,
+            source: CacheSource::Live,
+        };
+        let fresh_tracks = vec![Track {
+            id: "ytm:new00000002".into(),
+            title: "Mới".into(),
+            artist: "B".into(),
+            image: String::new(),
+            duration: 200,
+            album: String::new(),
+        }];
+        let merged = merge_charts_with_cache(fresh_tracks.clone(), Vec::new(), Some(&cached));
+        assert!(matches!(merged.source, CacheSource::StaleCache));
+        assert_eq!(merged.tracks.len(), 1);
+        assert_eq!(merged.tracks[0].id, "ytm:new00000002");
+        assert_eq!(merged.entries.len(), 1);
+        assert_eq!(merged.entries[0].id, "VLPL123");
+
+        let live = merge_charts_with_cache(
+            fresh_tracks,
+            vec![Entry {
+                id: "VLPL999".into(),
+                title: "Bảng mới".into(),
+                subtitle: "Bảng xếp hạng".into(),
+                image: String::new(),
+            }],
+            Some(&cached),
+        );
+        assert!(matches!(live.source, CacheSource::Live));
+        assert_eq!(live.entries[0].id, "VLPL999");
+    }
 
     #[test]
     fn clean_lyric_query_strips_mv_noise_and_splits_artist() {

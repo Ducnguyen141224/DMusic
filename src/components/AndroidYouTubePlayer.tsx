@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type MutableRefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react";
 import { ArrowLeft, Maximize2, Pause, Play, X } from "lucide-react";
-import { backend, backendMessage, type NativePlayerState, type YtVideo } from "../backend";
+import { backend, backendMessage, type NativePlayerState, type VideoPlayback, type YtVideo } from "../backend";
 import { youtubeTimeStore } from "../playbackTime";
 import type { YouTubePlaybackControls, YouTubePlaybackState } from "../youtubePlayback";
 
@@ -13,6 +13,7 @@ export function AndroidYouTubePlayer(props: {
   pauseSignal: number;
   controlRef: MutableRefObject<YouTubePlaybackControls | null>;
   onPlaybackChange?: (state: YouTubePlaybackState | null) => void;
+  onPauseAudio?: () => void;
   onBack: () => void;
   onClose: () => void;
   onMinimize: () => void;
@@ -30,16 +31,128 @@ export function AndroidYouTubePlayer(props: {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
+  const [owned, setOwned] = useState(false);
+
   const lastPauseSignal = useRef(props.pauseSignal);
+  const pausedWhileLoadingRef = useRef(false);
+  const ownedRef = useRef(false);
+  const playbackRef = useRef<VideoPlayback | null>(null);
+  const startReqRef = useRef(0);
+  const disposedRef = useRef(false);
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const stateRef = useRef(state);
   stateRef.current = state;
-  const control = (command: string, payload: object = {}) => {
+
+  const setOwnership = useCallback((nextOwned: boolean) => {
+    ownedRef.current = nextOwned;
+    setOwned(nextOwned);
+  }, []);
+
+  const control = useCallback((command: string, payload: object = {}) => {
     void backend.player("video_control", { id, command, ...payload }).catch(err => latest.current.onNotify(backendMessage(err)));
-  };
-  const show = () => { latest.current.onExpand(); control("show"); };
+  }, [id]);
+
+  const schedulePoll = useCallback((delayMs: number) => {
+    if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
+    if (disposedRef.current) return;
+    pollTimerRef.current = setTimeout(async () => {
+      try {
+        const next = await backend.player("state");
+        if (disposedRef.current) return;
+        if (next.id === id && next.source === "youtube-video") {
+          setOwnership(true);
+          setState(next);
+          youtubeTimeStore.setTime(next.position, next.duration);
+          if (next.error) setError(`Không phát được video (${next.error}).`);
+        } else {
+          setOwnership(false);
+          setState(previous => previous?.playing ? { ...previous, playing: false } : previous);
+        }
+      } catch { /* A service connection can be briefly unavailable during activity changes. */ }
+      if (!disposedRef.current) schedulePoll(750);
+    }, delayMs);
+  }, [id, setOwnership]);
+
+  const launchVideo = useCallback(async ({ forceRefresh = false, showActivity = true } = {}) => {
+    const req = ++startReqRef.current;
+    const pauseAtStart = latest.current.pauseSignal;
+    pausedWhileLoadingRef.current = false;
+    setError("");
+    if (!playbackRef.current || forceRefresh) setLoading(true);
+    try {
+      let playback = forceRefresh ? null : playbackRef.current;
+      if (!playback) {
+        playback = await backend.videoPlayback(latest.current.video.id, latest.current.video.isLive, forceRefresh);
+        if (disposedRef.current || startReqRef.current !== req) return;
+        playbackRef.current = playback;
+      }
+      if (
+        disposedRef.current ||
+        startReqRef.current !== req ||
+        pausedWhileLoadingRef.current ||
+        latest.current.pauseSignal !== pauseAtStart
+      ) {
+        return;
+      }
+      const p = latest.current;
+      p.onPauseAudio?.();
+      await backend.startVideo(
+        {
+          id,
+          title: p.title,
+          artist: p.channelName,
+          image: p.video.thumbnail,
+          duration: p.video.duration || 0,
+          album: "YouTube",
+        },
+        playback,
+        p.video.isLive,
+        showActivity,
+      );
+      if (disposedRef.current || startReqRef.current !== req) return;
+      if (pausedWhileLoadingRef.current || latest.current.pauseSignal !== pauseAtStart) {
+        // Music took over while startVideo was in flight: pause only if this video still owns ExoPlayer.
+        setOwnership(false);
+        void backend.player("video_control", { id, command: "pause" }).catch(() => {});
+        return;
+      }
+      setOwnership(true);
+      schedulePoll(0);
+    } catch (err) {
+      if (!disposedRef.current && startReqRef.current === req) {
+        if (forceRefresh) playbackRef.current = null;
+        setError(err === "stream_unavailable"
+          ? "Chưa lấy được luồng video YouTube. Hãy thử lại hoặc mở trình phát YouTube."
+          : backendMessage(err));
+      }
+    } finally {
+      if (!disposedRef.current && startReqRef.current === req) setLoading(false);
+    }
+  }, [id, schedulePoll, setOwnership]);
+
+  const resumeOrStart = useCallback((showActivity: boolean) => {
+    if (showActivity) latest.current.onExpand();
+    if (!ownedRef.current) {
+      latest.current.onPauseAudio?.();
+      void launchVideo({ showActivity });
+    } else {
+      if (showActivity) control("show");
+      else control("play");
+    }
+  }, [control, launchVideo]);
+
+  const show = useCallback(() => resumeOrStart(true), [resumeOrStart]);
+
   props.controlRef.current = {
-    play: () => control("play"), pause: () => control("pause"),
-    toggle: () => control(stateRef.current?.playing ? "pause" : "play"),
+    play: () => resumeOrStart(false),
+    pause: () => control("pause"),
+    toggle: () => {
+      if (ownedRef.current && stateRef.current?.id === id && stateRef.current?.playing) {
+        control("pause");
+      } else {
+        resumeOrStart(false);
+      }
+    },
     seek: position => control("seek", { position }),
     setVolume: volume => control("volume", { volume }),
     previous: () => latest.current.onPreviousVideo(),
@@ -48,50 +161,34 @@ export function AndroidYouTubePlayer(props: {
   };
 
   useEffect(() => {
-    let disposed = false;
-    let timer: ReturnType<typeof setTimeout>;
-    setLoading(true); setError(""); setState(null);
+    disposedRef.current = false;
+    playbackRef.current = null;
+    pausedWhileLoadingRef.current = false;
+    setOwnership(false);
+    setState(null);
     youtubeTimeStore.setTime(0, latest.current.video.duration || 0);
-    async function poll() {
-      try {
-        const next = await backend.player("state");
-        if (disposed) return;
-        if (next.id === id && next.source === "youtube-video") {
-          setState(next);
-          youtubeTimeStore.setTime(next.position, next.duration);
-          if (next.error) setError(`Không phát được video (${next.error}).`);
-        } else {
-          setState(previous => previous?.playing ? { ...previous, playing: false } : previous);
-        }
-      } catch { /* A service connection can be briefly unavailable during activity changes. */ }
-      if (!disposed) timer = setTimeout(poll, 750);
-    }
-    void (async () => {
-      try {
-        const playback = await backend.videoPlayback(latest.current.video.id, latest.current.video.isLive, attempt > 0);
-        if (disposed) return;
-        const p = latest.current;
-        await backend.startVideo({ id, title: p.title, artist: p.channelName,
-          image: p.video.thumbnail, duration: p.video.duration || 0, album: "YouTube" }, playback, p.video.isLive);
-        if (!disposed) void poll();
-      } catch (err) {
-        if (!disposed) setError(err === "stream_unavailable"
-          ? "Chưa lấy được luồng video YouTube. Hãy thử lại hoặc mở trình phát YouTube."
-          : backendMessage(err));
-      } finally { if (!disposed) setLoading(false); }
-    })();
-    return () => { disposed = true; clearTimeout(timer); };
-  }, [id, attempt]);
+    void launchVideo({ forceRefresh: attempt > 0, showActivity: true });
+    return () => {
+      disposedRef.current = true;
+      startReqRef.current++;
+      if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
+    };
+  }, [id, attempt, launchVideo, setOwnership]);
 
   useEffect(() => {
     if (lastPauseSignal.current !== props.pauseSignal) {
       lastPauseSignal.current = props.pauseSignal;
+      pausedWhileLoadingRef.current = true;
+      startReqRef.current++;
+      setLoading(false);
+      setOwnership(false);
+      setState(previous => previous?.playing ? { ...previous, playing: false } : previous);
       control("pause");
     }
-  }, [props.pauseSignal]);
+  }, [props.pauseSignal, control, setOwnership]);
 
-  const playing = state?.id === id && Boolean(state.playing);
-  const duration = state?.id === id ? state.duration : props.video.duration || 0;
+  const playing = owned && state?.id === id && Boolean(state.playing);
+  const duration = owned && state?.id === id ? state.duration : props.video.duration || 0;
   const volume = state?.volume ?? 1;
   useEffect(() => {
     props.onPlaybackChange?.({ id, title: props.title, artist: props.channelName,
@@ -114,7 +211,7 @@ export function AndroidYouTubePlayer(props: {
           <button type="button" onClick={() => setAttempt(value => value + 1)}>Thử lại</button>
           <button type="button" onClick={() => void backend.openYouTube(props.video.id, props.title, props.channelName).catch(err => props.onNotify(backendMessage(err)))}>Mở trình phát YouTube</button>
         </> : <>
-          <button type="button" aria-label={playing ? "Tạm dừng video" : "Phát video"} onClick={() => control(playing ? "pause" : "play")}>
+          <button type="button" aria-label={playing ? "Tạm dừng video" : "Phát video"} onClick={() => playing ? control("pause") : resumeOrStart(false)}>
             {playing ? <Pause size={24} /> : <Play size={24} />}
           </button>
           <button type="button" onClick={show}><Maximize2 size={20} /> Xem video</button>

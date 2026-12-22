@@ -1214,6 +1214,7 @@ pub async fn start_native_video(
     url: String,
     kind: String,
     live: bool,
+    show: Option<bool>,
 ) -> Result<()> {
     #[cfg(target_os = "android")]
     {
@@ -1228,12 +1229,13 @@ pub async fn start_native_video(
         call(&app, "startVideo", serde_json::json!({
             "id": track.id, "title": track.title, "artist": track.artist,
             "image": track.image, "url": url, "kind": kind, "live": live,
+            "show": show.unwrap_or(true),
         })).await?;
         Ok(())
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (app, track, url, kind, live);
+        let _ = (app, track, url, kind, live, show);
         Err(AppError::MediaUnavailable)
     }
 }

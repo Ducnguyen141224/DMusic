@@ -154,4 +154,13 @@ fn play_events_rank_affinity_and_suppress_early_skips() {
     assert_eq!(ranked[0].0.id, liked_track.id);
     assert!(ranked[0].1 > 0.0);
     assert_eq!(db.top_artists(5).unwrap(), vec!["Alpha".to_string()]);
+
+    db.cache_put_raw("home_rec:v2:20", r#"{"stale":true}"#).unwrap();
+    db.cache_put_raw("charts:vn", r#"{"keep":true}"#).unwrap();
+    db.clear_history().unwrap();
+    assert!(db.history().unwrap().is_empty());
+    assert!(db.ranked_affinity_tracks(20, 10).unwrap().is_empty());
+    assert!(db.early_skipped_ids(50).unwrap().is_empty());
+    assert!(db.cache_get("home_rec:v2:20").unwrap().is_none());
+    assert!(db.cache_get("charts:vn").unwrap().is_some());
 }

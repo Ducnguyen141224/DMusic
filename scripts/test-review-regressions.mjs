@@ -1,0 +1,271 @@
+import assert from "node:assert/strict";
+import { chromium, expect } from "@playwright/test";
+
+const base = process.env.DMUSIC_BASE_URL || "http://127.0.0.1:1420";
+const browser = await chromium.launch({
+  channel: process.env.DMUSIC_BROWSER || "chrome",
+  headless: true,
+  args: ["--autoplay-policy=no-user-gesture-required"],
+});
+
+try {
+  // 1 & 2. Android YouTube race A -> B while A is still loading, AND reopen mini-player A after B takes over
+  {
+    const page = await browser.newPage({
+      viewport: { width: 393, height: 852 },
+      isMobile: true,
+      hasTouch: true,
+      userAgent: "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/133.0.0.0 Mobile Safari/537.36",
+    });
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.addInitScript(() => {
+      window.isTauri = true;
+      localStorage.setItem("dmusic-reduced-effects", "true");
+      const videoA = {
+        id: "aqz-KE-bpKQ",
+        title: "Video A Đang Tải",
+        channelId: "UC0000000000000000000000",
+        channelName: "Kênh A",
+        channelAvatar: "/dmusic-icon.png",
+        channelVerified: false,
+        thumbnail: "/dmusic-icon.png",
+        duration: 120,
+        viewCount: 100,
+        publishedAt: 1,
+        publishedText: "Vừa xong",
+        isLive: false,
+      };
+      const musicB = {
+        id: "audius:musicB01",
+        title: "Nhạc B Chiếm Quyền",
+        artist: "Nghệ sĩ B",
+        image: "/dmusic-icon.png",
+        duration: 180,
+        album: "Test",
+      };
+      const state = window.__ytRace = {
+        calls: [],
+        delayVideoMs: 650,
+        nativeState: {
+          id: "",
+          title: "",
+          artist: "",
+          image: "",
+          source: "music",
+          playing: false,
+          position: 0,
+          duration: 0,
+          sleepRemaining: 0,
+          error: "",
+        },
+      };
+      let cb = 0;
+      window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+      window.__TAURI_INTERNALS__ = {
+        metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+        transformCallback: () => ++cb,
+        async invoke(cmd, args = {}) {
+          state.calls.push({ cmd, args });
+          if (cmd === "plugin:event|listen") return ++cb;
+          if (cmd === "get_library") return { tracks: [musicB], favorites: [], playlists: [] };
+          if (cmd === "get_app_version") return "0.6.0";
+          if (cmd === "get_preferences") return { reduced: true, volume: 1 };
+          if (cmd === "get_pinned_widgets") return { pinned: [], locked: {}, desktopMode: {} };
+          if (cmd === "get_provider_enabled") return true;
+          if (cmd === "check_app_update") return { available: false };
+          if (cmd === "get_home_recommendations") return { greeting: "Test", subtitle: "", shortcuts: [musicB], discover: [musicB], newReleases: [], source: "live" };
+          if (["get_history", "list_subscriptions", "catalog_radio", "youtube_sponsor_segments"].includes(cmd)) return [];
+          if (["youtube_home", "youtube_trending", "youtube_search", "youtube_subscriptions_feed"].includes(cmd)) return { videos: [videoA], channels: [], source: "live" };
+          if (cmd === "youtube_watch") return { ...videoA, description: "Test", chapters: [], recommended: [], source: "live" };
+          if (cmd === "request_video_playback") {
+            if (state.delayVideoMs > 0) {
+              await new Promise((r) => setTimeout(r, state.delayVideoMs));
+            }
+            return { kind: "direct", url: "http://127.0.0.1:51234/video-direct/aqz-KE-bpKQ", subtitles: [] };
+          }
+          if (cmd === "start_native_video") {
+            state.nativeState = {
+              ...state.nativeState,
+              id: args.track.id,
+              title: args.track.title,
+              artist: args.track.artist,
+              source: "youtube-video",
+              playing: true,
+              duration: args.track.duration || 120,
+            };
+            return null;
+          }
+          if (cmd === "start_native_playback") {
+            const first = args.tracks.find((t) => t.id === args.id) || args.tracks[0];
+            state.nativeState = {
+              ...state.nativeState,
+              id: first.id,
+              title: first.title,
+              artist: first.artist,
+              source: "music",
+              playing: true,
+              duration: first.duration || 180,
+            };
+            return null;
+          }
+          if (cmd === "native_player") {
+            const payload = args.payload || {};
+            if (args.action === "pause") state.nativeState.playing = false;
+            if (args.action === "play") state.nativeState.playing = true;
+            if (args.action === "video_control" && payload.id === state.nativeState.id && state.nativeState.source === "youtube-video") {
+              if (payload.command === "play") state.nativeState.playing = true;
+              if (payload.command === "pause") state.nativeState.playing = false;
+            }
+            return { ...state.nativeState };
+          }
+          if (cmd === "get_lyrics") return { syncedLyrics: "", plainLyrics: "", source: null };
+          if (cmd === "google_oauth_status") return { configured: false, connected: false, platform: "android", lastSyncedAt: null };
+          if (cmd === "system_insets") return { top: 0, bottom: 0 };
+          return null;
+        },
+      };
+    });
+
+    await page.goto(base, { waitUntil: "domcontentloaded" });
+    await page.locator(".mobile-nav").getByRole("button", { name: "YouTube", exact: true }).click();
+    await page.getByRole("button", { name: "Xem Video A Đang Tải", exact: true }).first().click();
+    await expect(page.locator(".yt-player-portal-host")).toBeVisible();
+
+    // Immediately switch to Home and play music B while video A's request_video_playback is still pending (650ms)
+    await page.locator(".yt-player-portal-host button[aria-label='Quay lại']").click();
+    await page.locator(".mobile-nav").getByRole("button", { name: "Trang chủ", exact: true }).click();
+    await page.locator("main").getByText("Nhạc B Chiếm Quyền", { exact: true }).first().click();
+    await expect(page.locator("footer.player")).toHaveAttribute("data-playback-source", "music");
+    await expect(page.locator("footer.player .player-track-info strong")).toHaveText("Nhạc B Chiếm Quyền");
+
+    // Wait past video A's delayed resolution and assert A NEVER hijacked ExoPlayer
+    await page.waitForTimeout(950);
+    const startVideoCountBefore = await page.evaluate(
+      () => window.__ytRace.calls.filter((c) => c.cmd === "start_native_video").length,
+    );
+    assert.equal(startVideoCountBefore, 0, "Delayed video A MUST NOT call start_native_video after switching to music B");
+    assert.equal(await page.evaluate(() => window.__ytRace.nativeState.id), "audius:musicB01");
+    assert.equal(await page.evaluate(() => window.__ytRace.nativeState.playing), true);
+
+    // Reverse scenario: now tap Play on old mini-player A after B took over -> A MUST restart via start_native_video (not leave both stopped!)
+    await page.evaluate(() => { window.__ytRace.delayVideoMs = 0; });
+    await page.locator(".yt-player-portal-host.is-minimized button[aria-label='Phát video thu nhỏ']").click();
+    await expect.poll(() =>
+      page.evaluate(() => window.__ytRace.calls.filter((c) => c.cmd === "start_native_video").length),
+    ).toBe(1);
+    const lastStartVideo = await page.evaluate(
+      () => window.__ytRace.calls.filter((c) => c.cmd === "start_native_video").at(-1),
+    );
+    assert.equal(lastStartVideo.args.track.id, "yt:aqz-KE-bpKQ");
+    assert.equal(lastStartVideo.args.show, false);
+    assert.equal(await page.evaluate(() => window.__ytRace.nativeState.playing), true);
+    assert.deepEqual(errors, []);
+    console.log("PASS Android inline YouTube A->B cancel race & reverse mini-player Play after B took over");
+    await page.close();
+  }
+
+  // 3. Discover: single-track album with Auto Radio OFF must NOT auto-start Radio; clearHistory must clear stale Mix recs
+  {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("dialog", (d) => d.accept());
+    await page.addInitScript(() => {
+      window.isTauri = true;
+      localStorage.setItem("dmusic-reduced-effects", "true");
+      localStorage.setItem("dmusic-auto-radio", "false");
+      const oldTrack = {
+        id: "ytm:oldTrack001",
+        title: "Bài Lịch Sử Cũ",
+        artist: "Vũ.",
+        image: "/dmusic-icon.png",
+        duration: 210,
+        album: "Album Đơn",
+      };
+      const freshTrack = {
+        id: "ytm:freshTrk002",
+        title: "Bài Mới Tinh",
+        artist: "Mây",
+        image: "/dmusic-icon.png",
+        duration: 190,
+        album: "Single",
+      };
+      const singleAlbum = {
+        id: "MPREb_single1",
+        title: "Album Một Bài",
+        subtitle: "Vũ.",
+        image: "/dmusic-icon.png",
+      };
+      const state = window.__discReg = {
+        calls: [],
+        historyCleared: false,
+      };
+      let cb = 0;
+      window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+      window.__TAURI_INTERNALS__ = {
+        metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+        transformCallback: () => ++cb,
+        async invoke(cmd, args = {}) {
+          state.calls.push({ cmd, args });
+          if (cmd === "plugin:event|listen") return ++cb;
+          if (cmd === "get_library") return { tracks: [oldTrack, freshTrack], favorites: [], playlists: [] };
+          if (cmd === "get_history") return state.historyCleared ? [] : [oldTrack.id];
+          if (cmd === "clear_history") { state.historyCleared = true; return null; }
+          if (cmd === "get_app_version") return "0.6.0";
+          if (cmd === "get_preferences") return { reduced: true, volume: 1 };
+          if (cmd === "get_pinned_widgets") return { pinned: [], locked: {}, desktopMode: {} };
+          if (cmd === "get_provider_enabled") return true;
+          if (cmd === "check_app_update") return { available: false };
+          if (cmd === "get_home_recommendations") {
+            return state.historyCleared
+              ? { greeting: "Mới", subtitle: "", shortcuts: [], discover: [freshTrack], newReleases: [freshTrack], source: "live" }
+              : { greeting: "Cũ", subtitle: "", shortcuts: [oldTrack], discover: [oldTrack], newReleases: [], source: "cache" };
+          }
+          if (cmd === "search_catalog") {
+            return { tracks: [], entries: args.kind === "albums" ? [singleAlbum] : [], nextCursor: null, source: "live" };
+          }
+          if (cmd === "catalog_charts") {
+            return { tracks: [freshTrack], entries: [], nextCursor: null, source: "live" };
+          }
+          if (cmd === "catalog_detail") {
+            return { entry: singleAlbum, tracks: [oldTrack], source: "live" };
+          }
+          if (cmd === "catalog_radio") return [freshTrack];
+          if (cmd === "request_playback") return { kind: "stream", url: "http://127.0.0.1:65431/stream/oldTrack001" };
+          if (cmd === "get_lyrics") return { syncedLyrics: "", plainLyrics: "", source: null };
+          return null;
+        },
+      };
+    });
+
+    await page.goto(base, { waitUntil: "domcontentloaded" });
+    await page.locator(".main-nav").getByRole("button", { name: "Khám phá", exact: true }).click();
+    await expect(page.getByRole("button", { name: /Mở mix Mix · Cũ/ })).toBeVisible();
+
+    // Open single-track album and click "Phát album" with Auto Radio OFF -> catalog_radio must NOT be called
+    await page.getByRole("button", { name: /Mở album Album Một Bài/ }).click();
+    await expect(page.getByRole("button", { name: /Phát album/ })).toBeVisible();
+    await page.getByRole("button", { name: /Phát album/ }).click();
+    await page.waitForTimeout(300);
+    const radioCalls = await page.evaluate(
+      () => window.__discReg.calls.filter((c) => c.cmd === "catalog_radio").length,
+    );
+    assert.equal(radioCalls, 0, "Single-track album must NOT auto-enable Radio when Auto Radio is OFF");
+
+    // Clear history via Library -> "Lịch sử nghe" -> "Xóa lịch sử", then verify Discover mixes refresh cleanly!
+    await page.getByRole("button", { name: "Xem tất cả playlist", exact: true }).click();
+    await page.getByRole("button", { name: "Lịch sử nghe", exact: true }).click();
+    await expect(page.getByRole("button", { name: "Xóa lịch sử", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Xóa lịch sử", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => window.__discReg.historyCleared)).toBe(true);
+    await page.locator(".main-nav").getByRole("button", { name: "Khám phá", exact: true }).click();
+    await expect(page.getByRole("button", { name: /Mở mix Mix · Mới/ })).toBeVisible();
+    await expect(page.getByRole("button", { name: /Mở mix Mix · Cũ/ })).toHaveCount(0);
+    assert.deepEqual(errors, []);
+    console.log("PASS Discover single-track album respects Auto Radio OFF & clearHistory refreshes mixes");
+    await page.close();
+  }
+} finally {
+  await browser.close();
+}

@@ -531,6 +531,7 @@ export default function App() {
   const [openTrackMenu, setOpenTrackMenu] = useState<string | null>(null);
   const [homeRec, setHomeRec] = useState<HomeRecommendations | null>(null);
   const [homeRecLoading, setHomeRecLoading] = useState(false);
+  const [homeRecResetKey, setHomeRecResetKey] = useState(0);
   const [appVersion, setAppVersion] = useState("0.6.0");
   const [ytMiniActive, setYtMiniActive] = useState(false);
   const [ytWatchOpen, setYtWatchOpen] = useState(false);
@@ -2229,7 +2230,8 @@ export default function App() {
       native &&
         resolvedTrack(track) &&
         (!android || !persistentLocal(track)) &&
-        (options?.radio || (list && list.length === 1)),
+        (options?.radio === true ||
+          (options?.radio !== false && cur.autoRadio && Boolean(list && list.length === 1))),
     );
 
     let nextQueueState: PlaybackQueueState = cur;
@@ -3673,6 +3675,7 @@ export default function App() {
           artists={discoverArtists}
           filter={discoverFilter}
           homeRec={homeRec}
+          homeRecResetKey={homeRecResetKey}
           libraryTracks={libraryTracks}
           history={history}
           favorites={favorites}
@@ -3681,7 +3684,7 @@ export default function App() {
           onOpenSettings={() => navigate("settings")}
           onScrollToTop={scrollToTop}
           onRegisterRefresh={registerDiscoverRefresh}
-          onPlay={(list) => { if (list[0]) choose(list[0], list); }}
+          onPlay={(list) => { if (list[0]) choose(list[0], list, { radio: false }); }}
           onSave={async (name, list) => {
             await changeLibrary(
               { kind: "create", name, tracks: list.map((track) => track.id) },
@@ -3706,7 +3709,7 @@ export default function App() {
         <SoundCloudView
           renderTracks={trackRows}
           onPlayTrack={(track, list) => choose(track, list)}
-          onPlayPlaylist={(list) => list[0] && choose(list[0], list)}
+          onPlayPlaylist={(list) => list[0] && choose(list[0], list, { radio: false })}
           initialPlaylist={pendingScPlaylist}
           onClearInitialPlaylist={() => setPendingScPlaylist(null)}
         />
@@ -4053,7 +4056,11 @@ export default function App() {
                 if (window.confirm("Xóa lịch sử nghe trên thiết bị?"))
                   void backend
                     .clearHistory()
-                    .then(() => setHistory([]))
+                    .then(() => {
+                      setHistory([]);
+                      setHomeRec(null);
+                      setHomeRecResetKey((k) => k + 1);
+                    })
                     .catch((error) => showNotice(backendMessage(error)));
               }}
             >

@@ -720,7 +720,7 @@ export const YouTubeView = memo(function YouTubeView({
     }
     setWatching(video);
     setMinimized(false);
-    setWatchDetail(null);
+    setWatchDetail((prev) => (prev?.id === video.id ? prev : null));
     setDescExpanded(false);
     const req = ++watchReqRef.current;
     if (!native) {
@@ -2075,6 +2075,13 @@ function ShakaVideoPlayer({
   visibleRef.current = visible;
   const playAllowedRef = useRef(true);
   const lastPauseSignalRef = useRef(pauseSignal);
+  const pauseSignalRef = useRef(pauseSignal);
+  pauseSignalRef.current = pauseSignal;
+  const nativeReqRef = useRef(0);
+  const nativeOwnedRef = useRef(false);
+  const nativePausedWhileLoadingRef = useRef(false);
+  const nativePlaybackRef = useRef<VideoPlayback | null>(null);
+  const nativeMountedRef = useRef(true);
   const scrubberRef = useRef<HTMLDivElement>(null);
   const onPauseAudioRef = useRef(onPauseAudio);
   const onNotifyRef = useRef(onNotify);
@@ -2453,6 +2460,12 @@ function ShakaVideoPlayer({
       playAllowedRef.current = false;
       livePausedRef.current = true;
       if (nativeMedia) {
+        nativePausedWhileLoadingRef.current = true;
+        nativeReqRef.current++;
+        nativeOwnedRef.current = false;
+        nativeStartedRef.current = false;
+        setLoading(false);
+        setBuffering(false);
         setPlaying(false);
         void backend.player("video_control", { id: `yt:${video.id}`, command: "pause" }).catch(() => {});
       } else {
@@ -2688,8 +2701,149 @@ function ShakaVideoPlayer({
     return () => window.removeEventListener("keydown", onKey);
   }, [isFullscreen, menuOpen, moreOpen, applyFullscreen, duration]);
 
+  const launchNativeVideo = useCallback(
+    async (opts?: { forceRefresh?: boolean; show?: boolean; allowReuse?: boolean }) => {
+      if (!nativeMedia) return;
+      const targetId = `yt:${video.id}`;
+      const req = ++nativeReqRef.current;
+      const pauseAtStart = pauseSignalRef.current;
+      nativePausedWhileLoadingRef.current = false;
+      playAllowedRef.current = true;
+      livePausedRef.current = false;
+      setError("");
+      setLoading(true);
+      setBuffering(true);
+      const stale = () =>
+        !nativeMountedRef.current ||
+        nativeReqRef.current !== req ||
+        nativePausedWhileLoadingRef.current ||
+        pauseSignalRef.current !== pauseAtStart;
+
+      try {
+        if (opts?.allowReuse) {
+          const existing = await backend.player("state").catch(() => null);
+          if (stale()) return;
+          if (
+            existing &&
+            existing.source === "youtube-video" &&
+            existing.id === targetId &&
+            !existing.error &&
+            (existing.playing || existing.position > 0 || existing.duration > 0 || existing.buffering)
+          ) {
+            nativeStartedRef.current = true;
+            nativeOwnedRef.current = true;
+            const liveState = Boolean(existing.live ?? video.isLive);
+            liveRef.current = liveState;
+            setIsLive(liveState);
+            setPlaying(Boolean(existing.playing));
+            setCurrentTime(existing.position || 0);
+            const knownDur = existing.duration || video.duration || 0;
+            setDuration(knownDur);
+            setBufferedEnd(Math.max(existing.position || 0, existing.buffered ?? 0));
+            setBuffering(Boolean(existing.buffering));
+            if ((existing.videoWidth ?? 0) > 0 && (existing.videoHeight ?? 0) > 0) {
+              setVideoAspect(existing.videoWidth! / existing.videoHeight!);
+              setHasVideoFrame(true);
+            } else if (existing.playing && !existing.buffering && (existing.position || 0) > 0.25) {
+              setHasVideoFrame(true);
+            }
+            youtubeTimeStore.setTime(existing.position || 0, knownDur);
+            setLoading(false);
+            void backend
+              .videoPlayback(video.id, video.isLive)
+              .then((res) => {
+                if (!stale()) {
+                  nativePlaybackRef.current = res;
+                  setPlayback(res);
+                }
+              })
+              .catch(() => {});
+            return;
+          }
+        }
+
+        let res = opts?.forceRefresh ? null : nativePlaybackRef.current;
+        if (!res) {
+          try {
+            res = await backend.videoPlayback(video.id, video.isLive, Boolean(opts?.forceRefresh));
+          } catch (err) {
+            if (!stale() && err === "stream_unavailable" && !opts?.forceRefresh) {
+              await new Promise((r) => setTimeout(r, 400));
+              if (stale()) return;
+              res = await backend.videoPlayback(video.id, video.isLive, true);
+            } else {
+              throw err;
+            }
+          }
+        }
+        if (stale()) return;
+        nativePlaybackRef.current = res;
+        setPlayback(res);
+        onPauseAudioRef.current();
+        await backend.startVideo(
+          {
+            id: targetId,
+            title: titleRef.current,
+            artist: channelNameRef.current,
+            image: video.thumbnail,
+            duration: video.duration || 0,
+            album: "YouTube",
+          },
+          res,
+          video.isLive,
+          opts?.show ?? true,
+        );
+        if (!nativeMountedRef.current || nativeReqRef.current !== req) return;
+        if (nativePausedWhileLoadingRef.current || pauseSignalRef.current !== pauseAtStart) {
+          nativeOwnedRef.current = false;
+          nativeStartedRef.current = false;
+          void backend.player("video_control", { id: targetId, command: "pause" }).catch(() => {});
+          return;
+        }
+        nativeStartedRef.current = true;
+        nativeOwnedRef.current = true;
+        setPlaying(true);
+        setLoading(false);
+        if (mutedRef.current || volumeRef.current !== 1) {
+          void backend
+            .player("video_control", {
+              id: targetId,
+              command: "volume",
+              volume: mutedRef.current ? 0 : volumeRef.current,
+            })
+            .catch(() => {});
+        }
+        if (speedRef.current !== 1) {
+          void backend
+            .player("video_control", {
+              id: targetId,
+              command: "speed",
+              speed: speedRef.current,
+            })
+            .catch(() => {});
+        }
+      } catch (err) {
+        if (!stale()) {
+          if (opts?.forceRefresh) nativePlaybackRef.current = null;
+          setError(
+            err === "stream_unavailable"
+              ? "Chưa lấy được luồng video YouTube. Hãy thử lại hoặc mở trình phát YouTube."
+              : backendMessage(err),
+          );
+          setBuffering(false);
+          setLoading(false);
+        }
+      }
+    },
+    [nativeMedia, video.id, video.isLive, video.thumbnail, video.duration],
+  );
+
   useEffect(() => {
     let active = true;
+    nativeMountedRef.current = true;
+    nativePlaybackRef.current = null;
+    nativeOwnedRef.current = false;
+    nativePausedWhileLoadingRef.current = false;
     playAllowedRef.current = true;
     youtubeTimeStore.setTime(0, video.duration || 0);
     setLoading(true);
@@ -2735,109 +2889,15 @@ function ShakaVideoPlayer({
       .catch(() => {});
 
     if (nativeMedia) {
-      const targetId = `yt:${video.id}`;
-      void (async () => {
-        try {
-          if (nativeRetrySeq === 0) {
-            const existing = await backend.player("state").catch(() => null);
-            if (!active) return;
-            if (
-              existing?.source === "youtube-video" &&
-              existing.id === targetId &&
-              !existing.error &&
-              (existing.playing || existing.position > 0 || existing.duration > 0 || existing.buffering)
-            ) {
-              nativeStartedRef.current = true;
-              const liveState = Boolean(existing.live ?? video.isLive);
-              liveRef.current = liveState;
-              setIsLive(liveState);
-              setPlaying(Boolean(existing.playing));
-              setCurrentTime(existing.position || 0);
-              const knownDur = existing.duration || video.duration || 0;
-              setDuration(knownDur);
-              setBufferedEnd(Math.max(existing.position || 0, existing.buffered ?? 0));
-              setBuffering(Boolean(existing.buffering));
-              if ((existing.videoWidth ?? 0) > 0 && (existing.videoHeight ?? 0) > 0) {
-                setVideoAspect(existing.videoWidth! / existing.videoHeight!);
-                setHasVideoFrame(true);
-              } else if (existing.playing && !existing.buffering && (existing.position || 0) > 0.25) {
-                setHasVideoFrame(true);
-              }
-              youtubeTimeStore.setTime(existing.position || 0, knownDur);
-              setLoading(false);
-              void backend
-                .videoPlayback(video.id, video.isLive)
-                .then((res) => {
-                  if (active) setPlayback(res);
-                })
-                .catch(() => {});
-              return;
-            }
-          }
-
-          onPauseAudioRef.current();
-          let res: VideoPlayback;
-          try {
-            res = await backend.videoPlayback(video.id, video.isLive, nativeRetrySeq > 0);
-          } catch (err) {
-            if (active && err === "stream_unavailable" && nativeRetrySeq === 0) {
-              await new Promise((r) => setTimeout(r, 400));
-              if (!active) return;
-              res = await backend.videoPlayback(video.id, video.isLive, true);
-            } else {
-              throw err;
-            }
-          }
-          if (!active) return;
-          setPlayback(res);
-          await backend.startVideo(
-            {
-              id: targetId,
-              title: titleRef.current,
-              artist: channelNameRef.current,
-              image: video.thumbnail,
-              duration: video.duration || 0,
-              album: "YouTube",
-            },
-            res,
-            video.isLive,
-          );
-          if (!active) return;
-          nativeStartedRef.current = true;
-          setPlaying(true);
-          setLoading(false);
-          if (mutedRef.current || volumeRef.current !== 1) {
-            void backend
-              .player("video_control", {
-                id: targetId,
-                command: "volume",
-                volume: mutedRef.current ? 0 : volumeRef.current,
-              })
-              .catch(() => {});
-          }
-          if (speedRef.current !== 1) {
-            void backend
-              .player("video_control", {
-                id: targetId,
-                command: "speed",
-                speed: speedRef.current,
-              })
-              .catch(() => {});
-          }
-        } catch (err) {
-          if (active) {
-            setError(
-              err === "stream_unavailable"
-                ? "Chưa lấy được luồng video YouTube. Hãy thử lại hoặc mở trình phát YouTube."
-                : backendMessage(err),
-            );
-            setBuffering(false);
-            setLoading(false);
-          }
-        }
-      })();
+      void launchNativeVideo({
+        forceRefresh: nativeRetrySeq > 0,
+        allowReuse: nativeRetrySeq === 0,
+        show: true,
+      });
       return () => {
         active = false;
+        nativeMountedRef.current = false;
+        nativeReqRef.current++;
       };
     }
 
@@ -2856,8 +2916,10 @@ function ShakaVideoPlayer({
 
     return () => {
       active = false;
+      nativeMountedRef.current = false;
+      nativeReqRef.current++;
     };
-  }, [video.id, video.duration, nativeMedia, nativeRetrySeq]);
+  }, [video.id, video.duration, video.isLive, nativeMedia, nativeRetrySeq, launchNativeVideo]);
 
   useEffect(() => {
     if (!nativeMedia) return;
@@ -2869,13 +2931,15 @@ function ShakaVideoPlayer({
       try {
         const s = await backend.player("state");
         if (disposed) return;
-        if (s.source !== "youtube-video") {
-          if (nativeStartedRef.current && s.playing) {
+        if (s.source !== "youtube-video" || s.id !== targetId) {
+          if (nativeOwnedRef.current || nativeStartedRef.current) {
+            nativeOwnedRef.current = false;
             setPlaying(false);
             setBuffering(false);
           }
         } else if (s.id === targetId) {
           nativeStartedRef.current = true;
+          nativeOwnedRef.current = true;
           if (s.error) {
             setError(
               s.error === "stream_unavailable"
@@ -3545,9 +3609,15 @@ function ShakaVideoPlayer({
 
   function togglePlayPause() {
     if (nativeMedia) {
-      const nextPlay = !playing;
+      const nextPlay = !(nativeOwnedRef.current && playing);
       playAllowedRef.current = nextPlay;
       if (liveRef.current) livePausedRef.current = !nextPlay;
+      if (nextPlay && !nativeOwnedRef.current) {
+        onPauseAudioRef.current();
+        void launchNativeVideo({ show: false });
+        setControlsVisible(true);
+        return;
+      }
       if (nextPlay) onPauseAudioRef.current();
       setPlaying(nextPlay);
       void backend
@@ -3664,6 +3734,10 @@ function ShakaVideoPlayer({
       livePausedRef.current = false;
       onPauseAudioRef.current();
       if (nativeMedia) {
+        if (!nativeOwnedRef.current) {
+          void launchNativeVideo({ show: false });
+          return;
+        }
         setPlaying(true);
         void backend.player("video_control", { id: `yt:${video.id}`, command: "play" }).catch(() => {});
       } else {

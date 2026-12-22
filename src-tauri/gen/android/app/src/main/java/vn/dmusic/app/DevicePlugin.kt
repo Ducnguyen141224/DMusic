@@ -227,12 +227,15 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
             targetPlayer.trackSelectionParameters = targetPlayer.trackSelectionParameters.buildUpon()
                 .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
                 .build()
+            targetPlayer.setPlaybackSpeed(1.0f)
             targetPlayer.setMediaItem(item)
             targetPlayer.shuffleModeEnabled = false
             targetPlayer.prepare()
             targetPlayer.play()
             DMusicWidget.updateAll(activity, targetPlayer)
-            (MainActivity.instance ?: (activity as? MainActivity))?.onInlineVideoStarted(id)
+            if (args.optBoolean("show", true)) {
+                (MainActivity.instance ?: (activity as? MainActivity))?.onInlineVideoStarted(id)
+            }
             invoke.resolve()
         }
     }
@@ -298,6 +301,7 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                 PlaybackService.instance?.cycleEnded = false
             }
             player.setMediaItems(items, startIndex, position)
+            player.setPlaybackSpeed(1.0f)
             player.volume = 1.0f
             player.prepare()
             player.playWhenReady = playing
@@ -308,9 +312,10 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun player(invoke: Invoke) {
         val args = invoke.getArgs()
+        val action = args.getString("action")
         val payload = args.optJSONObject("payload") ?: org.json.JSONObject()
         withPlayer(invoke) { player ->
-            when (args.getString("action")) {
+            when (action) {
                 "video_control" -> {
                     val targetPlayer: Player = PlaybackService.instance?.currentPlayer() ?: player
                     // A delayed web callback must never pause a newer music selection.
