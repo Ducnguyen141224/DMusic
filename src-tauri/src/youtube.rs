@@ -20,10 +20,12 @@ use crate::{
     catalog::CacheSource,
     model::{safe_artwork, valid_channel_id, valid_id, AppError, Result, Subscription},
     store::Store,
+    yt_innertube,
     yt_services,
     yt_tv,
 };
 
+pub use crate::yt_innertube::YtCommentPage;
 pub use crate::yt_services::{DeArrowBranding, RydVotes, SponsorSegment};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -2570,7 +2572,12 @@ async fn fetch_channel_live_tab_http(
 }
 
 impl YouTube {
-    pub async fn subscriptions_feed(&self, store: &Store, refresh: bool) -> Result<YtFeedResult> {
+    pub async fn subscriptions_feed(
+        &self,
+        store: &Store,
+        refresh: bool,
+        include_shorts: bool,
+    ) -> Result<YtFeedResult> {
         if yt_tv::is_connected(store) {
             let tv_key = "yt:subs:tv";
             let tv_cache = cached::<YtFeedResult>(store, tv_key)?;
@@ -2605,7 +2612,12 @@ impl YouTube {
         if subs.is_empty() {
             return Ok(YtFeedResult::default());
         }
-        let key = subs_cache_key(&subs);
+        let base_key = subs_cache_key(&subs);
+        let key = if include_shorts {
+            format!("{base_key}:shorts")
+        } else {
+            base_key
+        };
         let cache = cached::<YtFeedResult>(store, &key)?;
         if let Some((mut cached, true)) = cache
             .as_ref()
@@ -2624,39 +2636,58 @@ impl YouTube {
         let rss_sem = Arc::new(Semaphore::new(8));
         let mut rss_set = tokio::task::JoinSet::new();
 
-        for (idx, sub) in sub_list.iter().enumerate() {
+        for sub in &sub_list {
             let client = self.client.clone();
             let http = self.http.clone();
             let permit_sem = rss_sem.clone();
             let ch_id = sub.channel_id.clone();
-            let try_videos_tab_first = idx < 24;
             rss_set.spawn(async move {
                 let Ok(_permit) = permit_sem.acquire_owned().await else {
-                    return (ch_id, None, None);
+                    return (ch_id, None, None, Vec::new());
                 };
-                let videos_tab = if try_videos_tab_first {
-                    fetch_channel_browse_json_http(
+                // Scan VIDEOS_TAB via InnerTube for ALL subscribed channels (up to 120),
+                // falling back to RSS only when a channel fails or returns empty.
+                let videos_tab = fetch_channel_browse_json_http(
+                    &http,
+                    &ch_id,
+                    yt_innertube::VIDEOS_TAB_PARAMS,
+                    Duration::from_secs(6),
+                )
+                .await
+                .ok()
+                .map(|json| parse_channel_browse_tab(&ch_id, &json))
+                .filter(|tab| !tab.videos.is_empty());
+
+                let mut shorts = Vec::new();
+                if include_shorts {
+                    if let Ok(json) = fetch_channel_browse_json_http(
                         &http,
                         &ch_id,
-                        "EgZ2aWRlb3PyBgQKAjoA",
-                        Duration::from_secs(6),
+                        yt_innertube::SHORTS_TAB_PARAMS,
+                        Duration::from_secs(5),
                     )
                     .await
-                    .ok()
-                    .map(|json| parse_channel_browse_tab(&ch_id, &json))
-                    .filter(|tab| !tab.videos.is_empty())
-                } else {
-                    None
-                };
+                    {
+                        let parsed = parse_channel_browse_tab(&ch_id, &json);
+                        let now_ts = current_unix_ts();
+                        for mut v in parsed.videos.into_iter().take(4) {
+                            if v.published_at.is_none() {
+                                v.published_at = Some(now_ts - 7 * 86_400);
+                            }
+                            shorts.push(v);
+                        }
+                    }
+                }
+
                 if videos_tab.is_some() {
-                    return (ch_id, videos_tab, None);
+                    return (ch_id, videos_tab, None, shorts);
                 }
                 let q = client.query().lang(Language::Vi).country(Country::Vn);
                 let rss = tokio::time::timeout(Duration::from_secs(8), q.channel_rss(&ch_id))
                     .await
                     .ok()
                     .and_then(|res| res.ok());
-                (ch_id, None, rss)
+                (ch_id, None, rss, shorts)
             });
         }
 
@@ -2664,9 +2695,17 @@ impl YouTube {
         let mut channel_latest_rss: HashMap<String, i64> = HashMap::new();
         let mut had_success = false;
         while let Some(joined) = rss_set.join_next().await {
-            let Ok((ch_id, videos_tab, rss_opt)) = joined else {
+            let Ok((ch_id, videos_tab, rss_opt, mut shorts)) = joined else {
                 continue;
             };
+            if !shorts.is_empty() {
+                had_success = true;
+                let sub_meta = sub_map.get(&ch_id);
+                let ch_name = sub_meta.map(|s| s.name.clone()).unwrap_or_default();
+                let ch_avatar = sub_meta.map(|s| s.avatar.clone()).unwrap_or_default();
+                backfill_channel_meta(&mut shorts, &ch_id, &ch_name, &ch_avatar, false);
+                rss_items.extend(shorts);
+            }
             if let Some(tab) = videos_tab {
                 had_success = true;
                 let sub_meta = sub_map.get(&ch_id);
@@ -2860,6 +2899,20 @@ impl YouTube {
             return Ok(cached);
         }
 
+        if let Ok(direct) = yt_innertube::search_web(&self.http, &text, kind).await {
+            let has_items = match kind {
+                YtSearchKind::Videos => !direct.videos.is_empty(),
+                YtSearchKind::Channels => !direct.channels.is_empty(),
+            };
+            if has_items {
+                store.cache_put_raw(
+                    &key,
+                    &serde_json::to_string(&direct).map_err(|_| AppError::Storage)?,
+                )?;
+                return Ok(direct);
+            }
+        }
+
         let q = self.client.query().lang(Language::Vi).country(Country::Vn);
         let fetched = match kind {
             YtSearchKind::Videos => self.request(q.search::<VideoItem, _>(&text)).await.map(|r| {
@@ -2939,14 +2992,10 @@ impl YouTube {
             return Ok(cached);
         }
 
-        let videos_fut = tokio::time::timeout(
-            Duration::from_secs(10),
-            q.channel_videos(&channel_id),
-        );
+        let direct_fut = yt_innertube::channel_web(&self.http, &channel_id);
         let live_fut =
             fetch_channel_live_tab_http(&self.http, &channel_id, Duration::from_secs(10));
-        let (videos_res, live_res) = tokio::join!(videos_fut, live_fut);
-        let videos_ch = videos_res.ok().and_then(|r| r.ok());
+        let (direct_res, live_res) = tokio::join!(direct_fut, live_fut);
         let live_failed = match &live_res {
             Ok(_) => false,
             Err(err) => {
@@ -2955,6 +3004,37 @@ impl YouTube {
             }
         };
         let live_tab = live_res.ok();
+        if let Ok(mut direct_page) = direct_res {
+            if !direct_page.videos.is_empty() {
+                let avatar = direct_page.channel.avatar.clone();
+                let verified = direct_page.channel.verified;
+                let mut live_videos = live_tab.map(|t| t.videos).unwrap_or_default();
+                backfill_channel_meta(
+                    &mut live_videos,
+                    &direct_page.channel.id,
+                    &direct_page.channel.name,
+                    &avatar,
+                    verified,
+                );
+                direct_page.videos = merge_videos_and_streams(direct_page.videos, live_videos);
+                direct_page.live_tab_complete = !live_failed;
+                if should_cache_channel(live_failed) {
+                    store.cache_put_raw(
+                        &key,
+                        &serde_json::to_string(&direct_page).map_err(|_| AppError::Storage)?,
+                    )?;
+                }
+                return Ok(direct_page);
+            }
+        }
+
+        let videos_res = tokio::time::timeout(
+            Duration::from_secs(10),
+            q.channel_videos(&channel_id),
+        )
+        .await;
+        let videos_ch = videos_res.ok().and_then(|r| r.ok());
+        let live_tab = None::<ParsedChannelTab>;
 
         let channel_opt = videos_ch
             .as_ref()
@@ -3014,8 +3094,42 @@ impl YouTube {
             return Ok(cached);
         }
 
-        let q = self.client.query().lang(Language::Vi).country(Country::Vn);
-        match self.request(q.video_details(vid)).await {
+        let (direct_watch, rp_watch) = tokio::join!(
+            yt_innertube::watch_web(&self.http, vid),
+            async {
+                let q = self.client.query().lang(Language::Vi).country(Country::Vn);
+                self.request(q.video_details(vid)).await
+            }
+        );
+        if let Ok(mut detail) = direct_watch {
+            if let Ok(rp) = &rp_watch {
+                if detail.channel_avatar.is_empty() {
+                    detail.channel_avatar = best_thumb(&rp.channel.avatar);
+                }
+                if detail.channel_subscribers.is_none() {
+                    detail.channel_subscribers = rp.channel.subscriber_count;
+                }
+                if detail.like_count.is_none() {
+                    detail.like_count = rp.like_count;
+                }
+                if detail.description.is_empty() {
+                    detail.description = rp.description.to_plaintext();
+                }
+                if detail.recommended.is_empty() {
+                    detail.recommended = map_videos(rp.recommended.items.clone())
+                        .into_iter()
+                        .take(18)
+                        .collect();
+                }
+            }
+            store.cache_put_raw(
+                &key,
+                &serde_json::to_string(&detail).map_err(|_| AppError::Storage)?,
+            )?;
+            return Ok(detail);
+        }
+
+        match rp_watch {
             Ok(details) => {
                 let detail = YtWatchDetail {
                     id: details.id,
@@ -3123,6 +3237,19 @@ impl YouTube {
                 Err(err)
             }
         }
+    }
+
+    pub async fn comments(
+        &self,
+        vid: &str,
+        continuation: Option<String>,
+        sort: Option<String>,
+    ) -> Result<YtCommentPage> {
+        let sort_mode = match sort.as_deref() {
+            Some("newest") => "newest",
+            _ => "top",
+        };
+        yt_innertube::comments_web(&self.http, vid, continuation.as_deref(), sort_mode).await
     }
 
     pub async fn sponsor_segments(&self, vid: &str) -> Vec<SponsorSegment> {

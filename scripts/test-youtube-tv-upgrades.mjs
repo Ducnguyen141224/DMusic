@@ -200,7 +200,49 @@ try {
               { start: 100, end: 115, category: "selfpromo", action: "skip", uuid: "seg-uuid-2" },
             ];
           case "request_video_playback":
-            return { kind: "direct", url: "http://127.0.0.1:1/video.mp4", subtitles: [] };
+            return {
+              kind: "direct",
+              url: "http://127.0.0.1:1/video.mp4",
+              subtitles: [],
+              storyboard: {
+                urlTemplate: "https://i.ytimg.com/sb/dQw4w9WgXcQ/storyboard3_L1/M$M.jpg?sigh=abc",
+                width: 160,
+                height: 90,
+                count: 25,
+                cols: 5,
+                rows: 5,
+                intervalMs: 10000,
+              },
+            };
+          case "youtube_search_suggestions":
+            return ["nhạc lofi chill", "tui tên bô live"];
+          case "youtube_comments":
+            return {
+              comments: [
+                {
+                  id: "c1",
+                  author: "@listener",
+                  authorAvatar: "",
+                  text: "Bình luận thử từ InnerTube WEB",
+                  publishedText: "1 giờ trước",
+                  likeText: "15",
+                  replyCount: 2,
+                  isOwner: false,
+                },
+              ],
+              continuation: args.continuation ? null : "CMORE",
+              totalText: "120 bình luận",
+              topToken: "TOP",
+              newestToken: "NEW",
+            };
+          case "yt_tv_like_video":
+          case "yt_tv_subscribe_channel":
+          case "yt_tv_send_live_chat":
+            return null;
+          case "youtube_stream_backend_mode":
+            return "auto";
+          case "youtube_set_stream_backend_mode":
+            return args.mode;
           default:
             return null;
         }
@@ -250,18 +292,38 @@ try {
   await page.locator(".yt-tabs-wrap").getByRole("radio", { name: /Nhạc/i }).click();
   await page.getByText("Mix Nhac TV").waitFor({ timeout: 5000 });
 
-  // Go back to Trang chủ and open watch page
+  // Go back to Trang chủ and test search suggestions dropdown
   await page.locator(".yt-tabs-wrap").getByRole("radio", { name: /Trang chủ/i }).click();
+  const searchInput = page.getByRole("searchbox", { name: "Tìm video hoặc kênh YouTube" });
+  await searchInput.focus();
+  await page.getByRole("option", { name: "nhạc lofi chill" }).waitFor({ timeout: 5000 });
+  await searchInput.blur();
+
+  // Open watch page
   await page.getByText("CLICKBAIT TITLE?!").click();
 
-  // 3. Verify RYD dislike count rendered beside like count
+  // 3. Verify RYD dislike count rendered beside like count + interactive Like TV sync
   await page.getByText("342").waitFor({ timeout: 5000 });
+  await page.getByRole("button", { name: "Thích video", exact: true }).click();
+  const likeCalled = await page.evaluate(() =>
+    window.__DMUSIC_TEST_CALLS.some(
+      (c) => c.cmd === "yt_tv_like_video" && c.args.id === "dQw4w9WgXcQ" && c.args.kind === "like",
+    ),
+  );
+  assert.equal(likeCalled, true, "Clicking Like must call yt_tv_like_video when TV is connected");
 
-  // 4. Verify SponsorBlock color markers + 11 categories in settings + DeArrow toggle
+  // 4. Verify SponsorBlock color markers + 11 categories in settings + DeArrow toggle + stream mode selector
   await page.getByRole("button", { name: /Cài đặt phát/i }).or(page.locator("button[aria-label*='Cài đặt']")).first().click();
   await page.getByText("Tùy chỉnh SponsorBlock (11)").waitFor({ timeout: 5000 });
   await page.getByText("Tùy chỉnh SponsorBlock (11)").click();
   await page.getByText("Đoạn không phải nhạc").waitFor({ timeout: 5000 });
+  await page.getByLabel("Ưu tiên nguồn phát").selectOption("innertube_first");
+  const modeCalled = await page.evaluate(() =>
+    window.__DMUSIC_TEST_CALLS.some(
+      (c) => c.cmd === "youtube_set_stream_backend_mode" && c.args.mode === "innertube_first",
+    ),
+  );
+  assert.equal(modeCalled, true, "Changing stream mode must call youtube_set_stream_backend_mode");
 
   // Check marker elements on seek bar
   const sbMarkerCount = await page.locator(".yt-scrubber-sb").count();
@@ -271,6 +333,10 @@ try {
   const deArrowCheckbox = page.locator("label", { hasText: "DeArrow (tiêu đề sạch)" }).locator("input[type='checkbox']");
   await deArrowCheckbox.check();
   await page.getByText("Clean DeArrow Title").waitFor({ timeout: 5000 });
+
+  // 5. Verify Comments panel (InnerTube WEB) loads cleanly
+  await page.getByRole("button", { name: /Bình luận/i }).click();
+  await page.getByText("Bình luận thử từ InnerTube WEB").waitFor({ timeout: 5000 });
 
   console.log("PASS: test-youtube-tv-upgrades.mjs (hover prefetch, TV OAuth + load more + Music tab, RYD, SponsorBlock 11 categories + markers, DeArrow)");
 } finally {

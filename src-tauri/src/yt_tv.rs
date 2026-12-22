@@ -30,8 +30,6 @@ const ACTIVATE_URL: &str = "https://www.youtube.com/activate";
 const DEVICE_CODE_URL: &str = "https://www.youtube.com/o/oauth2/device/code";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
-const INNERTUBE_BROWSE_URL: &str =
-    "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
 const ACCESS_TOKEN_TTL: Duration = Duration::from_secs(45 * 60);
 const SESSION_SETTING_KEY: &str = "yt_tv_session";
 const ACCOUNT_SETTING_KEY: &str = "yt_tv_account";
@@ -378,11 +376,12 @@ async fn current_access_token(http: &Client, store: &Store) -> Option<String> {
     Some(tok)
 }
 
-async fn tv_browse(http: &Client, token: &str, mut body: Value) -> Result<Value> {
+async fn tv_post(http: &Client, token: &str, endpoint: &str, mut body: Value) -> Result<Value> {
     body["context"] = tv_context();
+    let url = format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false");
     let resp = tokio::time::timeout(
         Duration::from_secs(15),
-        http.post(INNERTUBE_BROWSE_URL)
+        http.post(&url)
             .header("User-Agent", TV_UA)
             .header("Authorization", format!("Bearer {token}"))
             .header("X-YouTube-Client-Name", "7")
@@ -407,6 +406,184 @@ async fn tv_browse(http: &Client, token: &str, mut body: Value) -> Result<Value>
     resp.json::<Value>()
         .await
         .map_err(|_| AppError::ProviderUnavailable)
+}
+
+async fn tv_browse(http: &Client, token: &str, body: Value) -> Result<Value> {
+    tv_post(http, token, "browse", body).await
+}
+
+pub async fn search_suggestions(
+    http: &Client,
+    store: &Store,
+    query: &str,
+) -> Result<Vec<String>> {
+    let trimmed = query.trim();
+    if trimmed.len() > 200 {
+        return Err(AppError::InvalidInput);
+    }
+    let mut url = url::Url::parse("https://suggestqueries-clients6.youtube.com/complete/search")
+        .map_err(|_| AppError::ProviderUnavailable)?;
+    url.query_pairs_mut()
+        .append_pair("client", "youtube-lr")
+        .append_pair("ds", "yt")
+        .append_pair("xhr", "t")
+        .append_pair("hl", "vi")
+        .append_pair("q", trimmed);
+
+    let mut req = http
+        .get(url)
+        .header("User-Agent", TV_UA);
+    if let Some(tok) = current_access_token(http, store).await {
+        req = req.header("Authorization", format!("Bearer {tok}"));
+    }
+    let resp = tokio::time::timeout(Duration::from_secs(6), req.send())
+        .await
+        .map_err(|_| AppError::Timeout)?
+        .map_err(|_| AppError::ProviderUnavailable)?;
+    if !resp.status().is_success() {
+        return Ok(Vec::new());
+    }
+    let body = resp.text().await.unwrap_or_default();
+    Ok(parse_suggest_response(&body))
+}
+
+pub fn parse_suggest_response(body: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(arr) = v.get(1).and_then(Value::as_array) {
+        for item in arr {
+            let text = item
+                .get(0)
+                .or(Some(item))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if !text.is_empty() && seen.insert(text.to_lowercase()) {
+                out.push(text.to_owned());
+            }
+            if out.len() >= 12 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub async fn like_video(
+    http: &Client,
+    store: &Store,
+    video_id: &str,
+    kind: &str,
+) -> Result<()> {
+    if video_id.len() != 11 || !valid_id(video_id, 11) {
+        return Err(AppError::InvalidInput);
+    }
+    let ep = match kind {
+        "like" => "like/like",
+        "dislike" => "like/dislike",
+        "removelike" => "like/removelike",
+        _ => return Err(AppError::InvalidInput),
+    };
+    let token = current_access_token(http, store)
+        .await
+        .ok_or(AppError::AuthRequired)?;
+    tv_post(http, &token, ep, json!({ "target": { "videoId": video_id } })).await?;
+    Ok(())
+}
+
+pub async fn subscribe_channel(
+    http: &Client,
+    store: &Store,
+    channel_id: &str,
+    on: bool,
+) -> Result<()> {
+    if !valid_channel_id(channel_id) {
+        return Err(AppError::InvalidInput);
+    }
+    let token = current_access_token(http, store)
+        .await
+        .ok_or(AppError::AuthRequired)?;
+    let ep = if on {
+        "subscription/subscribe"
+    } else {
+        "subscription/unsubscribe"
+    };
+    tv_post(http, &token, ep, json!({ "channelIds": [channel_id] })).await?;
+    Ok(())
+}
+
+pub fn built_chat_params(channel_id: &str, video_id: &str) -> String {
+    fn field(out: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
+        out.push(tag);
+        let mut n = bytes.len();
+        while n >= 0x80 {
+            out.push((n as u8 & 0x7f) | 0x80);
+            n >>= 7;
+        }
+        out.push(n as u8);
+        out.extend_from_slice(bytes);
+    }
+    let mut ids = Vec::new();
+    field(&mut ids, 0x0a, channel_id.as_bytes());
+    field(&mut ids, 0x12, video_id.as_bytes());
+    let mut inner = Vec::new();
+    field(&mut inner, 0x2a, &ids);
+    let mut buf = Vec::new();
+    field(&mut buf, 0x0a, &inner);
+    buf.extend_from_slice(&[0x10, 0x01, 0x18, 0x04]);
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let first = b64.encode(&buf);
+    let encoded: String = url::form_urlencoded::byte_serialize(first.as_bytes()).collect();
+    b64.encode(encoded)
+}
+
+pub async fn send_live_chat(
+    http: &Client,
+    store: &Store,
+    channel_id: &str,
+    video_id: &str,
+    message: &str,
+) -> Result<()> {
+    let text = message.trim();
+    if text.is_empty()
+        || text.chars().count() > 200
+        || video_id.len() != 11
+        || !valid_id(video_id, 11)
+        || !valid_channel_id(channel_id)
+    {
+        return Err(AppError::InvalidInput);
+    }
+    let token = current_access_token(http, store)
+        .await
+        .ok_or(AppError::AuthRequired)?;
+    let params = built_chat_params(channel_id, video_id);
+    let client_id = format!(
+        "dm{:x}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let resp = tv_post(
+        http,
+        &token,
+        "live_chat/send_message",
+        json!({
+            "params": params,
+            "clientMessageId": client_id,
+            "richMessage": { "textSegments": [{ "text": text }] }
+        }),
+    )
+    .await?;
+    if find_first(&resp, "liveChatRestrictedParticipationRenderer").is_some()
+        || find_first(&resp, "errorMessage").is_some()
+    {
+        return Err(AppError::AuthDenied);
+    }
+    Ok(())
 }
 
 async fn fetch_account_info(http: &Client, token: &str) -> Option<TvAccount> {
@@ -1045,22 +1222,26 @@ fn parse_compact_views(raw: &str) -> Option<u64> {
     if lower.trim().is_empty() {
         return None;
     }
-    let digits: String = lower
-        .chars()
-        .skip_while(|c| !c.is_ascii_digit())
-        .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
-        .collect();
+    let start_idx = lower.find(|c: char| c.is_ascii_digit())?;
+    let after_start = &lower[start_idx..];
+    let num_len = after_start
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | ',')))
+        .unwrap_or(after_start.len());
+    let digits = &after_start[..num_len];
     if digits.is_empty() {
         return None;
     }
-    let mult = if lower.contains("tỷ") || lower.contains(" b ") || lower.ends_with("b") {
-        1_000_000_000.0
-    } else if lower.contains("tr ") || lower.contains("triệu") || lower.contains(" m ") || lower.ends_with("m") {
-        1_000_000.0
-    } else if lower.contains(" n ") || lower.contains("nghìn") || lower.contains(" k ") || lower.ends_with("k") {
-        1_000.0
-    } else {
-        1.0
+    let suffix = after_start[num_len..].trim();
+    let first_tok = suffix
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_alphanumeric());
+    let mult = match first_tok {
+        "tỷ" | "b" | "bn" | "billion" => 1_000_000_000.0,
+        "tr" | "triệu" | "m" | "million" => 1_000_000.0,
+        "n" | "nghìn" | "ngàn" | "k" | "thousand" => 1_000.0,
+        _ => 1.0,
     };
     let normalized = if mult > 1.0 {
         digits.replace(',', ".")
@@ -1194,5 +1375,14 @@ mod tests {
         assert_eq!(vids[1].id, "7u4g483WTzw");
         assert!(vids[1].is_live);
         assert_eq!(cont.as_deref(), Some("NEXT_TOK_123"));
+    }
+
+    #[test]
+    fn parses_suggest_and_builds_live_chat_params() {
+        let raw = r#"["", [["nhạc lofi", 0], ["tin tức", 0], ["nhạc lofi", 0]]]"#;
+        assert_eq!(parse_suggest_response(raw), vec!["nhạc lofi", "tin tức"]);
+        let params = built_chat_params("UC_x5XG1OV2P6uZZ5FSM9Ttw", "dQw4w9WgXcQ");
+        assert!(!params.is_empty());
+        assert!(base64::engine::general_purpose::STANDARD.decode(&params).is_ok());
     }
 }

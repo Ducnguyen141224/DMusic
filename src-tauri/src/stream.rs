@@ -1,7 +1,10 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt::Write as _,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -26,7 +29,43 @@ use crate::jsc;
 use crate::live_hls::LiveHlsTokens;
 use crate::model::{soundcloud_id, valid_id, AppError, Result};
 use crate::soundcloud::SoundCloud;
+use crate::yt_innertube::{self, YtStoryboard};
 use crate::yt_services;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamBackendMode {
+    Auto,
+    YtdlpFirst,
+    InnertubeFirst,
+}
+
+impl StreamBackendMode {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::YtdlpFirst,
+            2 => Self::InnertubeFirst,
+            _ => Self::Auto,
+        }
+    }
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::YtdlpFirst => 1,
+            Self::InnertubeFirst => 2,
+        }
+    }
+}
+
+static STREAM_BACKEND_MODE: AtomicU8 = AtomicU8::new(0);
+
+pub fn current_stream_backend_mode() -> StreamBackendMode {
+    StreamBackendMode::from_u8(STREAM_BACKEND_MODE.load(Ordering::Relaxed))
+}
+
+pub fn set_stream_backend_mode(mode: StreamBackendMode) {
+    STREAM_BACKEND_MODE.store(mode.to_u8(), Ordering::Relaxed);
+}
 
 const STREAM_TTL: Duration = Duration::from_secs(3 * 60 * 60);
 const SC_STREAM_TTL: Duration = Duration::from_secs(45 * 60);
@@ -66,6 +105,8 @@ pub struct VideoPlayback {
     pub subtitles: Vec<VideoSubtitle>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loudness_db: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storyboard: Option<YtStoryboard>,
 }
 
 #[derive(Clone)]
@@ -88,6 +129,7 @@ struct CachedVideo {
     source: VideoSource,
     subtitles: Vec<VideoSubtitle>,
     loudness_db: Option<f64>,
+    storyboard: Option<YtStoryboard>,
     expires_at: Instant,
 }
 
@@ -251,6 +293,7 @@ impl StreamProxy {
             url,
             subtitles: resolved.subtitles,
             loudness_db: resolved.loudness_db,
+            storyboard: resolved.storyboard,
         })
     }
 
@@ -1047,6 +1090,7 @@ async fn resolve_video_via_visionos(
         };
 
         let loudness_db = extract_loudness_db(&json);
+        let storyboard = yt_innertube::extract_storyboard(&json);
         let mut subtitles = Vec::new();
         for (url, lang, label) in parse_visionos_captions(&json) {
             subtitles.push(register_subtitle(state, vid, url, lang, label, headers.clone()).await);
@@ -1065,6 +1109,7 @@ async fn resolve_video_via_visionos(
                     },
                     subtitles,
                     loudness_db,
+                    storyboard,
                     expires_at: Instant::now() + VIDEO_TTL,
                 });
             }
@@ -1086,6 +1131,7 @@ async fn resolve_video_via_visionos(
                         source: VideoSource::Dash { mpd_xml, tracks },
                         subtitles,
                         loudness_db,
+                        storyboard,
                         expires_at: Instant::now() + VIDEO_TTL,
                     });
                 }
@@ -1270,6 +1316,7 @@ async fn resolve_cached_video_from_player(
 ) -> Option<CachedVideo> {
     let http = active_http(state).await;
     let loudness_db = extract_loudness_db(json);
+    let storyboard = yt_innertube::extract_storyboard(json);
     let mut subtitles = Vec::new();
     for (url, lang, label) in parse_visionos_captions(json) {
         subtitles.push(register_subtitle(state, vid, url, lang, label, headers.to_vec()).await);
@@ -1288,6 +1335,7 @@ async fn resolve_cached_video_from_player(
                 },
                 subtitles,
                 loudness_db,
+                storyboard,
                 expires_at: Instant::now() + VIDEO_TTL,
             });
         }
@@ -1309,6 +1357,7 @@ async fn resolve_cached_video_from_player(
                     source: VideoSource::Dash { mpd_xml, tracks },
                     subtitles,
                     loudness_db,
+                    storyboard,
                     expires_at: Instant::now() + VIDEO_TTL,
                 });
             }
@@ -1668,6 +1717,7 @@ async fn resolve_video_via_rustypipe(state: &ProxyState, vid: &str) -> Option<Ca
                 },
                 subtitles,
                 loudness_db: None,
+                storyboard: None,
                 expires_at: Instant::now() + VIDEO_TTL,
             });
         }
@@ -1706,6 +1756,7 @@ async fn resolve_video_via_rustypipe(state: &ProxyState, vid: &str) -> Option<Ca
                     source: VideoSource::Dash { mpd_xml, tracks },
                     subtitles,
                     loudness_db: None,
+                    storyboard: None,
                     expires_at: Instant::now() + VIDEO_TTL,
                 });
             }
@@ -1731,6 +1782,7 @@ async fn resolve_video_via_rustypipe(state: &ProxyState, vid: &str) -> Option<Ca
                 },
                 subtitles,
                 loudness_db: None,
+                storyboard: None,
                 expires_at: Instant::now() + VIDEO_TTL,
             });
         }
@@ -1797,6 +1849,7 @@ async fn resolve_video_via_ytdlp(state: &ProxyState, vid: &str) -> Option<Cached
                 },
                 subtitles,
                 loudness_db: None,
+                storyboard: None,
                 expires_at: Instant::now() + VIDEO_TTL,
             });
         }
@@ -1844,6 +1897,7 @@ async fn resolve_video_via_ytdlp(state: &ProxyState, vid: &str) -> Option<Cached
         },
         subtitles,
         loudness_db: None,
+        storyboard: None,
         expires_at: Instant::now() + VIDEO_TTL,
     })
 }
@@ -1862,7 +1916,35 @@ async fn resolve_video(
         }
     }
 
-    let mut resolved = resolve_video_via_visionos(state, vid, force_refresh).await;
+    let mode = current_stream_backend_mode();
+    let prefer_ytdlp = !cfg!(target_os = "android")
+        && matches!(mode, StreamBackendMode::Auto | StreamBackendMode::YtdlpFirst);
+
+    let mut resolved: Option<CachedVideo> = None;
+    if prefer_ytdlp {
+        #[cfg(not(target_os = "android"))]
+        {
+            resolved = resolve_video_via_ytdlp(state, vid).await;
+            if let Some(ref mut v) = resolved {
+                if v.storyboard.is_none() || v.loudness_db.is_none() {
+                    if let Some((json, _)) =
+                        fetch_innertube_player_client(state, vid, "ANDROID_VR", false, None).await
+                    {
+                        if v.storyboard.is_none() {
+                            v.storyboard = yt_innertube::extract_storyboard(&json);
+                        }
+                        if v.loudness_db.is_none() {
+                            v.loudness_db = extract_loudness_db(&json);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if resolved.is_none() {
+        resolved = resolve_video_via_visionos(state, vid, force_refresh).await;
+    }
     if resolved.is_none() {
         if let Some((json, headers)) =
             fetch_innertube_player_client(state, vid, "ANDROID_VR", force_refresh, None).await
@@ -1881,7 +1963,7 @@ async fn resolve_video(
         resolved = resolve_video_via_tv_jsc(state, vid).await;
     }
     #[cfg(not(target_os = "android"))]
-    if resolved.is_none() {
+    if resolved.is_none() && !prefer_ytdlp {
         resolved = resolve_video_via_ytdlp(state, vid).await;
     }
     if resolved.is_none() {

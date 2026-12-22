@@ -11,6 +11,7 @@ mod stream;
 mod live_hls;
 mod updater;
 mod youtube;
+mod yt_innertube;
 mod yt_services;
 mod yt_tv;
 
@@ -247,8 +248,14 @@ async fn youtube_subscriptions_feed(
     yt: State<'_, YouTube>,
     store: State<'_, Store>,
     refresh: Option<bool>,
+    include_shorts: Option<bool>,
 ) -> Result<YtFeedResult> {
-    yt.subscriptions_feed(&store, refresh.unwrap_or(false)).await
+    yt.subscriptions_feed(
+        &store,
+        refresh.unwrap_or(false),
+        include_shorts.unwrap_or(false),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -384,6 +391,67 @@ async fn yt_tv_sync_channels(
     store: State<'_, Store>,
 ) -> Result<Vec<Subscription>> {
     yt_tv::sync_subscriptions(yt.http_client(), &store).await
+}
+
+#[tauri::command]
+async fn youtube_comments(
+    yt: State<'_, YouTube>,
+    id: String,
+    continuation: Option<String>,
+    sort: Option<String>,
+) -> Result<yt_innertube::YtCommentPage> {
+    yt.comments(&id, continuation, sort).await
+}
+
+#[tauri::command]
+async fn youtube_search_suggestions(
+    yt: State<'_, YouTube>,
+    store: State<'_, Store>,
+    query: String,
+) -> Result<Vec<String>> {
+    yt_tv::search_suggestions(yt.http_client(), &store, &query).await
+}
+
+#[tauri::command]
+async fn yt_tv_like_video(
+    yt: State<'_, YouTube>,
+    store: State<'_, Store>,
+    id: String,
+    kind: String,
+) -> Result<()> {
+    yt_tv::like_video(yt.http_client(), &store, &id, &kind).await
+}
+
+#[tauri::command]
+async fn yt_tv_subscribe_channel(
+    yt: State<'_, YouTube>,
+    store: State<'_, Store>,
+    channel_id: String,
+    on: bool,
+) -> Result<()> {
+    yt_tv::subscribe_channel(yt.http_client(), &store, &channel_id, on).await
+}
+
+#[tauri::command]
+async fn yt_tv_send_live_chat(
+    yt: State<'_, YouTube>,
+    store: State<'_, Store>,
+    channel_id: String,
+    video_id: String,
+    message: String,
+) -> Result<()> {
+    yt_tv::send_live_chat(yt.http_client(), &store, &channel_id, &video_id, &message).await
+}
+
+#[tauri::command]
+fn youtube_stream_backend_mode() -> stream::StreamBackendMode {
+    stream::current_stream_backend_mode()
+}
+
+#[tauri::command]
+fn youtube_set_stream_backend_mode(mode: stream::StreamBackendMode) -> stream::StreamBackendMode {
+    stream::set_stream_backend_mode(mode);
+    stream::current_stream_backend_mode()
 }
 
 #[tauri::command]
@@ -851,6 +919,13 @@ pub fn run() {
             yt_tv_poll_login,
             yt_tv_disconnect,
             yt_tv_sync_channels,
+            youtube_comments,
+            youtube_search_suggestions,
+            yt_tv_like_video,
+            yt_tv_subscribe_channel,
+            yt_tv_send_live_chat,
+            youtube_stream_backend_mode,
+            youtube_set_stream_backend_mode,
             youtube_live_chat,
             list_subscriptions,
             subscribe_channel,

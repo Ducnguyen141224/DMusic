@@ -59,10 +59,12 @@ import {
   type GoogleOAuthStatus,
   type RydVotes,
   type SponsorSegment,
+  type StreamBackendMode,
   type Subscription,
   type VideoPlayback,
   type YtChannel,
   type YtChannelPage,
+  type YtCommentPage,
   type YtFeedResult,
   type YtSearchKind,
   type YtTvDeviceCode,
@@ -389,6 +391,14 @@ export const YouTubeView = memo(function YouTubeView({
   const [musicFeed, setMusicFeed] = useState<YtFeedResult>();
   const [loadingMore, setLoadingMore] = useState(false);
   const [rydVotes, setRydVotes] = useState<RydVotes | null>(null);
+  const [likeState, setLikeState] = useState<"none" | "like" | "dislike">("none");
+  const [includeShorts, setIncludeShorts] = useState(false);
+  const [suggestions, setSuggestions] = useState<string[]>([]);
+  const [suggestOpen, setSuggestOpen] = useState(false);
+  const [commentsPage, setCommentsPage] = useState<YtCommentPage | null>(null);
+  const [commentsSort, setCommentsSort] = useState<"top" | "newest">("top");
+  const [commentsOpen, setCommentsOpen] = useState(false);
+  const [commentsLoading, setCommentsLoading] = useState(false);
   const [deArrowEnabled, setDeArrowEnabled] = useState<boolean>(() =>
     loadDeArrowEnabled(),
   );
@@ -591,7 +601,7 @@ export const YouTubeView = memo(function YouTubeView({
     }
   }, []);
 
-  const loadSubsFeed = useCallback(async (refresh = false) => {
+  const loadSubsFeed = useCallback(async (refresh = false, shorts = includeShorts) => {
     const req = ++feedReqRef.current;
     const liveRequest = ++liveEvidenceRequest.current;
     setLoading(true);
@@ -611,7 +621,7 @@ export const YouTubeView = memo(function YouTubeView({
       return;
     }
     try {
-      const res = await backend.ytSubscriptionsFeed(refresh);
+      const res = await backend.ytSubscriptionsFeed(refresh, shorts);
       if (feedReqRef.current === req) {
         setSubsFeedSnapshot({
           feed: res,
@@ -623,7 +633,7 @@ export const YouTubeView = memo(function YouTubeView({
     } finally {
       if (feedReqRef.current === req) setLoading(false);
     }
-  }, []);
+  }, [includeShorts]);
 
   const runSearch = useCallback(
     async (q: string, kind: YtSearchKind, refresh = false) => {
@@ -779,6 +789,9 @@ export const YouTubeView = memo(function YouTubeView({
             subscribedAt: 0,
           });
       setSubscriptions(next);
+      if (tvStatus?.connected) {
+        void backend.ytTvSubscribeChannel(channel.channelId, !isSub).catch(() => {});
+      }
       onNotify(
         isSub
           ? `Đã hủy đăng ký ${channel.name}`
@@ -895,6 +908,10 @@ export const YouTubeView = memo(function YouTubeView({
     setMinimized(false);
     setWatchDetail((prev) => (prev?.id === video.id ? prev : null));
     setRydVotes(null);
+    setLikeState("none");
+    setCommentsPage(null);
+    setCommentsOpen(false);
+    setCommentsSort("top");
     setDescExpanded(false);
     const req = ++watchReqRef.current;
     if (!native) {
@@ -1317,6 +1334,83 @@ export const YouTubeView = memo(function YouTubeView({
       ) ?? []
     );
   }, [watching, watchDetail, tab, trending, subsFeed]);
+  useEffect(() => {
+    if (!suggestOpen || !native) return;
+    const q = searchInput.trim();
+    if (!q && !tvStatus?.connected) {
+      setSuggestions([]);
+      return;
+    }
+    const t = window.setTimeout(() => {
+      void backend
+        .ytSearchSuggestions(q)
+        .then((items) => setSuggestions(items))
+        .catch(() => {});
+    }, q ? 180 : 0);
+    return () => window.clearTimeout(t);
+  }, [suggestOpen, searchInput, tvStatus?.connected]);
+
+  const loadComments = useCallback(
+    async (videoId: string, sort: "top" | "newest", continuation?: string | null) => {
+      if (!native) {
+        setCommentsPage({
+          comments: [
+            {
+              id: "demo-c1",
+              author: "@demo",
+              authorAvatar: "",
+              text: "Bình luận mẫu từ InnerTube WEB.",
+              publishedText: "1 giờ trước",
+              likeText: "12",
+              replyCount: 1,
+              isOwner: false,
+            },
+          ],
+          continuation: null,
+          totalText: "1 bình luận",
+        });
+        return;
+      }
+      setCommentsLoading(true);
+      try {
+        const res = await backend.ytComments(videoId, continuation, sort);
+        setCommentsPage((prev) =>
+          continuation && prev
+            ? {
+                ...res,
+                comments: [...prev.comments, ...res.comments],
+                totalText: res.totalText || prev.totalText,
+              }
+            : res,
+        );
+      } catch (e) {
+        onNotify(backendMessage(e));
+      } finally {
+        setCommentsLoading(false);
+      }
+    },
+    [onNotify],
+  );
+
+  const handleTvVote = useCallback(
+    async (kind: "like" | "dislike") => {
+      if (!watching) return;
+      if (!tvStatus?.connected) {
+        onNotify("Kết nối YouTube TV để đồng bộ lượt thích lên tài khoản YouTube.");
+        return;
+      }
+      const next = likeState === kind ? "removelike" : kind;
+      setLikeState(next === "removelike" ? "none" : next);
+      try {
+        await backend.ytTvLikeVideo(watching.id, next);
+      } catch (e) {
+        setLikeState(likeState);
+        onNotify(backendMessage(e));
+      }
+    },
+    [watching, tvStatus?.connected, likeState, onNotify],
+  );
+
   const watchLikeLabel = formatCompactCount(watchDetail?.likeCount ?? rydVotes?.likes);
   const watchDislikeLabel = formatCompactCount(
     rydVotes && rydVotes.dislikes > 0 ? rydVotes.dislikes : null,
@@ -1428,23 +1522,28 @@ export const YouTubeView = memo(function YouTubeView({
               </div>
 
               <div className="yt-watch-actions-right">
-                {(likeLabel || watchDislikeLabel) && (
-                  <span className="yt-action-pill yt-votes-pill">
-                    {likeLabel && (
-                      <span className="yt-vote-part">
-                        <ThumbsUp size={15} /> {likeLabel}
-                      </span>
-                    )}
-                    {likeLabel && watchDislikeLabel && (
-                      <span className="yt-vote-divider" aria-hidden="true" />
-                    )}
-                    {watchDislikeLabel && (
-                      <span className="yt-vote-part" title="Ước tính từ Return YouTube Dislike">
-                        <ThumbsDown size={15} /> {watchDislikeLabel}
-                      </span>
-                    )}
-                  </span>
-                )}
+                <span className="yt-action-pill yt-votes-pill">
+                  <button
+                    type="button"
+                    className={`yt-vote-part ${likeState === "like" ? "is-active" : ""}`}
+                    aria-label="Thích video"
+                    aria-pressed={likeState === "like"}
+                    onClick={() => void handleTvVote("like")}
+                  >
+                    <ThumbsUp size={15} /> {likeLabel || "Thích"}
+                  </button>
+                  <span className="yt-vote-divider" aria-hidden="true" />
+                  <button
+                    type="button"
+                    className={`yt-vote-part ${likeState === "dislike" ? "is-active" : ""}`}
+                    aria-label="Không thích video"
+                    aria-pressed={likeState === "dislike"}
+                    title="Ước tính từ Return YouTube Dislike"
+                    onClick={() => void handleTvVote("dislike")}
+                  >
+                    <ThumbsDown size={15} /> {watchDislikeLabel || ""}
+                  </button>
+                </span>
                 {native && (
                   <button
                     type="button"
@@ -1499,11 +1598,114 @@ export const YouTubeView = memo(function YouTubeView({
                 )}
               </div>
             )}
+            {!liveStreamNow && (
+              <section className="yt-comments-box" aria-label="Bình luận video">
+                <div className="yt-comments-head">
+                  <button
+                    type="button"
+                    className="yt-comments-toggle"
+                    aria-expanded={commentsOpen}
+                    onClick={() => {
+                      const next = !commentsOpen;
+                      setCommentsOpen(next);
+                      if (next && !commentsPage) {
+                        void loadComments(watching.id, commentsSort);
+                      }
+                    }}
+                  >
+                    <strong>
+                      Bình luận{commentsPage?.totalText ? ` · ${commentsPage.totalText}` : ""}
+                    </strong>
+                    <ChevronDown
+                      size={16}
+                      style={{ transform: commentsOpen ? "rotate(180deg)" : undefined }}
+                    />
+                  </button>
+                  {commentsOpen && (
+                    <div className="yt-comments-sort">
+                      <button
+                        type="button"
+                        className={commentsSort === "top" ? "is-active" : ""}
+                        onClick={() => {
+                          setCommentsSort("top");
+                          void loadComments(watching.id, "top");
+                        }}
+                      >
+                        Hàng đầu
+                      </button>
+                      <button
+                        type="button"
+                        className={commentsSort === "newest" ? "is-active" : ""}
+                        onClick={() => {
+                          setCommentsSort("newest");
+                          void loadComments(watching.id, "newest");
+                        }}
+                      >
+                        Mới nhất
+                      </button>
+                    </div>
+                  )}
+                </div>
+                {commentsOpen && (
+                  <div className="yt-comments-list">
+                    {commentsLoading && !commentsPage && (
+                      <small className="muted">Đang tải bình luận…</small>
+                    )}
+                    {!commentsLoading && commentsPage && commentsPage.comments.length === 0 && (
+                      <small className="muted">Chưa có bình luận nào.</small>
+                    )}
+                    {commentsPage?.comments.map((c) => (
+                      <article key={c.id} className="yt-comment-item">
+                        {c.authorAvatar ? (
+                          <img src={c.authorAvatar} alt="" referrerPolicy="no-referrer" />
+                        ) : (
+                          <span className="yt-avatar-fallback">
+                            {c.author.replace(/^@/, "").slice(0, 1).toUpperCase()}
+                          </span>
+                        )}
+                        <div className="yt-comment-body">
+                          <div className="yt-comment-meta">
+                            <strong className={c.isOwner ? "is-owner" : ""}>{c.author}</strong>
+                            <small>{c.publishedText}</small>
+                          </div>
+                          <p>{c.text}</p>
+                          {(c.likeText || c.replyCount > 0) && (
+                            <small className="yt-comment-stats">
+                              {c.likeText ? `👍 ${c.likeText}` : ""}
+                              {c.likeText && c.replyCount > 0 ? " · " : ""}
+                              {c.replyCount > 0 ? `${c.replyCount} phản hồi` : ""}
+                            </small>
+                          )}
+                        </div>
+                      </article>
+                    ))}
+                    {commentsPage?.continuation && (
+                      <button
+                        type="button"
+                        className="secondary-action yt-comments-more"
+                        disabled={commentsLoading}
+                        onClick={() =>
+                          void loadComments(watching.id, commentsSort, commentsPage.continuation)
+                        }
+                      >
+                        {commentsLoading ? "Đang tải…" : "Tải thêm bình luận"}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </section>
+            )}
           </div>
 
           <aside className="yt-watch-sidebar" aria-label="Tiếp theo">
             {liveStreamNow && (
-              <YouTubeLiveChat videoId={watching.id} isLive={liveStreamNow} />
+              <YouTubeLiveChat
+                videoId={watching.id}
+                channelId={channelId}
+                isLive={liveStreamNow}
+                canSend={Boolean(tvStatus?.connected)}
+                onNotify={onNotify}
+              />
             )}
             <div className="yt-next-list">
               {upNext.map((item) => (
@@ -1646,6 +1848,7 @@ export const YouTubeView = memo(function YouTubeView({
           className="yt-search-form"
           onSubmit={(e) => {
             e.preventDefault();
+            setSuggestOpen(false);
             setSearchQuery(searchInput.trim());
           }}
         >
@@ -1655,11 +1858,33 @@ export const YouTubeView = memo(function YouTubeView({
             aria-label="Tìm video hoặc kênh YouTube"
             placeholder="Tìm kiếm"
             value={searchInput}
+            onFocus={() => setSuggestOpen(true)}
+            onBlur={() => window.setTimeout(() => setSuggestOpen(false), 160)}
             onChange={(e) => {
               setSearchInput(e.target.value);
+              setSuggestOpen(true);
               if (!e.target.value.trim()) setSearchQuery("");
             }}
           />
+          {suggestOpen && suggestions.length > 0 && (
+            <div className="yt-suggest-menu" role="listbox" aria-label="Gợi ý tìm kiếm">
+              {suggestions.map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  role="option"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    setSearchInput(s);
+                    setSearchQuery(s);
+                    setSuggestOpen(false);
+                  }}
+                >
+                  <Search size={13} /> <span>{s}</span>
+                </button>
+              ))}
+            </div>
+          )}
           {searchInput && (
             <button
               type="button"
@@ -1875,8 +2100,22 @@ export const YouTubeView = memo(function YouTubeView({
             ))}
           </div>
 
-          {selectedChannelId && (
-            <div className="yt-subs-actions">
+          <div className="yt-subs-actions">
+            {!tvStatus?.connected && (
+              <button
+                type="button"
+                className={`yt-sub-pill ${includeShorts ? "is-active" : ""}`}
+                aria-pressed={includeShorts}
+                onClick={() => {
+                  const next = !includeShorts;
+                  setIncludeShorts(next);
+                  void loadSubsFeed(true, next);
+                }}
+              >
+                Shorts
+              </button>
+            )}
+            {selectedChannelId && (
               <button
                 type="button"
                 className="secondary-action"
@@ -1884,8 +2123,8 @@ export const YouTubeView = memo(function YouTubeView({
               >
                 Xem kênh
               </button>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       )}
 
@@ -2513,10 +2752,19 @@ function ShakaVideoPlayer({
   );
   const [sbAskSeg, setSbAskSeg] = useState<SponsorSegment | null>(null);
   const [deArrowOn, setDeArrowOn] = useState<boolean>(() => loadDeArrowEnabled());
+  const [streamMode, setStreamMode] = useState<StreamBackendMode>("auto");
   const [segments, setSegments] = useState<SponsorSegment[]>([]);
   const skippedRef = useRef(new Set<string>());
   const sbModesRef = useRef(sbModes);
   sbModesRef.current = sbModes;
+
+  useEffect(() => {
+    if (!native) return;
+    void backend
+      .ytStreamBackendMode()
+      .then((m) => setStreamMode(m))
+      .catch(() => {});
+  }, []);
 
   const fillScale = useMemo(() => {
     const sw = Math.max(1, stageSize.w);
@@ -4211,14 +4459,40 @@ function ShakaVideoPlayer({
                   else if (e.key === "ArrowRight") seekTo(currentTime + 5);
                 }}
               >
-                {scrubTime !== null && (
-                  <span
-                    className="yt-scrub-tooltip tabular-nums"
-                    style={{ left: `${playedPct}%` }}
-                  >
-                    {formatYtTime(scrubTime)}
-                  </span>
-                )}
+                {scrubTime !== null && (() => {
+                  const sb = !isLive ? playback?.storyboard : null;
+                  let sbStyle: React.CSSProperties | undefined;
+                  if (sb && sb.intervalMs > 0 && sb.cols > 0 && sb.rows > 0) {
+                    const frameIdx = Math.max(
+                      0,
+                      Math.min(sb.count - 1, Math.floor((scrubTime * 1000) / sb.intervalMs)),
+                    );
+                    const perSheet = sb.cols * sb.rows;
+                    const sheetIdx = Math.floor(frameIdx / perSheet);
+                    const inSheet = frameIdx % perSheet;
+                    const col = inSheet % sb.cols;
+                    const row = Math.floor(inSheet / sb.cols);
+                    const url = sb.urlTemplate.replace("$M", String(sheetIdx));
+                    sbStyle = {
+                      width: `${sb.width}px`,
+                      height: `${sb.height}px`,
+                      backgroundImage: `url("${url}")`,
+                      backgroundSize: `${sb.cols * sb.width}px ${sb.rows * sb.height}px`,
+                      backgroundPosition: `-${col * sb.width}px -${row * sb.height}px`,
+                    };
+                  }
+                  return (
+                    <div
+                      className={`yt-scrub-tooltip-wrap ${sbStyle ? "has-storyboard" : ""}`}
+                      style={{ left: `${playedPct}%` }}
+                    >
+                      {sbStyle && <div className="yt-scrub-thumb-img" style={sbStyle} />}
+                      <span className="yt-scrub-tooltip tabular-nums">
+                        {formatYtTime(scrubTime)}
+                      </span>
+                    </div>
+                  );
+                })()}
                 <div className="yt-scrubber-track">
                   <div
                     className="yt-scrubber-buffered"
@@ -4507,6 +4781,24 @@ function ShakaVideoPlayer({
                     }}
                   />
                 </label>
+                {native && !android && (
+                  <label>
+                    <span>Nguồn phát</span>
+                    <select
+                      aria-label="Ưu tiên nguồn phát"
+                      value={streamMode}
+                      onChange={(e) => {
+                        const next = e.target.value as StreamBackendMode;
+                        setStreamMode(next);
+                        void backend.ytSetStreamBackendMode(next).catch(() => {});
+                      }}
+                    >
+                      <option value="auto">Tự động (yt-dlp)</option>
+                      <option value="innertube_first">Nhanh (InnerTube)</option>
+                      <option value="ytdlp_first">Ưu tiên yt-dlp</option>
+                    </select>
+                  </label>
+                )}
                 <label>
                   <span>Âm lượng ổn định</span>
                   <input

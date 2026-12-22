@@ -251,11 +251,43 @@ export type VideoSubtitle = {
   url: string;
 };
 
+export type YtStoryboard = {
+  urlTemplate: string;
+  width: number;
+  height: number;
+  count: number;
+  cols: number;
+  rows: number;
+  intervalMs: number;
+};
+
+export type YtComment = {
+  id: string;
+  author: string;
+  authorAvatar: string;
+  text: string;
+  publishedText: string;
+  likeText: string;
+  replyCount: number;
+  isOwner: boolean;
+};
+
+export type YtCommentPage = {
+  comments: YtComment[];
+  continuation?: string | null;
+  totalText: string;
+  topToken?: string | null;
+  newestToken?: string | null;
+};
+
+export type StreamBackendMode = "auto" | "ytdlp_first" | "innertube_first";
+
 export type VideoPlayback = {
   kind: "hls" | "dash" | "direct";
   url: string;
   subtitles: VideoSubtitle[];
   loudnessDb?: number | null;
+  storyboard?: YtStoryboard | null;
 };
 
 export type YtChatRun =
@@ -425,6 +457,24 @@ export const backend = {
     invoke<YtTvPollResult>("yt_tv_poll_login", { deviceCode }),
   ytTvDisconnect: () => invoke<void>("yt_tv_disconnect"),
   ytTvSyncChannels: () => invoke<Subscription[]>("yt_tv_sync_channels"),
+  ytComments: (id: string, continuation?: string | null, sort: "top" | "newest" = "top") =>
+    invoke<YtCommentPage>("youtube_comments", {
+      id,
+      continuation: continuation ?? null,
+      sort,
+    }),
+  ytSearchSuggestions: (query: string) =>
+    invoke<string[]>("youtube_search_suggestions", { query }),
+  ytTvLikeVideo: (id: string, kind: "like" | "dislike" | "removelike") =>
+    invoke<void>("yt_tv_like_video", { id, kind }),
+  ytTvSubscribeChannel: (channelId: string, on: boolean) =>
+    invoke<void>("yt_tv_subscribe_channel", { channelId, on }),
+  ytTvSendLiveChat: (channelId: string, videoId: string, message: string) =>
+    invoke<void>("yt_tv_send_live_chat", { channelId, videoId, message }),
+  ytStreamBackendMode: () =>
+    invoke<StreamBackendMode>("youtube_stream_backend_mode"),
+  ytSetStreamBackendMode: (mode: StreamBackendMode) =>
+    invoke<StreamBackendMode>("youtube_set_stream_backend_mode", { mode }),
   ytDeArrowBatch: (ids: string[]) =>
     invoke<Record<string, DeArrowBranding>>("youtube_dearrow_batch", { ids }),
   ytRydVotes: (id: string) => invoke<RydVotes | null>("youtube_ryd_votes", { id }),
@@ -461,8 +511,8 @@ export const backend = {
   startVideo: (track: Track, playback: VideoPlayback, live: boolean, show = true) =>
     invoke<void>("start_native_video", { track, url: playback.url, kind: playback.kind, live, show }),
   saveBackup: () => invoke<boolean>("save_library_backup"),
-  ytSubscriptionsFeed: (refresh = false) =>
-    invoke<YtFeedResult>("youtube_subscriptions_feed", { refresh }),
+  ytSubscriptionsFeed: (refresh = false, includeShorts = false) =>
+    invoke<YtFeedResult>("youtube_subscriptions_feed", { refresh, includeShorts }),
   ytSearch: (query: string, kind: YtSearchKind, refresh = false) =>
     invoke<YtFeedResult>("youtube_search", { query, kind, refresh }),
   ytChannel: (idOrUrl: string, refresh = false) =>
