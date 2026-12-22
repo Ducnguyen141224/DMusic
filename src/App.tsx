@@ -612,6 +612,7 @@ export default function App() {
   const recorded30sTrack = useRef<string | null>(null);
   const radioFetchingFor = useRef<string | null>(null);
   const radioModeRef = useRef(false);
+  const autoRadioGenRef = useRef(0);
   const heard = useRef({ last: 0, total: 0 });
   const scroll = useRef<HTMLElement>(null);
   const ytRefreshRef = useRef<(() => Promise<void>) | null>(null);
@@ -1216,6 +1217,8 @@ export default function App() {
       const remaining = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
       setSleepRemainingSec(remaining || null);
       if (remaining === 0) {
+        pendingPlayback.current++;
+        autoRadioGenRef.current++;
         cancelCrossfade();
         audio.current?.pause();
         standbyAudio.current?.pause();
@@ -1627,6 +1630,7 @@ export default function App() {
 
   function toggleAutoRadioMode() {
     const next = !queueStateRef.current.autoRadio;
+    if (!next) autoRadioGenRef.current++;
     commitQueueState({ ...queueStateRef.current, autoRadio: next }, false);
     showNotice(next ? "Đã bật Auto Radio cuối danh sách." : "Đã tắt Auto Radio.");
   }
@@ -2024,8 +2028,12 @@ export default function App() {
       return;
     }
     const requestGeneration = pendingPlayback.current;
+    const autoRadioGen = autoRadioGenRef.current;
     const isStale = () =>
       requestGeneration !== pendingPlayback.current ||
+      autoRadioGen !== autoRadioGenRef.current ||
+      !queueStateRef.current.autoRadio ||
+      queueStateRef.current.repeatMode !== "off" ||
       playbackSourceRef.current === "youtube" ||
       currentTrackIdRef.current !== seed.id;
     void backend
@@ -3105,7 +3113,12 @@ export default function App() {
         const nextSleep = state.sleepRemaining > 0 ? state.sleepRemaining : null;
         setSleepRemainingSec(prev => prev === nextSleep ? prev : nextSleep);
         if (state.sleepRemaining > 0) nativeSleepActive.current = true;
-        else if (nativeSleepActive.current) { nativeSleepActive.current = false; setSleepMinutesState(null); }
+        else if (nativeSleepActive.current) {
+          nativeSleepActive.current = false;
+          pendingPlayback.current++;
+          autoRadioGenRef.current++;
+          setSleepMinutesState(null);
+        }
         if (state.id && !nativeStarting.current) {
           nativeReady.current = state.id;
           const idxInPlay = queueStateRef.current.playQueue.findIndex((t) => t.id === state.id);
@@ -3622,7 +3635,10 @@ export default function App() {
               <GlassSwitch
                 label="Auto Radio cuối danh sách"
                 checked={autoRadio}
-                onChange={(v) => commitQueueState({ ...queueStateRef.current, autoRadio: v }, false)}
+                onChange={(v) => {
+                  if (!v) autoRadioGenRef.current++;
+                  commitQueueState({ ...queueStateRef.current, autoRadio: v }, false);
+                }}
                 color={activeTheme.accent}
                 size="md"
                 theme="dark"

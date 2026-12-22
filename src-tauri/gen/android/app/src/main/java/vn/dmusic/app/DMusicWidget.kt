@@ -251,11 +251,28 @@ class DMusicWidget : AppWidgetProvider() {
             }.getOrDefault(emptyList())
         }
 
+        private fun cacheFileName(url: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(url.toByteArray())
+            return digest.joinToString("") { "%02x".format(it) } + ".img"
+        }
+
         private fun cacheFile(context: Context, url: String): File {
             val dir = File(context.cacheDir, "widget_art").apply { mkdirs() }
-            val digest = MessageDigest.getInstance("SHA-256").digest(url.toByteArray())
-            val hex = digest.joinToString("") { "%02x".format(it) }
-            return File(dir, "$hex.img")
+            return File(dir, cacheFileName(url))
+        }
+
+        private fun protectedCacheNames(context: Context, extraUrls: Collection<String>): Set<String> {
+            val prefs = context.getSharedPreferences("widget", Context.MODE_PRIVATE)
+            val urls = LinkedHashSet<String>()
+            val current = prefs.getString("image", "").orEmpty()
+            if (current.startsWith("https://")) urls.add(current)
+            for (pick in loadPicks(context)) {
+                if (pick.image.startsWith("https://")) urls.add(pick.image)
+            }
+            for (extra in extraUrls) {
+                if (extra.startsWith("https://")) urls.add(extra)
+            }
+            return urls.mapTo(HashSet()) { cacheFileName(it) }
         }
 
         private fun decodeSampled(file: File, maxPx: Int): Bitmap? = runCatching {
@@ -291,6 +308,7 @@ class DMusicWidget : AppWidgetProvider() {
             missing.forEach { inFlight.add(it) }
             artExecutor.execute {
                 var downloadedAny = false
+                val protectedNames = protectedCacheNames(appCtx, urls)
                 for (url in missing) {
                     var ok = false
                     var conn: HttpURLConnection? = null
@@ -310,7 +328,7 @@ class DMusicWidget : AppWidgetProvider() {
                                 if (tmp.renameTo(f)) {
                                     ok = true
                                     downloadedAny = true
-                                    pruneCache(f.parentFile)
+                                    pruneCache(f.parentFile, protectedNames)
                                 } else {
                                     tmp.delete()
                                 }
@@ -330,7 +348,7 @@ class DMusicWidget : AppWidgetProvider() {
             }
         }
 
-        private fun pruneCache(dir: File?) {
+        private fun pruneCache(dir: File?, protectedNames: Set<String> = emptySet()) {
             if (dir == null) return
             val entries = dir.listFiles() ?: return
             val now = System.currentTimeMillis()
@@ -343,6 +361,7 @@ class DMusicWidget : AppWidgetProvider() {
             if (remaining <= MAX_CACHE_FILES && totalBytes <= MAX_CACHE_BYTES) return
             for (file in files.sortedBy { it.lastModified() }) {
                 if (remaining <= MAX_CACHE_FILES && totalBytes <= MAX_CACHE_BYTES) break
+                if (file.name in protectedNames) continue
                 val size = file.length()
                 if (runCatching { file.delete() }.getOrDefault(false)) {
                     remaining--
