@@ -1382,7 +1382,7 @@ fn parse_channel_meta_from_browse(
     let id = meta
         .get("externalId")
         .and_then(serde_json::Value::as_str)
-        .filter(|s| valid_channel_id(s) && s == expected_channel_id)?
+        .filter(|s| valid_channel_id(s) && *s == expected_channel_id)?
         .to_owned();
     let name = meta
         .get("title")
