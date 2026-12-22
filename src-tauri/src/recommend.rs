@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     audius::Audius,
     catalog::{CacheSource, Catalog, Kind},
-    model::{remote_track_id, video_id, Result, Track},
+    model::{remote_track_id, soundcloud_id, video_id, Result, Track},
+    soundcloud::SoundCloud,
     store::Store,
     youtube::YouTube,
 };
@@ -399,6 +400,7 @@ pub fn greeting_for_hour(hour: u8) -> (&'static str, &'static str) {
 pub async fn related_tracks(
     catalog: &Catalog,
     audius: &Audius,
+    soundcloud: &SoundCloud,
     store: &Store,
     seed_id: &str,
     seed_title: Option<&str>,
@@ -427,7 +429,12 @@ pub async fn related_tracks(
 
     let seed_is_vn = is_vietnamese_track(&title, &artist, seed_id);
     let mut pool = Vec::new();
-    if provider_enabled {
+    if let Some(sc_id) = soundcloud_id(seed_id) {
+        if let Ok(related) = soundcloud.related(store, sc_id).await {
+            pool.extend(related);
+        }
+    }
+    if provider_enabled && pool.len() < 8 {
         if let Some(vid) = video_id(seed_id) {
             if let Ok(radio) = catalog.radio(store, vid).await {
                 pool.extend(radio);
@@ -528,6 +535,7 @@ pub async fn related_tracks(
 pub async fn home_recommendations(
     catalog: &Catalog,
     audius: &Audius,
+    soundcloud: &SoundCloud,
     yt: &YouTube,
     store: &Store,
     local_hour: u8,
@@ -606,6 +614,7 @@ pub async fn home_recommendations(
         if let Ok(rel) = related_tracks(
             catalog,
             audius,
+            soundcloud,
             store,
             &seed.id,
             Some(&seed.title),
