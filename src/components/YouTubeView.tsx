@@ -758,7 +758,7 @@ export const YouTubeView = memo(function YouTubeView({
   const refreshActiveView = useCallback(async () => {
     if (watching) {
       if (!native) return;
-      const req = watchReqRef.current;
+      const req = ++watchReqRef.current;
       try {
         const detail = await backend.ytWatch(watching.id, true);
         if (watchReqRef.current === req) setWatchDetail(detail);
@@ -769,7 +769,7 @@ export const YouTubeView = memo(function YouTubeView({
     }
     if (channelPage) {
       if (!native) return;
-      const req = channelReqRef.current;
+      const req = ++channelReqRef.current;
       const liveRequest = ++liveEvidenceRequest.current;
       try {
         const page = await backend.ytChannel(channelPage.channel.id, true);
