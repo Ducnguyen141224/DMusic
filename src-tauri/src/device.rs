@@ -233,6 +233,63 @@ pub async fn set_video_fullscreen(app: AppHandle, enabled: bool) -> Result<()> {
     }
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeVideoSurfacePayload {
+    pub visible: bool,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+    #[serde(default)]
+    pub width: f64,
+    #[serde(default)]
+    pub height: f64,
+    #[serde(default)]
+    pub stage_x: f64,
+    #[serde(default)]
+    pub stage_y: f64,
+    #[serde(default)]
+    pub stage_width: f64,
+    #[serde(default)]
+    pub stage_height: f64,
+    #[serde(default)]
+    pub viewport_width: f64,
+    #[serde(default)]
+    pub viewport_height: f64,
+    #[serde(default)]
+    pub corner_radius: f64,
+    #[serde(default = "default_surface_zoom")]
+    pub zoom_scale: f64,
+    #[serde(default)]
+    pub fill_zoom: bool,
+}
+
+fn default_surface_zoom() -> f64 {
+    1.0
+}
+
+#[tauri::command]
+pub async fn set_video_surface(app: AppHandle, surface: NativeVideoSurfacePayload) -> Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        call(
+            &app,
+            "setVideoSurface",
+            serde_json::to_value(surface).unwrap_or_default(),
+        )
+        .await?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, surface);
+        Ok(())
+    }
+}
+
 #[tauri::command]
 pub fn widget_pinned(app: AppHandle) -> bool {
     #[cfg(desktop)]

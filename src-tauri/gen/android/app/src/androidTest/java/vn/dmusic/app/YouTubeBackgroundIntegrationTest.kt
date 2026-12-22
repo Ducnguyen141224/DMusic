@@ -75,37 +75,47 @@ class YouTubeBackgroundIntegrationTest {
             js(web!!, "document.querySelector('.yt-search-form').requestSubmit()")
             val matchingButton = "[...document.querySelectorAll('.yt-thumb-btn')].find(b=>(b.getAttribute('aria-label')||'').includes(${JSONObject.quote(expectedTitle)}))"
             until("Real YouTube search returned no matching video") { js(web!!, "!!$matchingButton") == "true" }
-            val monitor = instrumentation.addMonitor(NativeVideoActivity::class.java.name, null, false)
             js(web!!, "$matchingButton.click()")
-            val videoActivity = instrumentation.waitForMonitorWithTimeout(monitor, 60000)
-            assertNotNull("Clicking YouTube did not open the native surface", videoActivity)
+            until("YouTube watch page did not render inline stage") {
+                js(web!!, "!!document.querySelector('.yt-watch-page .yt-player-slot') && !!document.querySelector('.yt-player-portal-host .yt-player-stage')") == "true"
+            }
+            until("YouTube inline surface did not activate on MainActivity", 60000) {
+                var active = false
+                instrumentation.runOnMainSync {
+                    active = MainActivity.instance?.inlineSurfaceActive == true &&
+                        MainActivity.instance?.inlinePlayerView?.player != null
+                }
+                active && js(web!!, "document.documentElement.classList.contains('yt-native-hole')") == "true"
+            }
             until("YouTube tab did not start service playback", 90000) {
                 check(PlaybackService.lastError.isEmpty()) { "Native YouTube error: ${PlaybackService.lastError}" }
                 var playing = false
                 instrumentation.runOnMainSync { playing = PlaybackService.instance?.currentPlayer()?.isPlaying == true }
                 playing
             }
-            instrumentation.runOnMainSync { videoActivity!!.finish() }
-            until("Returning from native video lost footer controls") {
-                js(web!!, "document.querySelector('footer.player')?.dataset.playbackSource==='youtube' && !!document.querySelector('.yt-native-player button[aria-label=\"Tạm dừng video\"]')") == "true"
+            until("Inline YouTube Watch overlay and footer controls did not sync") {
+                js(web!!, "document.querySelector('footer.player')?.dataset.playbackSource==='youtube' && !!document.querySelector('.yt-player-stage button[aria-label=\"Tạm dừng\"]')") == "true"
             }
             assertEquals("Android created an extra WebView media player", "0", js(web!!, "document.querySelectorAll('video.yt-video-el').length"))
-            js(web!!, "document.querySelector('.yt-native-player button[aria-label=\"Tạm dừng video\"]').click()")
-            until("YouTube card did not pause the service") {
+            js(web!!, "document.querySelector('.yt-player-stage button[aria-label=\"Tạm dừng\"]').click()")
+            until("Inline YouTube overlay did not pause the service") {
                 var paused = false; instrumentation.runOnMainSync { paused = PlaybackService.instance?.currentPlayer()?.playWhenReady == false }; paused
             }
-            until("YouTube card did not display the paused native state") {
-                js(web!!, "!!document.querySelector('.yt-native-player button[aria-label=\"Phát video\"]')") == "true"
+            until("Inline YouTube overlay did not display the paused native state") {
+                js(web!!, "!!document.querySelector('.yt-player-stage button[aria-label=\"Phát\"]')") == "true"
             }
-            js(web!!, "document.querySelector('.yt-native-player button[aria-label=\"Phát video\"]').click()")
-            until("YouTube card did not resume the service") {
+            js(web!!, "document.querySelector('.yt-player-stage button[aria-label=\"Phát\"]').click()")
+            until("Inline YouTube overlay did not resume the service") {
                 var playing = false; instrumentation.runOnMainSync { playing = PlaybackService.instance?.currentPlayer()?.isPlaying == true }; playing
             }
-            js(web!!, "document.querySelector('.yt-native-player button[aria-label=\"Thu nhỏ và quay lại\"]').click();[...document.querySelectorAll('.main-nav button')].find(b=>b.textContent.trim()==='Trang chủ').click()")
+            js(web!!, "document.querySelector('.yt-player-stage button[aria-label=\"Quay lại\"]').click();[...document.querySelectorAll('.main-nav button')].find(b=>b.textContent.trim()==='Trang chủ').click()")
+            until("Minimized inline miniplayer did not appear") {
+                js(web!!, "!!document.querySelector('.yt-player-portal-host.is-minimized .yt-mini-overlay')") == "true"
+            }
             until("In-app widget differs from the YouTube footer") {
                 js(web!!, "(()=>{const title=document.querySelector('footer.player .player-track-info strong')?.textContent;return !!title&&document.querySelector('.widget-deck-section')?.textContent.includes(title)})()") == "true"
             }
-            android.util.Log.i("DMusicBackgroundTest", "REAL_YOUTUBE_TAB_FOOTER_AND_HOME_WIDGET_OK")
+            android.util.Log.i("DMusicBackgroundTest", "REAL_YOUTUBE_INLINE_SURFACE_FOOTER_AND_WIDGET_OK")
         } finally {
             instrumentation.runOnMainSync { PlaybackService.instance?.currentPlayer()?.pause() }
         }
@@ -128,11 +138,24 @@ class YouTubeBackgroundIntegrationTest {
             val track = JSONObject().put("id", "yt:$videoId").put("title", "YouTube · Android background test")
                 .put("artist", "DMusic test").put("image", "https://i.ytimg.com/vi/$videoId/hqdefault.jpg")
                 .put("duration", 596).put("album", "YouTube")
-            val monitor = instrumentation.addMonitor(NativeVideoActivity::class.java.name, null, false)
+            val surface = JSONObject()
+                .put("visible", true)
+                .put("id", "yt:$videoId")
+                .put("x", 0.0).put("y", 40.0).put("width", 360.0).put("height", 202.0)
+                .put("stageX", 0.0).put("stageY", 40.0).put("stageWidth", 360.0).put("stageHeight", 202.0)
+                .put("viewportWidth", 393.0).put("viewportHeight", 852.0)
+                .put("cornerRadius", 0.0).put("zoomScale", 1.0).put("fillZoom", false)
+            call(web!!, "set_video_surface", JSONObject().put("surface", surface))
             call(web!!, "start_native_video", JSONObject().put("track", track).put("url", playback.getString("url"))
                 .put("kind", playback.getString("kind")).put("live", false))
-            val videoActivity = instrumentation.waitForMonitorWithTimeout(monitor, 15000)
-            assertNotNull("Native video surface did not open", videoActivity)
+            until("MainActivity inline PlayerView did not bind", 15000) {
+                var ready = false
+                instrumentation.runOnMainSync {
+                    ready = MainActivity.instance?.inlineSurfaceActive == true &&
+                        MainActivity.instance?.inlinePlayerView?.player != null
+                }
+                ready
+            }
             val future = MediaController.Builder(context, SessionToken(context, ComponentName(context, PlaybackService::class.java))).buildAsync()
             controller = future.get(15, TimeUnit.SECONDS)
             fun playing() : Boolean {
@@ -156,7 +179,7 @@ class YouTubeBackgroundIntegrationTest {
             var hostView: AppWidgetHostView? = null
             instrumentation.runOnMainSync {
                 hostView = host!!.createView(context, widgetId, manager.getAppWidgetInfo(widgetId))
-                videoActivity!!.addContentView(hostView, ViewGroup.LayoutParams(-1, 560))
+                MainActivity.instance!!.addContentView(hostView, ViewGroup.LayoutParams(-1, 560))
                 host!!.startListening()
                 manager.updateAppWidgetOptions(widgetId, Bundle().apply {
                     putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 340)

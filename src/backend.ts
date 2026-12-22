@@ -45,11 +45,34 @@ export type NativePlayerState = {
   playing: boolean;
   position: number;
   duration: number;
+  buffered?: number;
+  buffering?: boolean;
+  ended?: boolean;
+  speed?: number;
+  videoWidth?: number;
+  videoHeight?: number;
   sleepRemaining: number;
   eqPreset?: EqPresetId;
   cycleEnded?: boolean;
   repeatMode?: string;
   error: string;
+};
+export type NativeVideoSurface = {
+  visible: boolean;
+  id?: string;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  stageX?: number;
+  stageY?: number;
+  stageWidth?: number;
+  stageHeight?: number;
+  viewportWidth?: number;
+  viewportHeight?: number;
+  cornerRadius?: number;
+  zoomScale?: number;
+  fillZoom?: boolean;
 };
 export type CatalogKind = "tracks" | "videos" | "albums" | "artists" | "playlists";
 export type LyricsResult = {
@@ -391,6 +414,7 @@ export const backend = {
     invoke<void>("sync_android_widget_config", { config }),
   systemInsets: () => invoke<{ top: number; bottom: number }>("system_insets"),
   setVideoFullscreen: (enabled: boolean) => invoke<void>("set_video_fullscreen", { enabled }),
+  setVideoSurface: (surface: NativeVideoSurface) => invoke<void>("set_video_surface", { surface }),
   openYouTube: (id: string, title: string, artist: string) => invoke<void>("open_youtube_player", { id, title, artist }),
   player: (action: string, payload?: object) => invoke<NativePlayerState>("native_player", { action, payload }),
   startPlayer: (tracks: Track[], id: string, update = false) => invoke<void>("start_native_playback", { tracks, id, update }),

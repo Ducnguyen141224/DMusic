@@ -139,6 +139,7 @@ import {
   type LyricsResult,
   type Playlist,
   type SoundCloudPlaylist,
+  type YtVideo,
 } from "./backend";
 import {
   HomeWidgetDeck,
@@ -538,6 +539,8 @@ export default function App() {
   const [playbackSource, setPlaybackSource] = useState<"music" | "youtube">("music");
   const [ytPlayback, setYtPlayback] = useState<YouTubePlaybackState | null>(null);
   const [nativeVideoId, setNativeVideoId] = useState("");
+  const [nativeVideoLive, setNativeVideoLive] = useState(false);
+  const [ytOpenWatchRequest, setYtOpenWatchRequest] = useState<{ video: YtVideo; seq: number } | null>(null);
   const ytControls = useRef<YouTubePlaybackControls | null>(null);
   const ytActive = playbackSource === "youtube" && ytPlayback !== null;
   const playbackSourceRef = useRef<"music" | "youtube">(playbackSource);
@@ -1380,6 +1383,13 @@ export default function App() {
       void audioCtxRef.current?.close();
     };
   }, []);
+  useEffect(() => {
+    document.documentElement.classList.toggle("yt-suppress-native-surface", fullPlayer);
+    return () => {
+      document.documentElement.classList.remove("yt-suppress-native-surface");
+    };
+  }, [fullPlayer]);
+
   useEffect(() => {
     if (!fullPlayer) return;
     const previous = document.activeElement as HTMLElement;
@@ -3209,7 +3219,9 @@ export default function App() {
         const state = await backend.player("state");
         if (disposed) return;
         const videoId = state.source === "youtube-video" ? state.id : "";
+        const videoLive = state.source === "youtube-video" ? Boolean(state.live) : false;
         setNativeVideoId(previous => previous === videoId ? previous : videoId);
+        setNativeVideoLive(previous => previous === videoLive ? previous : videoLive);
         const nextSleep = state.sleepRemaining > 0 ? state.sleepRemaining : null;
         setSleepRemainingSec(prev => prev === nextSleep ? prev : nextSleep);
         if (state.sleepRemaining > 0) nativeSleepActive.current = true;
@@ -4625,10 +4637,61 @@ export default function App() {
   const footerTrack = ytActive ? { ...current, id: ytPlayback.id, title: ytPlayback.title, artist: `YouTube · ${ytPlayback.artist}`, image: ytPlayback.image, duration: ytPlayback.duration } : current;
   const footerPlaying = ytActive ? ytPlayback.playing : playing;
   const footerVolume = ytActive ? ytPlayback.volume : volume;
+  const openNativeVideoWatch = useCallback((videoId: string, titleStr: string, artistStr: string, imageStr: string, dur: number, live: boolean) => {
+    const cleanId = videoId.replace(/^ytm?:/, "");
+    if (!cleanId) return;
+    setYtOpenWatchRequest({
+      video: {
+        id: cleanId,
+        title: titleStr || "YouTube",
+        channelId: "",
+        channelName: artistStr || "YouTube",
+        channelAvatar: "",
+        channelVerified: false,
+        thumbnail: imageStr || "",
+        duration: dur || 0,
+        viewCount: null,
+        publishedAt: null,
+        publishedText: "",
+        isLive: live,
+      },
+      seq: Date.now(),
+    });
+    setYtMounted(true);
+    navigate("youtube");
+  }, [navigate]);
+
+  useEffect(() => {
+    if (!android) return;
+    const onShowNative = () => {
+      if (ytControls.current) {
+        ytControls.current.restore();
+      } else if (nativeVideoId === currentTrackIdRef.current) {
+        openNativeVideoWatch(
+          nativeVideoId,
+          current.title,
+          current.artist,
+          current.image || "",
+          current.duration || 0,
+          nativeVideoLive,
+        );
+      }
+    };
+    window.addEventListener("dmusic-show-native-video", onShowNative);
+    return () => window.removeEventListener("dmusic-show-native-video", onShowNative);
+  }, [nativeVideoId, nativeVideoLive, current.title, current.artist, current.image, current.duration, openNativeVideoWatch]);
+
   const openActivePlayer = () => {
     if (ytActive) ytControls.current?.restore();
     else if (android && nativeVideoId === current.id) {
-      void backend.player("video_control", { id: nativeVideoId, command: "show" }).catch(error => showNotice(backendMessage(error)));
+      openNativeVideoWatch(
+        nativeVideoId,
+        current.title,
+        current.artist,
+        current.image || "",
+        current.duration || 0,
+        nativeVideoLive,
+      );
     } else setFullPlayer(true);
   };
   const setActiveVolume = (value: number) => {
@@ -5176,6 +5239,7 @@ export default function App() {
                   onRestoreTab={() => navigate("youtube")}
                   onMiniStateChange={setYtMiniActive}
                   onWatchOpenChange={setYtWatchOpen}
+                  openWatchRequest={ytOpenWatchRequest}
                 />
               </div>
             )}

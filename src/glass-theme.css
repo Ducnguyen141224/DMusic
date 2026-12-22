@@ -2768,6 +2768,75 @@ html.yt-is-fullscreen .yt-watch-sidebar {
   text-overflow: ellipsis;
 }
 
+.yt-native-surface {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  transform-origin: center center;
+}
+.yt-native-poster {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  background: #000;
+  pointer-events: none;
+}
+.yt-player-stage.is-fullscreen .yt-native-poster {
+  object-fit: contain;
+}
+.yt-subtitles-overlay {
+  position: absolute;
+  left: 8%;
+  right: 8%;
+  bottom: 14%;
+  z-index: 5;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  text-align: center;
+}
+.yt-subtitles-line {
+  display: inline-block;
+  max-width: 100%;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: rgba(8, 9, 14, 0.78);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85);
+}
+.yt-player-stage.is-fullscreen .yt-subtitles-line {
+  font-size: 16px;
+  padding: 6px 14px;
+}
+.yt-player-stage.controls-shown .yt-subtitles-overlay {
+  bottom: 68px;
+}
+
+html.yt-native-hole,
+html.yt-native-hole body,
+html.yt-native-hole #root,
+html.yt-native-hole .app-shell,
+html.yt-native-hole .yt-player-slot,
+html.yt-native-hole .yt-player-portal-host,
+html.yt-native-hole .yt-player-portal-host .yt-player-wrap,
+html.yt-native-hole .yt-player-portal-host .yt-player-stage,
+html.yt-native-hole .yt-player-portal-host.is-minimized,
+html.yt-is-fullscreen.yt-native-hole,
+html.yt-is-fullscreen.yt-native-hole body,
+html.yt-is-fullscreen.yt-native-hole .app-shell,
+html.yt-is-fullscreen.yt-native-hole .content-glass,
+html.yt-is-fullscreen.yt-native-hole .main-content,
+html.yt-is-fullscreen.yt-native-hole .yt-player-stage.is-fullscreen {
+  background: transparent !important;
+}
+
 .yt-player-error {
   position: absolute;
   inset: 0;

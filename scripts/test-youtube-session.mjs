@@ -1,19 +1,96 @@
 import { chromium, expect } from "@playwright/test";
 import assert from "node:assert/strict";
-import { readFile, mkdir } from "node:fs/promises";
+import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 
 // Generate our own test pattern + tone when the ignored fixture is absent.
-// Requires ffmpeg on PATH; no third-party media or YouTube account is used.
+// Uses ffmpeg when installed, or falls back to headless Chromium MediaRecorder.
 await mkdir("test-results/youtube-session", { recursive: true });
 const fixturePath = "test-results/youtube-session-fixture.webm";
-let fixture;
-try { fixture = await readFile(fixturePath); }
-catch (error) {
-  if (error.code !== "ENOENT") throw error;
-  execFileSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "90", "-c:v", "libvpx", "-b:v", "120k", "-c:a", "libopus", "-b:a", "24k", "-shortest", fixturePath]);
-  fixture = await readFile(fixturePath);
+async function ensureFixture() {
+  try {
+    return await readFile(fixturePath);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    try {
+      execFileSync("ffmpeg", [
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+        "-t", "90", "-c:v", "libvpx", "-b:v", "120k",
+        "-c:a", "libopus", "-b:a", "24k", "-shortest", fixturePath,
+      ]);
+      return await readFile(fixturePath);
+    } catch (ffErr) {
+      if (ffErr.code !== "ENOENT") throw ffErr;
+      const genBrowser = await chromium.launch({
+        channel: process.env.DMUSIC_BROWSER || "chromium",
+        headless: true,
+        args: ["--autoplay-policy=no-user-gesture-required", "--use-fake-ui-for-media-stream"],
+      });
+      try {
+        const genPage = await genBrowser.newPage();
+        const base64 = await genPage.evaluate(async () => {
+          const canvas = document.createElement("canvas");
+          canvas.width = 320;
+          canvas.height = 180;
+          const ctx = canvas.getContext("2d");
+          let frame = 0;
+          const draw = () => {
+            ctx.fillStyle = frame % 2 === 0 ? "#181a24" : "#25293a";
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.fillStyle = "#ff4769";
+            ctx.fillRect((frame * 8) % 280, 60, 40, 40);
+            frame++;
+          };
+          draw();
+          const timer = setInterval(draw, 100);
+          const videoStream = canvas.captureStream(15);
+          const audioCtx = new AudioContext();
+          const osc = audioCtx.createOscillator();
+          const gain = audioCtx.createGain();
+          gain.gain.value = 0.08;
+          const dest = audioCtx.createMediaStreamDestination();
+          osc.frequency.value = 440;
+          osc.connect(gain);
+          gain.connect(dest);
+          osc.start();
+          const combined = new MediaStream([
+            ...videoStream.getVideoTracks(),
+            ...dest.stream.getAudioTracks(),
+          ]);
+          const chunks = [];
+          const rec = new MediaRecorder(combined, { mimeType: "video/webm" });
+          rec.ondataavailable = (ev) => {
+            if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+          };
+          const stopped = new Promise((resolve) => {
+            rec.onstop = resolve;
+          });
+          rec.start(250);
+          await new Promise((r) => setTimeout(r, 3200));
+          rec.stop();
+          await stopped;
+          clearInterval(timer);
+          osc.stop();
+          await audioCtx.close();
+          const blob = new Blob(chunks, { type: "video/webm" });
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          let bin = "";
+          for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+          return btoa(bin);
+        });
+        const buf = Buffer.from(base64, "base64");
+        await writeFile(fixturePath, buf);
+        return buf;
+      } finally {
+        await genBrowser.close();
+      }
+    }
+  }
 }
+
+const fixture = await ensureFixture();
 const base = process.env.DMUSIC_BASE_URL || "http://127.0.0.1:1420";
 const browser = await chromium.launch({ channel: process.env.DMUSIC_BROWSER || "chromium", headless: true, args: ["--autoplay-policy=no-user-gesture-required"] });
 try {
@@ -33,7 +110,9 @@ try {
       let callbackId = 0;
       const callbacks = new Map();
       window.sessionCommands = [];
-      let nativeState = { id: "", title: "", artist: "", image: "", source: "music", playing: false, position: 0, duration: 0, sleepRemaining: 0, error: "" };
+      window.surfaceUpdates = [];
+      window.fullscreenCalls = [];
+      let nativeState = { id: "", title: "", artist: "", image: "", source: "music", live: false, volume: 1, playing: false, position: 0, duration: 90, buffered: 25, buffering: false, ended: false, speed: 1, videoWidth: 1280, videoHeight: 720, sleepRemaining: 0, error: "" };
       let nativeClock = Date.now();
       window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
       window.__TAURI_INTERNALS__ = {
@@ -43,7 +122,7 @@ try {
           window.sessionCommands.push(command);
           if (command === "plugin:event|listen") return ++callbackId;
           if (command === "get_library") return { tracks: [track], favorites: [], playlists: [] };
-          if (command === "get_app_version") return "0.5.5";
+          if (command === "get_app_version") return "0.6.0";
           if (command === "get_preferences") return { reduced: true, volume: 1 };
           if (command === "get_pinned_widgets") return { pinned: [], locked: {}, desktopMode: {} };
           if (command === "get_provider_enabled") return true;
@@ -58,16 +137,24 @@ try {
           if (command === "get_lyrics") return { syncedLyrics: "", plainLyrics: "", source: null };
           if (command === "google_oauth_status") return { configured: false, connected: false, platform: "desktop", lastSyncedAt: null };
           if (command === "system_insets") return { top: 0, bottom: 0 };
-          if (command === "start_native_video") { nativeState = { ...nativeState, ...args.track, source: "youtube-video", playing: true, position: 0 }; nativeClock = Date.now(); return null; }
+          if (command === "set_video_fullscreen") { window.fullscreenCalls.push(Boolean(args.enabled)); return null; }
+          if (command === "set_video_surface") { window.surfaceUpdates.push(args.surface); return null; }
+          if (command === "start_native_playback") { nativeState = { ...nativeState, id: args.id || track.id, title: track.title, artist: track.artist, source: "music", playing: !args.update, position: args.update ? nativeState.position : 0, duration: 90 }; nativeClock = Date.now(); return null; }
+          if (command === "start_native_video") { nativeState = { ...nativeState, ...args.track, source: "youtube-video", live: Boolean(args.live), playing: true, position: 0, duration: 90, buffering: false, ended: false, videoWidth: 1280, videoHeight: 720 }; nativeClock = Date.now(); return null; }
           if (command === "native_player") {
             const now = Date.now();
             if (nativeState.playing) nativeState.position += (now - nativeClock) / 1000;
             nativeClock = now;
             const payload = args.payload || {};
+            if (args.action === "pause") nativeState.playing = false;
+            if (args.action === "play") nativeState.playing = true;
             if (args.action === "video_control" && payload.id === nativeState.id) {
               if (payload.command === "play") nativeState.playing = true;
               if (payload.command === "pause") nativeState.playing = false;
               if (payload.command === "seek") nativeState.position = payload.position;
+              if (payload.command === "volume") nativeState.volume = payload.volume;
+              if (payload.command === "speed") nativeState.speed = payload.speed;
+              if (payload.command === "live_edge") { nativeState.playing = true; nativeState.position = nativeState.duration; }
             }
             return { ...nativeState };
           }
@@ -87,27 +174,44 @@ try {
     const video = page.locator("video.yt-video-el");
     const footer = page.locator("footer.player");
     if (mobile) {
-      // Contract test for the native controller UI only. Real media, widgets and
-      // Android lifecycle are covered by YouTubeBackgroundIntegrationTest.
-      await expect(page.locator(".yt-native-player")).toBeVisible();
+      // Contract test for unified Android inline Media3 Watch UI & surface hole-punch sync.
+      await expect(page.locator(".yt-watch-page .yt-player-slot")).toBeVisible();
+      await expect(page.locator(".yt-player-portal-host .yt-player-stage .yt-native-surface")).toBeVisible();
       await expect(page.locator("video.yt-video-el")).toHaveCount(0);
+      await expect(page.locator("html")).toHaveClass(/yt-native-hole/);
+      await expect.poll(() => page.evaluate(() => {
+        const last = window.surfaceUpdates[window.surfaceUpdates.length - 1];
+        return Boolean(last && last.visible && last.width > 120 && last.height > 80);
+      })).toBe(true);
       await expect(footer).toHaveAttribute("data-playback-source", "youtube");
       await expect(footer.locator(".player-track-info strong")).toHaveText("Video kiểm tra 1");
-      await expect.poll(() => page.locator(".yt-native-player button[aria-label='Tạm dừng video']").count()).toBe(1);
-      await page.locator(".yt-native-player button[aria-label='Tạm dừng video']").click();
-      await expect(page.locator(".yt-native-player button[aria-label='Phát video']")).toBeVisible();
-      await page.locator(".yt-native-player button[aria-label='Phát video']").click();
-      await expect(page.locator(".yt-native-player button[aria-label='Tạm dừng video']")).toBeVisible();
-      await page.locator(".yt-native-player button[aria-label='Thu nhỏ và quay lại']").click();
+      await expect.poll(() => page.locator(".yt-player-stage button[aria-label='Tạm dừng']").count()).toBe(1);
+      await page.locator(".yt-player-stage button[aria-label='Tạm dừng']").click({ force: true });
+      await expect(page.locator(".yt-player-stage button[aria-label='Phát']")).toBeVisible();
+      await page.locator(".yt-player-stage button[aria-label='Phát']").click({ force: true });
+      await expect(page.locator(".yt-player-stage button[aria-label='Tạm dừng']")).toBeVisible();
+      await page.locator(".yt-player-stage button[aria-label='Toàn màn hình']").click({ force: true });
+      await expect(page.locator("html")).toHaveClass(/yt-is-fullscreen/);
+      await page.locator(".yt-player-stage button[aria-label='Thoát toàn màn hình']").click({ force: true });
+      await expect(page.locator("html")).not.toHaveClass(/yt-is-fullscreen/);
+      await page.locator(".yt-player-stage button[aria-label='Quay lại']").click({ force: true });
+      await expect(page.locator(".yt-player-portal-host")).toHaveClass(/is-minimized/);
+      await expect(page.locator("html")).toHaveClass(/yt-native-hole/);
       const miniBox = await page.locator(".yt-player-portal-host").boundingBox();
-      const nativeBox = await page.locator(".yt-native-player").boundingBox();
-      assert(nativeBox.height <= miniBox.height + 1, "Native controller overflowed its minimized container");
+      const stageBox = await page.locator(".yt-player-stage").boundingBox();
+      assert(stageBox.height <= miniBox.height + 1, "Inline Watch stage overflowed its minimized container");
       await nav.getByRole("button", { name: "Trang chủ", exact: true }).click();
       await expect(page.locator(".widget-deck-section")).toContainText("Video kiểm tra 1");
       await expect(footer.locator(".player-track-info strong")).toHaveText("Video kiểm tra 1");
+      await footer.locator(".player-art").click();
+      await expect(page.locator(".yt-watch-page")).toBeVisible();
       assert.equal(await page.evaluate(() => window.sessionCommands.filter(c => c === "start_native_video").length), 1);
+      await page.locator(".yt-player-stage button[aria-label='Quay lại']").click({ force: true });
+      await page.getByRole("button", { name: "Đóng trình phát thu nhỏ", exact: true }).click({ force: true });
+      await expect.poll(() => page.evaluate(() => window.surfaceUpdates[window.surfaceUpdates.length - 1]?.visible)).toBe(false);
+      await expect(page.locator("html")).not.toHaveClass(/yt-native-hole/);
       assert.deepEqual(errors, []);
-      console.log("PASS Android controller contract: one native session, shared footer and home widget, play/pause without a second WebView video");
+      console.log("PASS Android inline Watch contract: single Media3 surface hole-punch, shared Watch overlay/fullscreen/miniplayer, footer & home widget synced, clean surface teardown");
       await page.close();
       continue;
     }

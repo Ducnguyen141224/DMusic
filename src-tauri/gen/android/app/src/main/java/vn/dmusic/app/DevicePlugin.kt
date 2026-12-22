@@ -69,6 +69,33 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve()
     }
     @Command
+    fun setVideoSurface(invoke: Invoke) {
+        val args = invoke.getArgs()
+        val main = MainActivity.instance ?: (activity as? MainActivity)
+        if (main != null) {
+            main.setInlineVideoSurface(
+                MainActivity.InlineSurfaceSpec(
+                    visible = args.optBoolean("visible", false),
+                    id = args.optString("id", ""),
+                    x = args.optDouble("x", 0.0).toFloat(),
+                    y = args.optDouble("y", 0.0).toFloat(),
+                    width = args.optDouble("width", 0.0).toFloat(),
+                    height = args.optDouble("height", 0.0).toFloat(),
+                    stageX = args.optDouble("stageX", 0.0).toFloat(),
+                    stageY = args.optDouble("stageY", 0.0).toFloat(),
+                    stageWidth = args.optDouble("stageWidth", 0.0).toFloat(),
+                    stageHeight = args.optDouble("stageHeight", 0.0).toFloat(),
+                    viewportWidth = args.optDouble("viewportWidth", 0.0).toFloat(),
+                    viewportHeight = args.optDouble("viewportHeight", 0.0).toFloat(),
+                    cornerRadius = args.optDouble("cornerRadius", 0.0).toFloat(),
+                    zoomScale = args.optDouble("zoomScale", 1.0).toFloat(),
+                    fillZoom = args.optBoolean("fillZoom", false)
+                )
+            )
+        }
+        invoke.resolve()
+    }
+    @Command
     fun pinWidget(invoke: Invoke) {
         val kind = invoke.getArgs().optString("kind", "player")
         val targetClass: Class<*> = when (kind) {
@@ -192,17 +219,20 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
         args.optString("image").takeIf { it.startsWith("https://") }?.let { metadata.setArtworkUri(Uri.parse(it)) }
         val item = MediaItem.Builder().setMediaId(id).setUri(uri).setMimeType(mime)
             .setMediaMetadata(metadata.build()).build()
-        withPlayer(invoke) { player ->
+        withPlayer(invoke) { controller ->
+            val targetPlayer: Player = PlaybackService.instance?.currentPlayer() ?: controller
             PlaybackService.lastError = ""
             PlaybackService.instance?.clearHistoryAndResetCycle(id)
             PlaybackService.instance?.applyRepeatMode("off")
-            player.setMediaItem(item)
-            player.shuffleModeEnabled = false
-            player.prepare()
-            player.play()
-            DMusicWidget.updateAll(activity, player)
-            activity.startActivity(Intent(activity, NativeVideoActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+            targetPlayer.trackSelectionParameters = targetPlayer.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+                .build()
+            targetPlayer.setMediaItem(item)
+            targetPlayer.shuffleModeEnabled = false
+            targetPlayer.prepare()
+            targetPlayer.play()
+            DMusicWidget.updateAll(activity, targetPlayer)
+            (MainActivity.instance ?: (activity as? MainActivity))?.onInlineVideoStarted(id)
             invoke.resolve()
         }
     }
@@ -233,6 +263,7 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                 invoke.resolve()
                 return@withPlayer
             }
+            (MainActivity.instance ?: (activity as? MainActivity))?.clearInlineVideoSurface()
             val position = if (update) player.currentPosition else 0L
             val playing = !update || player.playWhenReady
             val startIndex = items.indexOfFirst { it.mediaId == target }.coerceAtLeast(0)
@@ -281,16 +312,31 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
         withPlayer(invoke) { player ->
             when (args.getString("action")) {
                 "video_control" -> {
+                    val targetPlayer: Player = PlaybackService.instance?.currentPlayer() ?: player
                     // A delayed web callback must never pause a newer music selection.
-                    if (player.currentMediaItem?.mediaId == payload.optString("id") &&
-                        player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true) {
+                    if (targetPlayer.currentMediaItem?.mediaId == payload.optString("id") &&
+                        targetPlayer.mediaMetadata.extras?.getBoolean("youtubeVideo") == true) {
                         when (payload.optString("command")) {
-                            "play" -> { if (player.playbackState == Player.STATE_ENDED) player.seekToDefaultPosition(); player.play() }
-                            "pause" -> player.pause()
-                            "seek" -> player.seekTo((payload.optDouble("position").coerceAtLeast(0.0) * 1000).toLong())
-                            "volume" -> player.volume = payload.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f)
-                            "show" -> activity.startActivity(Intent(activity, NativeVideoActivity::class.java)
-                                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                            "play" -> { if (targetPlayer.playbackState == Player.STATE_ENDED) targetPlayer.seekToDefaultPosition(); targetPlayer.play() }
+                            "pause" -> targetPlayer.pause()
+                            "seek" -> targetPlayer.seekTo((payload.optDouble("position").coerceAtLeast(0.0) * 1000).toLong())
+                            "live_edge" -> { targetPlayer.seekToDefaultPosition(); targetPlayer.play() }
+                            "volume" -> targetPlayer.volume = payload.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f)
+                            "speed" -> targetPlayer.setPlaybackSpeed(payload.optDouble("speed", 1.0).toFloat().coerceIn(0.25f, 4.0f))
+                            "show" -> {
+                                val showId = payload.optString("id")
+                                val main = MainActivity.instance ?: (activity as? MainActivity)
+                                if (main != null) {
+                                    main.dispatchShowNativeVideoToWebView(showId)
+                                    if (main !== activity) {
+                                        activity.startActivity(Intent(activity, MainActivity::class.java)
+                                            .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                                    }
+                                } else {
+                                    activity.startActivity(Intent(activity, MainActivity::class.java)
+                                        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                                }
+                            }
                         }
                     }
                 }
@@ -319,18 +365,26 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                 "sleep" -> PlaybackService.instance?.setSleep(payload.optLong("seconds", 0).coerceIn(0, 86400))
                 "equalizer" -> PlaybackService.instance?.setEqualizer(payload.optDouble("bass"), payload.optDouble("mid"), payload.optDouble("treble"))
             }
+            val statePlayer: Player = PlaybackService.instance?.currentPlayer() ?: player
+            if (action != "state") DMusicWidget.updateAll(activity, statePlayer)
             val eqPreset = activity.getSharedPreferences("widget", android.content.Context.MODE_PRIVATE)
                 .getString("eqPreset", "original") ?: "original"
-            invoke.resolve(JSObject().put("id", player.currentMediaItem?.mediaId ?: "")
-                .put("title", player.mediaMetadata.title?.toString() ?: "")
-                .put("artist", player.mediaMetadata.artist?.toString() ?: "")
-                .put("image", player.mediaMetadata.artworkUri?.toString().orEmpty())
-                .put("source", if (player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true) "youtube-video" else "music")
-                .put("live", player.mediaMetadata.extras?.getBoolean("live") == true)
-                .put("volume", player.volume.toDouble())
-                .put("playing", player.playWhenReady && player.playbackState in intArrayOf(Player.STATE_BUFFERING, Player.STATE_READY))
-                .put("position", player.currentPosition.coerceAtLeast(0) / 1000.0)
-                .put("duration", if (player.duration == C.TIME_UNSET) 0 else player.duration.coerceAtLeast(0) / 1000.0)
+            invoke.resolve(JSObject().put("id", statePlayer.currentMediaItem?.mediaId ?: "")
+                .put("title", statePlayer.mediaMetadata.title?.toString() ?: "")
+                .put("artist", statePlayer.mediaMetadata.artist?.toString() ?: "")
+                .put("image", statePlayer.mediaMetadata.artworkUri?.toString().orEmpty())
+                .put("source", if (statePlayer.mediaMetadata.extras?.getBoolean("youtubeVideo") == true) "youtube-video" else "music")
+                .put("live", (statePlayer.mediaMetadata.extras?.getBoolean("live") == true) || statePlayer.isCurrentMediaItemLive)
+                .put("volume", statePlayer.volume.toDouble())
+                .put("playing", statePlayer.playWhenReady && statePlayer.playbackState in intArrayOf(Player.STATE_BUFFERING, Player.STATE_READY))
+                .put("position", statePlayer.currentPosition.coerceAtLeast(0) / 1000.0)
+                .put("duration", if (statePlayer.duration == C.TIME_UNSET) 0 else statePlayer.duration.coerceAtLeast(0) / 1000.0)
+                .put("buffered", statePlayer.bufferedPosition.coerceAtLeast(0) / 1000.0)
+                .put("buffering", statePlayer.playbackState == Player.STATE_BUFFERING)
+                .put("ended", statePlayer.playbackState == Player.STATE_ENDED)
+                .put("speed", statePlayer.playbackParameters.speed.toDouble())
+                .put("videoWidth", statePlayer.videoSize.width)
+                .put("videoHeight", statePlayer.videoSize.height)
                 .put("sleepRemaining", ((PlaybackService.sleepUntil - SystemClock.elapsedRealtime()).coerceAtLeast(0) / 1000))
                 .put("eqPreset", eqPreset)
                 .put("cycleEnded", PlaybackService.instance?.cycleEnded ?: false)
