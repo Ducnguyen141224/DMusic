@@ -22,10 +22,12 @@ use tokio::{
     sync::Mutex,
 };
 
-use crate::model::{valid_id, AppError, Result};
+use crate::model::{soundcloud_id, valid_id, AppError, Result};
 use crate::live_hls::LiveHlsTokens;
+use crate::soundcloud::SoundCloud;
 
 const STREAM_TTL: Duration = Duration::from_secs(3 * 60 * 60);
+const SC_STREAM_TTL: Duration = Duration::from_secs(45 * 60);
 const VIDEO_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 const VISITOR_DATA_TTL: Duration = Duration::from_secs(30 * 60);
 const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
@@ -121,7 +123,9 @@ struct ProxyState {
     port: u16,
     http: Client,
     yt: RustyPipe,
+    sc: Arc<SoundCloud>,
     cache: Arc<Mutex<HashMap<String, CachedStream>>>,
+    sc_cache: Arc<Mutex<HashMap<String, CachedStream>>>,
     video_cache: Arc<Mutex<HashMap<String, CachedVideo>>>,
     visitor_data: Arc<Mutex<Option<(String, Instant)>>>,
     tokens: Arc<Mutex<TokenVault>>,
@@ -133,7 +137,17 @@ pub struct StreamProxy {
 }
 
 impl StreamProxy {
-    pub fn start(yt: RustyPipe) -> std::io::Result<Self> {
+    #[cfg(target_os = "android")]
+    pub fn owns_video_url(&self, vid: &str, kind: &str, url: &str) -> bool {
+        let path = match kind {
+            "hls" => format!("/video-hls/{vid}/master.m3u8"),
+            "dash" => format!("/video-dash/{vid}.mpd"),
+            "direct" => format!("/video-direct/{vid}"),
+            _ => return false,
+        };
+        url == format!("http://127.0.0.1:{}{path}", self.port)
+    }
+    pub fn start(yt: RustyPipe, sc: Arc<SoundCloud>) -> std::io::Result<Self> {
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         std_listener.set_nonblocking(true)?;
         let port = std_listener.local_addr()?.port();
@@ -148,7 +162,9 @@ impl StreamProxy {
             port,
             http,
             yt,
+            sc,
             cache: Arc::new(Mutex::new(HashMap::new())),
+            sc_cache: Arc::new(Mutex::new(HashMap::new())),
             video_cache: Arc::new(Mutex::new(HashMap::new())),
             visitor_data: Arc::new(Mutex::new(None)),
             tokens: Arc::new(Mutex::new(TokenVault::new())),
@@ -181,6 +197,19 @@ impl StreamProxy {
     #[cfg(target_os = "android")]
     pub fn lazy_audio_url(&self, vid: &str) -> String {
         format!("http://127.0.0.1:{}/stream/{vid}", self.port)
+    }
+
+    pub async fn resolve_soundcloud_hls_url(&self, sc_id: &str) -> Result<String> {
+        resolve_sc_stream(&self.state, sc_id, false).await?;
+        Ok(format!(
+            "http://127.0.0.1:{}/sc-hls/{sc_id}/master.m3u8",
+            self.port
+        ))
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn lazy_soundcloud_url(&self, sc_id: &str) -> String {
+        format!("http://127.0.0.1:{}/sc-hls/{sc_id}/master.m3u8", self.port)
     }
 
     pub async fn resolve_video_playback(&self, vid: &str, live: bool, refresh: bool) -> Result<VideoPlayback> {
@@ -697,8 +726,8 @@ fn build_visionos_dash_mpd(
     );
 
     for (set_id, mime_type, list) in [
-        ("v-mp4", "video/mp4", mp4_videos),
-        ("v-webm", "video/webm", webm_videos),
+        (0, "video/mp4", mp4_videos),
+        (1, "video/webm", webm_videos),
     ] {
         if list.is_empty() {
             continue;
@@ -736,7 +765,7 @@ fn build_visionos_dash_mpd(
 
     let _ = writeln!(
         xml,
-        r#"    <AdaptationSet id="a-0" contentType="audio" mimeType="{a_mime}" subsegmentAlignment="true">"#
+        r#"    <AdaptationSet id="2" contentType="audio" mimeType="{a_mime}" subsegmentAlignment="true">"#
     );
     for a in a_list {
         let codecs = xml_escape(&a.codecs);
@@ -1061,8 +1090,8 @@ fn build_dash_mpd(
         .collect();
 
     for (set_id, mime_type, list, fallback_codec) in [
-        ("v-mp4", "video/mp4", mp4_videos, "avc1.4d401f"),
-        ("v-webm", "video/webm", webm_videos, "vp9"),
+        (0, "video/mp4", mp4_videos, "avc1.4d401f"),
+        (1, "video/webm", webm_videos, "vp9"),
     ] {
         if list.is_empty() {
             continue;
@@ -1132,7 +1161,7 @@ fn build_dash_mpd(
     if !a_list.is_empty() {
         let _ = writeln!(
             xml,
-            r#"    <AdaptationSet id="a-0" contentType="audio" mimeType="{a_mime}" subsegmentAlignment="true">"#
+            r#"    <AdaptationSet id="2" contentType="audio" mimeType="{a_mime}" subsegmentAlignment="true">"#
         );
         for a in a_list {
             let (Some(init), Some(idx)) = (&a.init_range, &a.index_range) else {
@@ -1841,6 +1870,26 @@ async fn rewrite_m3u8(
     out
 }
 
+fn is_allowed_proxy_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if matches!(
+        trimmed,
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
+    ) {
+        return true;
+    }
+    let Some(rest) = trimmed
+        .strip_prefix("http://127.0.0.1")
+        .or_else(|| trimmed.strip_prefix("http://localhost"))
+    else {
+        return false;
+    };
+    rest.is_empty()
+        || rest
+            .strip_prefix(':')
+            .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+}
+
 async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io::Result<()> {
     let mut reader = BufReader::new(&mut socket);
     let mut request_line = String::new();
@@ -1855,6 +1904,7 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
     let path = parts[1].split('?').next().unwrap_or("");
 
     let mut range_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line).await?;
@@ -1862,13 +1912,25 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("range") {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("range") {
                 range_header = Some(v.trim().to_owned());
+            } else if key.eq_ignore_ascii_case("origin") {
+                origin_header = Some(v.trim().to_owned());
             }
         }
     }
 
     let socket = reader.into_inner();
+
+    if origin_header
+        .as_deref()
+        .is_some_and(|origin| !is_allowed_proxy_origin(origin))
+    {
+        return socket
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+    }
 
     if method.eq_ignore_ascii_case("OPTIONS") {
         return write_simple_response(socket, "204 No Content", "Content-Length: 0\r\n").await;
@@ -2181,7 +2243,210 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
         }
     }
 
+    // 8. SoundCloud HLS master playlist: /sc-hls/<sc_id>/master.m3u8
+    if let Some(rest) = path.strip_prefix("/sc-hls/") {
+        if let Some(sc_id) = rest.strip_suffix("/master.m3u8") {
+            let full_id = format!("sc:{sc_id}");
+            if soundcloud_id(&full_id).is_none() {
+                return write_simple_response(socket, "400 Bad Request", "Content-Length: 0\r\n")
+                    .await;
+            }
+            let Ok(entry) = resolve_sc_stream(&state, sc_id, false).await else {
+                return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
+                    .await;
+            };
+            let hdrs = build_header_map(&entry.headers, None);
+            let Ok(mut resp) = state.http.get(&entry.url).headers(hdrs).send().await else {
+                return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
+                    .await;
+            };
+            let mut active_url = entry.url;
+            let mut active_headers = entry.headers;
+            if matches!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::GONE
+            ) {
+                state.sc_cache.lock().await.remove(sc_id);
+                if let Ok(fresh) = resolve_sc_stream(&state, sc_id, true).await {
+                    let retry_hdrs = build_header_map(&fresh.headers, None);
+                    if let Ok(retried) =
+                        state.http.get(&fresh.url).headers(retry_hdrs).send().await
+                    {
+                        resp = retried;
+                        active_url = fresh.url;
+                        active_headers = fresh.headers;
+                    }
+                }
+            }
+            if !resp.status().is_success() {
+                return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
+                    .await;
+            }
+            let Ok(text) = resp.text().await else {
+                return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
+                    .await;
+            };
+            let rewritten =
+                rewrite_sc_m3u8(&text, &active_url, sc_id, &state, &active_headers).await;
+            return write_body_response(
+                socket,
+                "200 OK",
+                "application/vnd.apple.mpegurl",
+                rewritten.as_bytes(),
+                is_head,
+            )
+            .await;
+        }
+    }
+
+    // 9. SoundCloud HLS init/media segment proxy: /sc-seg/<sc_id>/<token>
+    if let Some(rest) = path.strip_prefix("/sc-seg/") {
+        if let Some((sc_id, token)) = rest.split_once('/') {
+            let full_id = format!("sc:{sc_id}");
+            if soundcloud_id(&full_id).is_none() {
+                return write_simple_response(socket, "400 Bad Request", "Content-Length: 0\r\n")
+                    .await;
+            }
+            let Some((target_url, headers)) = state.tokens.lock().await.get(token) else {
+                return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n")
+                    .await;
+            };
+            let hdrs = build_header_map(&headers, range_header.as_deref());
+            let builder = if is_head {
+                state.http.head(&target_url)
+            } else {
+                state.http.get(&target_url)
+            };
+            let Ok(resp) = builder.headers(hdrs).send().await else {
+                return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
+                    .await;
+            };
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            if !is_head
+                && looks_like_m3u8_response(&target_url, ct.as_deref())
+                && resp.status().is_success()
+            {
+                let Ok(text) = resp.text().await else {
+                    return write_simple_response(
+                        socket,
+                        "502 Bad Gateway",
+                        "Content-Length: 0\r\n",
+                    )
+                    .await;
+                };
+                let rewritten =
+                    rewrite_sc_m3u8(&text, &target_url, sc_id, &state, &headers).await;
+                return write_body_response(
+                    socket,
+                    "200 OK",
+                    "application/vnd.apple.mpegurl",
+                    rewritten.as_bytes(),
+                    false,
+                )
+                .await;
+            }
+            let url_path = target_url.split('?').next().unwrap_or("");
+            let fallback = if url_path.ends_with(".mp3") {
+                "audio/mpeg"
+            } else if url_path.ends_with(".ts") {
+                "video/mp2t"
+            } else {
+                "audio/mp4"
+            };
+            return stream_reqwest_response(socket, resp, fallback, is_head).await;
+        }
+    }
+
     write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n").await
+}
+
+async fn resolve_sc_stream(
+    state: &ProxyState,
+    sc_id: &str,
+    force_refresh: bool,
+) -> Result<CachedStream> {
+    let full_id = format!("sc:{sc_id}");
+    if soundcloud_id(&full_id).is_none() {
+        return Err(AppError::InvalidInput);
+    }
+    if !force_refresh {
+        if let Some(entry) = state.sc_cache.lock().await.get(sc_id).cloned() {
+            if entry.expires_at > Instant::now() {
+                return Ok(entry);
+            }
+        }
+    }
+    let (url, headers) = state.sc.resolve_hls_url(sc_id).await?;
+    let cached = CachedStream {
+        url,
+        headers,
+        mime_type: "application/vnd.apple.mpegurl".to_owned(),
+        expires_at: Instant::now() + SC_STREAM_TTL,
+    };
+    let mut cache = state.sc_cache.lock().await;
+    cache.retain(|_, v| v.expires_at > Instant::now());
+    cache.insert(sc_id.to_owned(), cached.clone());
+    Ok(cached)
+}
+
+async fn rewrite_sc_m3u8(
+    raw: &str,
+    base_url: &str,
+    sc_id: &str,
+    state: &ProxyState,
+    headers: &[(String, String)],
+) -> String {
+    let base = url::Url::parse(base_url).ok();
+    let resolve = |raw_ref: &str| -> String {
+        if raw_ref.starts_with("http://") || raw_ref.starts_with("https://") {
+            raw_ref.to_owned()
+        } else if let Some(b) = &base {
+            b.join(raw_ref)
+                .map(|u| u.to_string())
+                .unwrap_or_else(|_| raw_ref.to_owned())
+        } else {
+            raw_ref.to_owned()
+        }
+    };
+
+    let mut out = String::with_capacity(raw.len());
+    let mut vault = state.tokens.lock().await;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            out.push('\n');
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if let Some(start) = trimmed.find("URI=\"") {
+                let prefix = &trimmed[..start + 5];
+                let rest = &trimmed[start + 5..];
+                if let Some(end) = rest.find('"') {
+                    let uri = &rest[..end];
+                    let suffix = &rest[end..];
+                    let abs = resolve(uri);
+                    let token = vault.insert(abs, headers.to_vec());
+                    let _ = writeln!(
+                        out,
+                        "{prefix}http://127.0.0.1:{}/sc-seg/{sc_id}/{token}{suffix}",
+                        state.port
+                    );
+                    continue;
+                }
+            }
+            out.push_str(trimmed);
+            out.push('\n');
+        } else {
+            let abs = resolve(trimmed);
+            let token = vault.insert(abs, headers.to_vec());
+            let _ = writeln!(out, "http://127.0.0.1:{}/sc-seg/{sc_id}/{token}", state.port);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2458,5 +2723,17 @@ https://example.com/v450_aaclc.m3u8
             "streamingData": { "adaptiveFormats": [] }
         });
         assert_eq!(extract_loudness_db(&json), None);
+    }
+
+    #[test]
+    fn allows_only_local_and_tauri_proxy_origins() {
+        assert!(is_allowed_proxy_origin("tauri://localhost"));
+        assert!(is_allowed_proxy_origin("http://tauri.localhost"));
+        assert!(is_allowed_proxy_origin("https://tauri.localhost"));
+        assert!(is_allowed_proxy_origin("http://127.0.0.1:1420"));
+        assert!(is_allowed_proxy_origin("http://localhost:1420"));
+        assert!(!is_allowed_proxy_origin("https://evil.example"));
+        assert!(!is_allowed_proxy_origin("http://127.0.0.1.evil.example"));
+        assert!(!is_allowed_proxy_origin("http://localhost:abc"));
     }
 }

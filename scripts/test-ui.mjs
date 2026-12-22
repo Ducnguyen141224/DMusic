@@ -187,6 +187,20 @@ try {
   await expect(page.getByRole("button", { name: "Nhập CSV" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Thêm kênh" })).toHaveCount(0);
 
+  // SoundCloud nav sits right below YouTube, dedicated page renders, and global search resolves pasted SoundCloud URLs
+  const navLabels = await page.locator(".main-nav button").allInnerTexts();
+  const ytIdx = navLabels.findIndex((t) => t.includes("YouTube"));
+  const scIdx = navLabels.findIndex((t) => t.includes("SoundCloud"));
+  assert.ok(ytIdx >= 0 && scIdx === ytIdx + 1, `Expected SoundCloud right below YouTube, got: ${JSON.stringify(navLabels)}`);
+  await page.locator(".main-nav").getByRole("button", { name: /SoundCloud/ }).click();
+  await expect(page.getByRole("heading", { name: "SoundCloud", exact: true })).toBeVisible();
+  await expect(page.getByRole("textbox", { name: "Tìm nhạc hoặc dán link SoundCloud" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Remix Việt", exact: true })).toBeVisible();
+  await page.getByRole("textbox", { name: "Tìm bài hát, nghệ sĩ" }).fill("https://soundcloud.com/sontungmtp/lac-troi-remix");
+  await expect(page.getByRole("heading", { name: "Mở liên kết SoundCloud", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Phát ngay/ })).toBeVisible();
+  await page.getByRole("textbox", { name: "Tìm bài hát, nghệ sĩ" }).fill("");
+
   // Favorites persistence
   await page.getByRole("button", { name: "DMusic — Trang chủ" }).click();
   await page

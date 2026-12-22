@@ -496,7 +496,11 @@ impl Catalog {
     pub async fn charts(&self, store: &Store, refresh: bool) -> Result<Results> {
         let key = "charts:vn";
         let cache = cached::<Results>(store, key)?;
-        if let Some((mut cached, true)) = cache.as_ref().filter(|(c, _)| !refresh && !c.tracks.is_empty()).cloned() {
+        if let Some((mut cached, true)) = cache
+            .as_ref()
+            .filter(|(c, _)| !refresh && !c.tracks.is_empty() && !c.entries.is_empty())
+            .cloned()
+        {
             cached.source = CacheSource::Cache;
             return Ok(cached);
         }
@@ -553,7 +557,7 @@ impl Catalog {
             next_cursor: None,
             source: CacheSource::Live,
         };
-        if !result.tracks.is_empty() {
+        if !result.tracks.is_empty() && !result.entries.is_empty() {
             store.cache_put(
                 key,
                 &serde_json::to_string(&result).map_err(|_| AppError::Storage)?,

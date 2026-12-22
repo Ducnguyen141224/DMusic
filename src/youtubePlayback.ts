@@ -1,4 +1,4 @@
-/** The footer controls the existing video element; it never opens a second stream. */
+/** The footer controls the active player (WebView on desktop, Media3 on Android). */
 export interface YouTubePlaybackState {
   id: string;
   title: string;
