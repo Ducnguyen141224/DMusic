@@ -202,9 +202,9 @@ try {
   await expect(desktop.getByRole("heading", { name: "Album dành cho bạn" })).toBeVisible();
   await expect(desktop.getByRole("heading", { name: "Mix dành cho bạn" })).toBeVisible();
   await expect(desktop.getByRole("heading", { name: "Playlist thịnh hành" })).toBeVisible();
-  // Desktop album shelf is a true horizontal scroll row.
+  // Desktop album shelf uses a wrapping grid with no horizontal scrollbar.
   const desktopShelf = desktop.locator(".discover-grid").first();
-  await expect.poll(() => desktopShelf.evaluate((grid) => grid.scrollWidth > grid.clientWidth)).toBe(true);
+  await expect.poll(() => desktopShelf.evaluate((grid) => grid.scrollWidth <= grid.clientWidth + 1)).toBe(true);
   await expect.poll(async () => (await calls(desktop, "search_catalog")).map((c) => c.query).includes("Mây")).toBe(true);
   assert.equal((await calls(desktop, "catalog_charts")).length, 1);
   assert.equal((await calls(desktop, "catalog_detail")).length, 0);
