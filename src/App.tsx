@@ -116,7 +116,7 @@ import {
 import { useBackHandler } from "./backNavigation";
 import { AudiusCatalog } from "./components/AudiusCatalog";
 import { DiscoverView } from "./components/DiscoverView";
-import { pickDiscoverArtist, type DiscoverFilter } from "./discoverCatalog";
+import { pickDiscoverArtists, type DiscoverFilter } from "./discoverCatalog";
 import { OnlineCatalog } from "./components/OnlineCatalog";
 import {
   backend,
@@ -398,7 +398,10 @@ export default function App() {
   const [history, setHistory] = useState<string[]>([]);
   const [discoverReady, setDiscoverReady] = useState(false);
   const [discoverFilter, setDiscoverFilter] = useState<DiscoverFilter>("all");
-  const discoverArtist = useMemo(() => pickDiscoverArtist(history, libraryTracks), [history, libraryTracks]);
+  const discoverArtists = useMemo(
+    () => pickDiscoverArtists(history, libraryTracks, favorites),
+    [history, libraryTracks, favorites],
+  );
   const [preferencesReady, setPreferencesReady] = useState(false);
   const [current, setCurrent] = useState<Track>(native ? { id: "idle", title: "Chọn bài hát", artist: "DMusic", image: art.placeholder, duration: 0, album: "" } : tracks[0]);
   const [queueState, setQueueState] = useState<PlaybackQueueState>(() => {
@@ -3421,8 +3424,13 @@ export default function App() {
         <DiscoverView
           enabled={providerEnabled}
           ready={discoverReady}
-          artist={discoverArtist}
+          artists={discoverArtists}
           filter={discoverFilter}
+          homeRec={homeRec}
+          libraryTracks={libraryTracks}
+          history={history}
+          favorites={favorites}
+          onHomeRec={setHomeRec}
           onFilter={setDiscoverFilter}
           onOpenSettings={() => navigate("settings")}
           onScrollToTop={scrollToTop}

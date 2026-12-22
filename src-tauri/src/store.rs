@@ -297,6 +297,10 @@ impl Store {
             "INSERT OR REPLACE INTO search_cache VALUES(?1,?2,unixepoch())",
             params![key, payload],
         )?;
+        tx.execute(
+            "DELETE FROM search_cache WHERE saved_at < unixepoch() - 604800",
+            [],
+        )?;
         tx.execute("DELETE FROM search_cache WHERE key IN (SELECT key FROM search_cache ORDER BY saved_at DESC, rowid DESC LIMIT -1 OFFSET 120)", [])?;
         tx.execute("DELETE FROM tracks WHERE rowid IN (SELECT rowid FROM tracks WHERE id LIKE 'ytm:%' OR id LIKE 'yt:%' OR id LIKE 'audius:%' ORDER BY rowid DESC LIMIT -1 OFFSET 12000) AND NOT EXISTS(SELECT 1 FROM favorites WHERE track_id=tracks.id) AND NOT EXISTS(SELECT 1 FROM playlist_tracks WHERE track_id=tracks.id) AND NOT EXISTS(SELECT 1 FROM history WHERE track_id=tracks.id) AND NOT EXISTS(SELECT 1 FROM play_events WHERE track_id=tracks.id)", [])?;
         tx.commit()?;
