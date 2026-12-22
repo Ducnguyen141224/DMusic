@@ -561,19 +561,17 @@ pub fn apply_widget_pack(app: AppHandle, pack: String) -> Result<Vec<String>> {
         if !matches!(pack.as_str(), "chill" | "minimal" | "full" | "clear") {
             return Err(AppError::InvalidInput);
         }
-        // Close existing widgets first for a crisp non-overlapping arrangement.
-        let mut store = load_widgets_store(&app);
-        for (kind, label, ..) in WIDGET_SPECS {
-            if let Some(entry) = store.items.get_mut(kind) {
-                entry.pinned = false;
-            }
-            if let Some(win) = app.get_webview_window(label) {
-                let _ = win.close();
-            }
-        }
-        save_widgets_store(&app, &store);
-
         if pack == "clear" {
+            let mut store = load_widgets_store(&app);
+            for (kind, label, ..) in WIDGET_SPECS {
+                if let Some(entry) = store.items.get_mut(kind) {
+                    entry.pinned = false;
+                }
+                if let Some(win) = app.get_webview_window(label) {
+                    let _ = win.close();
+                }
+            }
+            save_widgets_store(&app, &store);
             broadcast_widget_status(&app);
             return Ok(Vec::new());
         }
@@ -643,6 +641,22 @@ pub fn apply_widget_pack(app: AppHandle, pack: String) -> Result<Vec<String>> {
             }
             _ => Vec::new(),
         };
+
+        // Close only widgets not in the target pack so kept windows are repositioned in place
+        // instead of racing async close/destroy against spawn_or_show_widget.
+        let mut store = load_widgets_store(&app);
+        for (kind, label, ..) in WIDGET_SPECS {
+            if layout.iter().any(|(target, ..)| *target == kind) {
+                continue;
+            }
+            if let Some(entry) = store.items.get_mut(kind) {
+                entry.pinned = false;
+            }
+            if let Some(win) = app.get_webview_window(label) {
+                let _ = win.close();
+            }
+        }
+        save_widgets_store(&app, &store);
 
         let mut active = Vec::new();
         for (kind, x, y) in layout {

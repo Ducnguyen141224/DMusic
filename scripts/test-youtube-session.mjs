@@ -154,10 +154,16 @@ try {
     if (!mobile) {
       await footer.getByRole("slider", { name: "Vị trí phát", exact: true }).press("Home");
       await expect.poll(() => video.evaluate(v => v.currentTime)).toBeLessThan(2);
-      await footer.getByRole("slider", { name: "Âm lượng", exact: true }).press("Home");
-      await expect.poll(() => video.evaluate(v => v.volume)).toBe(0);
-      await footer.getByRole("slider", { name: "Âm lượng", exact: true }).press("ArrowRight");
-      await expect.poll(() => video.evaluate(v => v.volume)).toBeCloseTo(0.01, 2);
+      const volumeSlider = footer.getByRole("slider", { name: "Âm lượng", exact: true });
+      await volumeSlider.press("Home");
+      await expect.poll(() => volumeSlider.evaluate(el => Number(el.getAttribute("aria-valuenow") ?? el.value))).toBe(0);
+      await expect.poll(() => video.evaluate(v => v.muted || v.volume === 0)).toBe(true);
+      await volumeSlider.press("ArrowRight");
+      await expect.poll(() => video.evaluate(v => v.muted ? 0 : v.volume)).toBeCloseTo(0.01, 2);
+      await footer.getByRole("button", { name: "Tắt tiếng", exact: true }).click();
+      await expect.poll(() => video.evaluate(v => v.muted)).toBe(true);
+      await footer.getByRole("button", { name: "Bật tiếng", exact: true }).click();
+      await expect.poll(() => video.evaluate(v => v.muted ? 0 : v.volume)).toBeCloseTo(0.01, 2);
     }
     await (mobile ? page.getByRole("button", { name: "Video tiếp theo", exact: true }) : footer.getByRole("button", { name: "Bài tiếp theo", exact: true })).click({ force: true });
     await expect(footer.locator(".player-track-info strong")).toHaveText("Video kiểm tra 2");

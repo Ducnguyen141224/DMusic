@@ -170,6 +170,31 @@ async fn fetch_android_manifest() -> Result<AndroidManifest> {
     Ok(manifest)
 }
 
+#[cfg(any(target_os = "android", test))]
+fn cleanup_apk_files_in(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"))
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+pub fn cleanup_cached_apks(app: &AppHandle) {
+    use tauri::Manager;
+    if let Ok(cache_dir) = app.path().app_cache_dir() {
+        cleanup_apk_files_in(&cache_dir.join("updates"));
+    }
+}
+
 #[tauri::command]
 pub async fn install_app_update(app: AppHandle) -> Result<UpdateInstallResult> {
     let current = app.package_info().version.to_string();
@@ -257,13 +282,7 @@ pub async fn install_app_update(app: AppHandle) -> Result<UpdateInstallResult> {
             .map_err(|_| AppError::Storage)?
             .join("updates");
         std::fs::create_dir_all(&updates_dir).map_err(|_| AppError::Storage)?;
-        if let Ok(entries) = std::fs::read_dir(&updates_dir) {
-            for entry in entries.flatten() {
-                if entry.path().extension().and_then(|s| s.to_str()) == Some("apk") {
-                    let _ = std::fs::remove_file(entry.path());
-                }
-            }
-        }
+        cleanup_apk_files_in(&updates_dir);
         let safe_ver: String = manifest
             .version
             .chars()
@@ -396,5 +415,24 @@ mod tests {
         assert!(!is_newer_version("0.4.0", "0.4.0"));
         assert!(!is_newer_version("0.4.0", "0.3.9"));
         assert!(!is_newer_version("0.4.0", "invalid"));
+    }
+
+    #[test]
+    fn cleanup_removes_only_cached_apks() {
+        let dir = std::env::temp_dir().join(format!("dmusic-apk-clean-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let apk_lower = dir.join("DMusic_0.5.5.apk");
+        let apk_upper = dir.join("old.APK");
+        let keep_file = dir.join("note.txt");
+        std::fs::write(&apk_lower, b"apk").unwrap();
+        std::fs::write(&apk_upper, b"apk").unwrap();
+        std::fs::write(&keep_file, b"keep").unwrap();
+
+        cleanup_apk_files_in(&dir);
+
+        assert!(!apk_lower.exists());
+        assert!(!apk_upper.exists());
+        assert!(keep_file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

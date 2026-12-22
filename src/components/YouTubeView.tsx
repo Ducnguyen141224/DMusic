@@ -1863,6 +1863,7 @@ export const YouTubeView = memo(function YouTubeView({
               isSubscribed={subIds.has(watchChannelId)}
               hasPreviousVideo={hasPrevVideo}
               minimized={minimized}
+              visible={activeTab && !minimized}
               pauseSignal={pauseSignal}
               controlRef={playerCtrlRef}
               onPlaybackChange={onPlaybackChange}
@@ -1911,6 +1912,7 @@ function ShakaVideoPlayer({
   isSubscribed,
   hasPreviousVideo,
   minimized,
+  visible,
   pauseSignal,
   controlRef,
   onPlaybackChange,
@@ -1935,6 +1937,7 @@ function ShakaVideoPlayer({
   isSubscribed: boolean;
   hasPreviousVideo: boolean;
   minimized: boolean;
+  visible: boolean;
   pauseSignal: number;
   controlRef: React.MutableRefObject<YouTubePlaybackControls | null>;
   onPlaybackChange?: (state: YouTubePlaybackState | null) => void;
@@ -1951,6 +1954,8 @@ function ShakaVideoPlayer({
 }) {
   const stageRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
   const playAllowedRef = useRef(true);
   const lastPauseSignalRef = useRef(pauseSignal);
   const scrubberRef = useRef<HTMLDivElement>(null);
@@ -2098,6 +2103,8 @@ function ShakaVideoPlayer({
     }
   });
   const [muted, setMuted] = useState(false);
+  const lastVolumeRef = useRef(volume > 0 ? volume : 0.8);
+  if (volume > 0) lastVolumeRef.current = volume;
   useEffect(() => {
     onPlaybackChange?.({
       id: `yt:${video.id}`, title, artist: channelName, image: video.thumbnail,
@@ -2403,16 +2410,37 @@ function ShakaVideoPlayer({
   // Keyboard shortcuts (Desktop)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!playAllowedRef.current || (e.target as HTMLElement | null)?.closest("button")) return;
+      const surfaceActive = visibleRef.current || isFullscreen;
+      const canToggleSpace = surfaceActive || playAllowedRef.current;
+      if (!surfaceActive && !canToggleSpace) return;
+      if ((e.target as HTMLElement | null)?.closest("button")) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       const el = videoRef.current;
       if (e.key === "Escape") {
+        if (!surfaceActive) return;
         if (menuOpen) setMenuOpen(false);
         else if (moreOpen) setMoreOpen(false);
         else if (isFullscreen) applyFullscreen(false, true);
         return;
       }
+      if (e.code === "Space") {
+        if (!canToggleSpace) return;
+        if (el) {
+          e.preventDefault();
+          if (liveRef.current) livePausedRef.current = !el.paused;
+          if (el.paused) {
+            playAllowedRef.current = true;
+            onPauseAudioRef.current();
+            void el.play().catch(() => {});
+          } else {
+            el.pause();
+          }
+          setControlsVisible(true);
+        }
+        return;
+      }
+      if (!surfaceActive) return;
       if (e.key.toLowerCase() === "i" && !isFullscreen) {
         e.preventDefault();
         if (minimizedRef.current) onExpandRef.current();
@@ -2422,12 +2450,17 @@ function ShakaVideoPlayer({
       if (e.key.toLowerCase() === "f") {
         e.preventDefault();
         applyFullscreen(!isFullscreen, true);
-      } else if (e.key.toLowerCase() === "k" || e.code === "Space") {
+      } else if (e.key.toLowerCase() === "k") {
         if (el) {
           e.preventDefault();
           if (liveRef.current) livePausedRef.current = !el.paused;
-          if (el.paused) { playAllowedRef.current = true; void el.play().catch(() => {}); }
-          else el.pause();
+          if (el.paused) {
+            playAllowedRef.current = true;
+            onPauseAudioRef.current();
+            void el.play().catch(() => {});
+          } else {
+            el.pause();
+          }
           setControlsVisible(true);
         }
       } else if (e.key === "ArrowLeft" || e.key.toLowerCase() === "j") {
@@ -2455,6 +2488,7 @@ function ShakaVideoPlayer({
         e.preventDefault();
         setVolume((v) => {
           const next = Math.min(1, Number((v + 0.05).toFixed(2)));
+          lastVolumeRef.current = next;
           try {
             localStorage.setItem("dmusic-yt-volume", String(next));
           } catch {
@@ -2473,6 +2507,7 @@ function ShakaVideoPlayer({
         e.preventDefault();
         setVolume((v) => {
           const next = Math.max(0, Number((v - 0.05).toFixed(2)));
+          if (next > 0) lastVolumeRef.current = next;
           try {
             localStorage.setItem("dmusic-yt-volume", String(next));
           } catch {
@@ -2994,11 +3029,45 @@ function ShakaVideoPlayer({
     setCurrentTime(clamped);
   }
   controlRef.current = {
-    seek: (seconds) => { seekTo(seconds); youtubeTimeStore.setTime(videoRef.current?.currentTime ?? seconds, duration); },
+    seek: (seconds) => {
+      const target = liveRef.current && liveWindow.end > liveWindow.start
+        ? liveWindow.start + seconds
+        : seconds;
+      seekTo(target);
+      const el = videoRef.current;
+      const pos = el?.currentTime ?? target;
+      if (liveRef.current && liveWindow.end > liveWindow.start) {
+        youtubeTimeStore.setTime(
+          Math.max(0, pos - liveWindow.start),
+          liveWindow.end - liveWindow.start,
+        );
+      } else {
+        youtubeTimeStore.setTime(pos, duration);
+      }
+    },
     toggle: togglePlayPause,
     play: () => { playAllowedRef.current = true; livePausedRef.current = false; onPauseAudioRef.current(); void videoRef.current?.play().catch(() => {}); },
     pause: () => { playAllowedRef.current = false; livePausedRef.current = true; videoRef.current?.pause(); },
-    setVolume: (value) => { setVolume(Math.max(0, Math.min(1, value))); setMuted(value <= 0); },
+    setVolume: (value) => {
+      const next = Math.max(0, Math.min(1, value));
+      if (next <= 0) {
+        setMuted(true);
+        if (videoRef.current) videoRef.current.muted = true;
+        return;
+      }
+      lastVolumeRef.current = next;
+      setVolume(next);
+      setMuted(false);
+      if (videoRef.current) {
+        videoRef.current.volume = next;
+        videoRef.current.muted = false;
+      }
+      try {
+        localStorage.setItem("dmusic-yt-volume", String(next));
+      } catch {
+        // ignore
+      }
+    },
     previous: () => onPreviousVideo(),
     next: () => { const next = upNextRef.current[0]; if (next) onSelectVideoRef.current(next); },
     restore: () => onExpandRef.current(),
@@ -3330,7 +3399,14 @@ function ShakaVideoPlayer({
             onTimeUpdate={(e) => {
               const el = e.currentTarget;
               const t = el.currentTime;
-              youtubeTimeStore.setTime(t, Number.isFinite(el.duration) ? el.duration : liveWindow.end);
+              if (liveRef.current && liveWindow.end > liveWindow.start) {
+                youtubeTimeStore.setTime(
+                  Math.max(0, t - liveWindow.start),
+                  liveWindow.end - liveWindow.start,
+                );
+              } else {
+                youtubeTimeStore.setTime(t, Number.isFinite(el.duration) ? el.duration : 0);
+              }
               setCurrentTime(t);
               if (el.buffered.length > 0) {
                 setBufferedEnd(el.buffered.end(el.buffered.length - 1));
@@ -3608,10 +3684,12 @@ function ShakaVideoPlayer({
                           const next = !prev;
                           if (videoRef.current) videoRef.current.muted = next;
                           if (!next && volume === 0) {
-                            setVolume(0.8);
-                            if (videoRef.current) videoRef.current.volume = 0.8;
+                            const restored =
+                              lastVolumeRef.current > 0 ? lastVolumeRef.current : 0.8;
+                            setVolume(restored);
+                            if (videoRef.current) videoRef.current.volume = restored;
                             try {
-                              localStorage.setItem("dmusic-yt-volume", "0.8");
+                              localStorage.setItem("dmusic-yt-volume", String(restored));
                             } catch {
                               // ignore
                             }
@@ -3638,6 +3716,7 @@ function ShakaVideoPlayer({
                       value={muted ? 0 : volume}
                       onChange={(e) => {
                         const next = Number(e.target.value);
+                        if (next > 0) lastVolumeRef.current = next;
                         setVolume(next);
                         setMuted(next === 0);
                         if (videoRef.current) {

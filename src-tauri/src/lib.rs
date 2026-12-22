@@ -691,6 +691,13 @@ pub fn run() {
             app.manage(youtube);
             app.manage(soundcloud);
             app.manage(Audius::new()?);
+            #[cfg(target_os = "android")]
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    updater::cleanup_cached_apks(&handle);
+                });
+            }
             #[cfg(desktop)]
             device::setup_desktop(app.handle())?;
             Ok(())

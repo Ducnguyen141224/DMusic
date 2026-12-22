@@ -298,4 +298,25 @@ const playlist12 = makePlaylist(12);
   console.log("PASS 12: Discovery Save, Dismiss, and Toggle OFF strip unplayed cleanly");
 }
 
-console.log("\nALL 12 PLAYBACK QUEUE & DISCOVERY CONTRACT TESTS PASSED!");
+// 13. Unicode non-Latin titles stay distinct while Vietnamese diacritics and đ normalize properly
+{
+  const spring = { id: "u-1", title: "春", artist: "Artist", image: "", duration: 180, album: "" };
+  const summer = { id: "u-2", title: "夏", artist: "Artist", image: "", duration: 180, album: "" };
+  const springLive = { id: "u-3", title: "春 (Live)", artist: "Artist", image: "", duration: 190, album: "" };
+  const vn1 = { id: "u-4", title: "Đường về", artist: "Ca sĩ", image: "", duration: 200, album: "" };
+  const vn2 = { id: "u-5", title: "Duong ve", artist: "Ca si", image: "", duration: 200, album: "" };
+  const base = initQueue([spring], "u-1", {
+    shuffle: false,
+    repeatMode: "off",
+    autoRadio: true,
+    discoveryMode: false,
+  });
+  const appended = appendRadioTracks(base, [summer, springLive, vn1, vn2]);
+  assert.ok(appended.playQueue.some((t) => t.id === "u-2"), "Different CJK title must not be dropped as duplicate");
+  assert.ok(!appended.playQueue.some((t) => t.id === "u-3"), "Same CJK title with (Live) suffix should still dedupe");
+  assert.ok(appended.playQueue.some((t) => t.id === "u-4"), "Vietnamese track should be kept");
+  assert.ok(!appended.playQueue.some((t) => t.id === "u-5"), "Vietnamese đ/diacritics variant should dedupe");
+  console.log("PASS 13: Unicode CJK/Vietnamese track key deduplication works accurately");
+}
+
+console.log("\nALL 13 PLAYBACK QUEUE & DISCOVERY CONTRACT TESTS PASSED!");

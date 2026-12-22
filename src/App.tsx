@@ -533,10 +533,22 @@ export default function App() {
   const [nativeVideoId, setNativeVideoId] = useState("");
   const ytControls = useRef<YouTubePlaybackControls | null>(null);
   const ytActive = playbackSource === "youtube" && ytPlayback !== null;
+  const playbackSourceRef = useRef<"music" | "youtube">(playbackSource);
+  playbackSourceRef.current = playbackSource;
+  const currentTrackIdRef = useRef(current.id);
+  currentTrackIdRef.current = current.id;
+  const lastMusicVolumeRef = useRef(volume > 0 ? volume : 1);
+  if (volume > 0) lastMusicVolumeRef.current = volume;
+  const lastYtVolumeRef = useRef(1);
+  if (ytPlayback && ytPlayback.volume > 0) lastYtVolumeRef.current = ytPlayback.volume;
+  const keydownHandlerRef = useRef<((e: KeyboardEvent) => void) | null>(null);
   useEffect(() => { if (page === "youtube") setYtMounted(true); }, [page]);
   const receiveYouTubePlayback = useCallback((state: YouTubePlaybackState | null) => {
     setYtPlayback(state);
-    if (!state) setPlaybackSource("music");
+    if (!state) {
+      playbackSourceRef.current = "music";
+      setPlaybackSource("music");
+    }
   }, []);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState(false);
@@ -615,6 +627,7 @@ export default function App() {
   const recorded30sTrack = useRef<string | null>(null);
   const radioFetchingFor = useRef<string | null>(null);
   const radioModeRef = useRef(false);
+  const autoRadioGenRef = useRef(0);
   const heard = useRef({ last: 0, total: 0 });
   const scroll = useRef<HTMLElement>(null);
   const ytRefreshRef = useRef<(() => Promise<void>) | null>(null);
@@ -1104,8 +1117,10 @@ export default function App() {
   }, []);
   const activateYouTube = useCallback(() => {
     pendingPlayback.current++;
+    nativeStarting.current = false;
     pauseAudio();
     setPlaying(false);
+    playbackSourceRef.current = "youtube";
     setPlaybackSource("youtube");
     setFullPlayer(false);
   }, [pauseAudio]);
@@ -1289,12 +1304,16 @@ export default function App() {
       const remaining = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
       setSleepRemainingSec(remaining || null);
       if (remaining === 0) {
+        pendingPlayback.current++;
+        autoRadioGenRef.current++;
         cancelCrossfade();
         audio.current?.pause();
         standbyAudio.current?.pause();
+        ytControls.current?.pause();
+        setYtPauseSignal((n) => n + 1);
         setPlaying(false);
         setSleepMinutesState(null);
-        showNotice("Đã tạm dừng phát nhạc theo hẹn giờ.");
+        showNotice("Đã tạm dừng phát theo hẹn giờ.");
       }
     }, 1000);
     return () => clearInterval(id);
@@ -1312,34 +1331,35 @@ export default function App() {
     scroll.current?.scrollTo({ top: 0 });
     setPlaylistEdit(null);
   }, [page, collection, selectedPlaylist]);
+  keydownHandlerRef.current = (e: KeyboardEvent) => {
+    if (e.key === "Escape" && !e.defaultPrevented) {
+      setFullPlayer(false);
+    }
+    if (
+      (e.ctrlKey || e.metaKey) &&
+      ["f", "k"].includes(e.key.toLowerCase()) &&
+      !fullPlayer
+    ) {
+      e.preventDefault();
+      focusSearchInput();
+    }
+    if (
+      e.code === "Space" &&
+      !ytActive &&
+      page !== "youtube" &&
+      !["INPUT", "TEXTAREA", "BUTTON", "SELECT", "VIDEO"].includes(
+        (e.target as HTMLElement).tagName,
+      )
+    ) {
+      e.preventDefault();
+      togglePlay();
+    }
+  };
   useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented) {
-        setFullPlayer(false);
-      }
-      if (
-        (e.ctrlKey || e.metaKey) &&
-        ["f", "k"].includes(e.key.toLowerCase()) &&
-        !fullPlayer
-      ) {
-        e.preventDefault();
-        focusSearchInput();
-      }
-      if (
-        e.code === "Space" &&
-        !ytActive &&
-        page !== "youtube" &&
-        !["INPUT", "TEXTAREA", "BUTTON", "SELECT", "VIDEO"].includes(
-          (e.target as HTMLElement).tagName,
-        )
-      ) {
-        e.preventDefault();
-        togglePlay();
-      }
-    };
+    const handler = (e: KeyboardEvent) => keydownHandlerRef.current?.(e);
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  });
+  }, []);
   useEffect(() => {
     const urls = objectUrls.current;
     return () => {
@@ -1581,10 +1601,18 @@ export default function App() {
         excludeIds,
       })
       .then((related) => {
-        if (android && (requestGeneration !== pendingPlayback.current || (nativeReady.current && nativeReady.current !== seed.id))) return;
+        if (
+          requestGeneration !== pendingPlayback.current ||
+          playbackSourceRef.current === "youtube" ||
+          (android && nativeReady.current && nativeReady.current !== seed.id)
+        ) {
+          return;
+        }
         if (!related.length) return;
         const additions = related.map(decorate);
         const cur = queueStateRef.current;
+        if (replaceAfterSeed && currentTrackIdRef.current !== seed.id) return;
+        if (!replaceAfterSeed && !cur.playQueue.some((t) => t.id === seed.id)) return;
         const nextQ = replaceAfterSeed
           ? appendRadioTracks(
               initQueue([seed], seed.id, {
@@ -1624,6 +1652,7 @@ export default function App() {
     const key = `${seed.id}:${snapshot.baseQueue.length}`;
     if (discoveryFetchingRef.current === key) return;
     discoveryFetchingRef.current = key;
+    const requestGeneration = pendingPlayback.current;
     try {
       let candidates: Track[] = [];
       if (native && resolvedTrack(seed)) {
@@ -1648,7 +1677,14 @@ export default function App() {
         candidates = [...tracks, ...DISCOVERY_DEMO_POOL];
       }
       const latest = queueStateRef.current;
-      if (!latest.discoveryMode) return;
+      if (
+        !latest.discoveryMode ||
+        requestGeneration !== pendingPlayback.current ||
+        playbackSourceRef.current === "youtube" ||
+        !latest.baseQueue.some((t) => t.id === seed.id)
+      ) {
+        return;
+      }
       const injected = injectDiscoverySuggestions(latest, candidates, history, 4);
       if (injected !== latest) {
         commitQueueState(injected, true);
@@ -1685,6 +1721,7 @@ export default function App() {
 
   function toggleAutoRadioMode() {
     const next = !queueStateRef.current.autoRadio;
+    if (!next) autoRadioGenRef.current++;
     commitQueueState({ ...queueStateRef.current, autoRadio: next }, false);
     showNotice(next ? "Đã bật Auto Radio cuối danh sách." : "Đã tắt Auto Radio.");
   }
@@ -2094,13 +2131,18 @@ export default function App() {
 
   function handleEndOfCycleRadio(seed: Track) {
     if (!native || !resolvedTrack(seed)) {
-      if (!native) {
-        setPlaying(false);
-        return;
-      }
       setPlaying(false);
       return;
     }
+    const requestGeneration = pendingPlayback.current;
+    const autoRadioGen = autoRadioGenRef.current;
+    const isStale = () =>
+      requestGeneration !== pendingPlayback.current ||
+      autoRadioGen !== autoRadioGenRef.current ||
+      !queueStateRef.current.autoRadio ||
+      queueStateRef.current.repeatMode !== "off" ||
+      playbackSourceRef.current === "youtube" ||
+      currentTrackIdRef.current !== seed.id;
     void backend
       .radio(seed.id, {
         title: seed.title,
@@ -2108,14 +2150,16 @@ export default function App() {
         excludeIds: queueStateRef.current.playQueue.map((x) => x.id),
       })
       .then((related) => {
+        if (isStale()) return;
         if (!related.length) {
           setPlaying(false);
           return;
         }
         const decorated = related.map(decorate);
-        const appended = appendRadioTracks(queueStateRef.current, decorated);
+        const cur = queueStateRef.current;
+        const appended = appendRadioTracks(cur, decorated);
         const firstNew = appended.playQueue.find(
-          (t) => !queueStateRef.current.playQueue.some((old) => old.id === t.id),
+          (t) => !cur.playQueue.some((old) => old.id === t.id),
         );
         if (!firstNew) {
           setPlaying(false);
@@ -2126,7 +2170,9 @@ export default function App() {
         commitQueueState(readyState, false);
         choose(firstNew);
       })
-      .catch(() => setPlaying(false));
+      .catch(() => {
+        if (!isStale()) setPlaying(false);
+      });
   }
 
   function choose(
@@ -2135,6 +2181,7 @@ export default function App() {
     options?: { radio?: boolean; preserveQueueOrder?: boolean },
   ) {
     ytControls.current?.pause();
+    playbackSourceRef.current = "music";
     setPlaybackSource("music");
     cancelCrossfade();
     preloadedNextRef.current = null;
@@ -2792,8 +2839,8 @@ export default function App() {
     togglePlay,
     skip,
     toggleFavorite: () => {
-      const id = ytActive ? ytPlayback.id : current.id;
-      if (id && id !== "idle") toggleFavorite(id);
+      if (ytActive) return;
+      if (current.id && current.id !== "idle") toggleFavorite(current.id);
     },
     seekTo,
     playTrackById: (target: string) => {
@@ -3067,7 +3114,7 @@ export default function App() {
           playing: ytActive ? ytPlayback.playing : playing,
           position: pos,
           duration: dur,
-          liked: ytActive ? favorites.includes(ytPlayback.id) : liked,
+          liked: ytActive ? false : liked,
           accent: trackAccent,
           quickPicks: widgetQuickPicks,
           queue: widgetQueuePayload,
@@ -3191,7 +3238,13 @@ export default function App() {
         const nextSleep = state.sleepRemaining > 0 ? state.sleepRemaining : null;
         setSleepRemainingSec(prev => prev === nextSleep ? prev : nextSleep);
         if (state.sleepRemaining > 0) nativeSleepActive.current = true;
-        else if (nativeSleepActive.current) { nativeSleepActive.current = false; setSleepMinutesState(null); }
+        else if (nativeSleepActive.current) {
+          nativeSleepActive.current = false;
+          pendingPlayback.current++;
+          nativeStarting.current = false;
+          autoRadioGenRef.current++;
+          setSleepMinutesState(null);
+        }
         const controlledVideo = state.source === "youtube-video" && ytControls.current !== null;
         if (state.id && !nativeStarting.current && !controlledVideo) {
           nativeReady.current = state.id;
@@ -3776,7 +3829,10 @@ export default function App() {
               <GlassSwitch
                 label="Auto Radio cuối danh sách"
                 checked={autoRadio}
-                onChange={(v) => commitQueueState({ ...queueStateRef.current, autoRadio: v }, false)}
+                onChange={(v) => {
+                  if (!v) autoRadioGenRef.current++;
+                  commitQueueState({ ...queueStateRef.current, autoRadio: v }, false);
+                }}
                 color={activeTheme.accent}
                 size="md"
                 theme="dark"
@@ -4620,7 +4676,28 @@ export default function App() {
       void backend.player("video_control", { id: nativeVideoId, command: "show" }).catch(error => showNotice(backendMessage(error)));
     } else setFullPlayer(true);
   };
-  const setActiveVolume = (value: number) => { if (ytActive) ytControls.current?.setVolume(value); else setVolume(value); };
+  const setActiveVolume = (value: number) => {
+    const next = Math.max(0, Math.min(1, value));
+    if (ytActive) {
+      if (next > 0) lastYtVolumeRef.current = next;
+      ytControls.current?.setVolume(next);
+    } else {
+      if (next > 0) lastMusicVolumeRef.current = next;
+      setVolume(next);
+    }
+  };
+  const toggleActiveMute = () => {
+    if (footerVolume > 0) {
+      if (ytActive) lastYtVolumeRef.current = footerVolume;
+      else lastMusicVolumeRef.current = footerVolume;
+      setActiveVolume(0);
+    } else {
+      const restored = ytActive
+        ? lastYtVolumeRef.current
+        : lastMusicVolumeRef.current;
+      setActiveVolume(restored > 0 ? restored : 1);
+    }
+  };
   const showRightPanel = rightOpen && (page !== "youtube" || Boolean(query.trim()));
 
   return (
@@ -5538,7 +5615,7 @@ export default function App() {
               </IconButton>
               <IconButton
                 label={footerVolume ? "Tắt tiếng" : "Bật tiếng"}
-                onClick={() => setActiveVolume(footerVolume ? 0 : 1)}
+                onClick={toggleActiveMute}
               >
                 {footerVolume ? <Volume2 size={18} /> : <VolumeX size={18} />}
               </IconButton>

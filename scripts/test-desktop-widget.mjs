@@ -1,5 +1,5 @@
 import { chromium, expect } from "@playwright/test";
-import { readFile, mkdir } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import assert from "node:assert/strict";
 
 const defaultQuickPicks = [
@@ -9,7 +9,7 @@ const defaultQuickPicks = [
   { id: "q4", title: "Chạy Ngay Đi", artist: "Sơn Tùng M-TP", image: "/dmusic-icon.png" },
   { id: "q5", title: "Hãy Trao Cho Anh", artist: "Sơn Tùng M-TP", image: "/dmusic-icon.png" },
 ];
-const rawFixture = await readFile("test-results/widget-state.json", "utf8").then(JSON.parse).catch(() => ({
+const fixture = {
   title: "Muộn Rồi Mà Sao Còn",
   artist: "Sơn Tùng M-TP",
   image: "/dmusic-icon.png",
@@ -19,12 +19,7 @@ const rawFixture = await readFile("test-results/widget-state.json", "utf8").then
   liked: false,
   accent: "#ff3d69",
   desktopMode: true,
-}));
-const fixture = {
-  ...rawFixture,
-  quickPicks: Array.isArray(rawFixture.quickPicks) && rawFixture.quickPicks.length >= 5
-    ? rawFixture.quickPicks
-    : defaultQuickPicks,
+  quickPicks: defaultQuickPicks,
 };
 const browser = await chromium.launch({ channel: process.env.DMUSIC_BROWSER || "chromium", headless: true });
 try {
@@ -43,6 +38,7 @@ try {
       state = { ...state, ...update };
       for (const callback of listeners.values()) callback({ event: "player-state", payload: state });
     };
+    window.isTauri = true;
     window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
     window.__TAURI_INTERNALS__ = {
       transformCallback(callback) { const id = ++nextId; callbacks.set(id, callback); return id; },
