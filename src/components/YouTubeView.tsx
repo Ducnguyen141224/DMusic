@@ -616,7 +616,13 @@ export const YouTubeView = memo(function YouTubeView({
     }
     try {
       const page = await backend.ytChannel(channelIdOrUrl, false);
-      if (request === channelReqRef.current) setChannelPage(page);
+      if (request === channelReqRef.current) {
+        setChannelPage(page);
+        setChannelPillCache((prev) => ({
+          ...prev,
+          [page.channel.id]: page.videos,
+        }));
+      }
     } catch (e) {
       if (request === channelReqRef.current) setError(backendMessage(e));
     } finally {
@@ -736,7 +742,13 @@ export const YouTubeView = memo(function YouTubeView({
       const req = channelReqRef.current;
       try {
         const page = await backend.ytChannel(channelPage.channel.id, true);
-        if (channelReqRef.current === req) setChannelPage(page);
+        if (channelReqRef.current === req) {
+          setChannelPage(page);
+          setChannelPillCache((prev) => ({
+            ...prev,
+            [page.channel.id]: page.videos,
+          }));
+        }
       } catch (e) {
         onNotify(backendMessage(e));
       }
@@ -756,13 +768,12 @@ export const YouTubeView = memo(function YouTubeView({
         ? backend
             .ytChannel(selectedChannelId, true)
             .then((page) =>
-              setChannelPillCache((prev) => ({
-                ...prev,
+              setChannelPillCache({
                 [selectedChannelId]: page.videos,
-              })),
+              }),
             )
             .catch(() => {})
-        : Promise.resolve(),
+        : Promise.resolve().then(() => setChannelPillCache({})),
     ]);
   }, [
     watching,
