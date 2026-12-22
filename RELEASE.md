@@ -63,6 +63,10 @@ Các file này đã được thêm vào `.gitignore`. Không đưa refresh/acces
 
 Script `test-native-features.mjs` cần bản debug dùng thư mục dữ liệu thử riêng, một tệp WAV đã đăng ký với tên `DMusic native test 2`, và CDP nội bộ; không dùng trên thư viện thật. Không bật cổng debug khi phân phối. `./scripts/test-android.ps1` chạy bài tích hợp trên máy ảo riêng sau khi đã build APK; không chạy bài này trên thiết bị cá nhân.
 
-Nguồn nhạc và video trực tuyến phụ thuộc nhà cung cấp. Một số nội dung có thể không phát được do vùng, yêu cầu tài khoản hoặc thay đổi phía dịch vụ. Feed kênh hiện lấy tối đa 90 video từ 120 kênh trong mỗi lần tải. Widget Windows là cửa sổ luôn nổi và cần DMusic đang chạy; chưa tích hợp bảng Widgets của Windows hay gắn phía sau icon desktop. Phát nền native Android áp dụng cho nhạc trên máy/Audius; YouTube trong WebView không phát nền.
+Nguồn nhạc và video trực tuyến phụ thuộc nhà cung cấp. Một số nội dung có thể không phát được do vùng, yêu cầu tài khoản hoặc thay đổi phía dịch vụ. Feed kênh hiện lấy tối đa 90 video từ 120 kênh trong mỗi lần tải. Widget Windows là cửa sổ luôn nổi và cần DMusic đang chạy; chưa tích hợp bảng Widgets của Windows hay gắn phía sau icon desktop.
+
+Trong nhánh sửa Android chưa phát hành, video ở tab YouTube dùng chung Media3 `PlaybackService` với widget và thông báo điều khiển. `NativeVideoActivity` chỉ giữ bề mặt hình ảnh; Back, khóa màn hình hoặc xóa tác vụ khỏi danh sách gần đây không giải phóng bộ phát đang chạy. Vòng lặp Tauri được giữ lại và xử lý `ActivityRequested` để mở lại giao diện mà không mất phiên phát. Trình phát YouTube chính thức dự phòng trong WebView vẫn dừng khi rời màn hình đó; hỗ trợ phát nền cần nguồn có thể phát bằng Media3.
+
+Kiểm thử bổ sung: `node scripts/test-youtube-session.mjs` kiểm tra desktop và hợp đồng điều khiển Android; `YouTubeBackgroundIntegrationTest` kiểm tra video mạng thật, widget RemoteViews, Home, khóa màn hình, xóa tác vụ và mở lại trên AVD Pixel 7. Có thể truyền instrumentation argument `videoId` để chọn video kiểm tra. Các bài này chỉ chạy trên máy ảo dành cho thử nghiệm, không dùng thiết bị cá nhân.
 
 Windows installer chưa có chứng thư ký mã Windows công khai. APK dùng khóa release riêng của dự án. Kiểm thử emulator và Windows phát triển không thay thế kiểm thử trên điện thoại thật và Windows sạch.

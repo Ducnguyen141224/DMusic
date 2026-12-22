@@ -11,7 +11,7 @@ use rustypipe::{
     model::{
         richtext::ToPlaintext, ChannelItem, Thumbnail, UrlTarget, VideoItem,
     },
-    param::{ChannelVideoTab, Country, Language},
+    param::{Country, Language},
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::sync::{Mutex, Semaphore};
@@ -103,6 +103,8 @@ pub struct YtChannelPage {
     pub videos: Vec<YtVideo>,
     #[serde(default)]
     pub source: CacheSource,
+    #[serde(default)]
+    pub live_tab_complete: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -312,6 +314,10 @@ fn cached<T: DeserializeOwned>(store: &Store, key: &str) -> Result<Option<(T, bo
 const VIDEOS_API_URL: &str = "https://www.googleapis.com/youtube/v3/videos";
 const CHANNELS_API_URL: &str = "https://www.googleapis.com/youtube/v3/channels";
 const NEXT_API_URL: &str = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
+const BROWSE_API_URL: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
+const CHANNEL_STREAMS_PARAMS: &str = "EgdzdHJlYW1z8gYECgJ6AA==";
+const INNERTUBE_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
 const LIVE_CHAT_API_URL: &str = "https://www.youtube.com/youtubei/v1/live_chat/get_live_chat?prettyPrint=false";
 const LIVE_CHAT_REPLAY_API_URL: &str = "https://www.youtube.com/youtubei/v1/live_chat/get_live_chat_replay?prettyPrint=false";
 
@@ -851,7 +857,63 @@ fn best_source_url(sources: Option<&Vec<serde_json::Value>>) -> String {
         .to_owned()
 }
 
+fn is_live_badge_style(style: &str) -> bool {
+    style.to_ascii_uppercase().contains("LIVE")
+}
+
+fn is_live_badge_text(raw: &str) -> bool {
+    let lower = raw.replace('\u{a0}', " ").trim().to_lowercase();
+    matches!(
+        lower.as_str(),
+        "live" | "live now" | "trực tiếp" | "đang trực tiếp" | "đang phát trực tiếp"
+    )
+}
+
+fn extract_text_value(val: &serde_json::Value) -> String {
+    if let Some(simple) = val.get("simpleText").and_then(serde_json::Value::as_str) {
+        return simple.trim().to_owned();
+    }
+    if let Some(content) = val.get("content").and_then(serde_json::Value::as_str) {
+        return content.trim().to_owned();
+    }
+    if let Some(runs) = val.get("runs").and_then(serde_json::Value::as_array) {
+        let mut out = String::new();
+        for run in runs {
+            if let Some(t) = run.get("text").and_then(serde_json::Value::as_str) {
+                out.push_str(t);
+            }
+        }
+        return out.trim().to_owned();
+    }
+    String::new()
+}
+
+fn parse_live_viewer_count(raw: &str) -> Option<u64> {
+    let cleaned = raw.replace('\u{a0}', " ").trim().to_lowercase();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let stripped = cleaned
+        .replace("người đang xem", "")
+        .replace("đang xem", "")
+        .replace("watching now", "")
+        .replace("watching", "")
+        .trim()
+        .to_owned();
+    if stripped.is_empty() {
+        return None;
+    }
+    parse_short_views(&stripped)
+}
+
 fn parse_lockup_video(obj: &serde_json::Value) -> Option<YtVideo> {
+    parse_lockup_video_inner(obj, true)
+}
+
+fn parse_lockup_video_inner(
+    obj: &serde_json::Value,
+    filter_short_duration: bool,
+) -> Option<YtVideo> {
     let content_type = obj
         .get("contentType")
         .and_then(serde_json::Value::as_str)
@@ -886,33 +948,105 @@ fn parse_lockup_video(obj: &serde_json::Value) -> Option<YtVideo> {
             .and_then(serde_json::Value::as_array),
     );
 
+    let mut duration = 0u32;
+    let mut is_live = false;
+    let mut is_short = false;
+    if let Some(overlays) = obj
+        .pointer("/contentImage/thumbnailViewModel/overlays")
+        .and_then(serde_json::Value::as_array)
+    {
+        for ov in overlays {
+            let badge_lists = [
+                ov.pointer("/thumbnailBottomOverlayViewModel/badges")
+                    .and_then(serde_json::Value::as_array),
+                ov.pointer("/thumbnailOverlayBadgeViewModel/thumbnailBadges")
+                    .and_then(serde_json::Value::as_array),
+            ];
+            for badges in badge_lists.into_iter().flatten() {
+                for b in badges {
+                    let Some(model) = b.get("thumbnailBadgeViewModel") else {
+                        continue;
+                    };
+                    let style = model
+                        .get("badgeStyle")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let text = model
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if style.to_ascii_uppercase().contains("SHORTS")
+                        || text.eq_ignore_ascii_case("SHORTS")
+                    {
+                        is_short = true;
+                    } else if is_live_badge_style(style) || is_live_badge_text(text) {
+                        is_live = true;
+                    } else if duration == 0 {
+                        duration = parse_clock_duration(text);
+                    }
+                }
+            }
+        }
+    }
+    if is_short {
+        return None;
+    }
+
     let mut channel_name = String::new();
     let mut channel_verified = false;
     let mut view_count: Option<u64> = None;
     let mut published_text = String::new();
+    let mut is_upcoming = false;
     if let Some(rows) = meta
         .pointer("/metadata/contentMetadataViewModel/metadataRows")
         .and_then(serde_json::Value::as_array)
     {
+        let mut stats_start_row = 0usize;
         if let Some(first_row) = rows.first() {
-            if let Some(part) = first_row
+            if let Some(parts) = first_row
                 .get("metadataParts")
                 .and_then(serde_json::Value::as_array)
-                .and_then(|arr| arr.first())
             {
-                if let Some(name) = part
-                    .pointer("/text/content")
-                    .and_then(serde_json::Value::as_str)
-                {
-                    channel_name = name.trim().to_owned();
-                }
-                let attach_json = part.pointer("/text/attachmentRuns").map(|v| v.to_string()).unwrap_or_default();
-                if attach_json.contains("CHECK_CIRCLE") || attach_json.contains("AUDIO_BADGE") {
-                    channel_verified = true;
+                if parts.len() == 1 {
+                    if let Some(part) = parts.first() {
+                        let txt = part
+                            .pointer("/text/content")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .replace('\u{a0}', " ")
+                            .trim()
+                            .to_owned();
+                        let lower = txt.to_lowercase();
+                        let looks_like_stats = lower.contains("đang xem")
+                            || lower.contains("watching")
+                            || lower.contains("lượt xem")
+                            || lower.contains("views")
+                            || lower.contains("trước")
+                            || lower.contains("ago")
+                            || lower.contains("công chiếu")
+                            || lower.contains("scheduled")
+                            || lower.contains("upcoming")
+                            || lower.contains("đã phát")
+                            || lower.contains("streamed");
+                        if !txt.is_empty() && !looks_like_stats {
+                            channel_name = txt;
+                            let attach_json = part
+                                .pointer("/text/attachmentRuns")
+                                .map(|v| v.to_string())
+                                .unwrap_or_default();
+                            if attach_json.contains("CHECK_CIRCLE")
+                                || attach_json.contains("AUDIO_BADGE")
+                            {
+                                channel_verified = true;
+                            }
+                            stats_start_row = 1;
+                        }
+                    }
                 }
             }
         }
-        for row in rows.iter().skip(1) {
+        for row in rows.iter().skip(stats_start_row) {
             let Some(parts) = row
                 .get("metadataParts")
                 .and_then(serde_json::Value::as_array)
@@ -930,6 +1064,21 @@ fn parse_lockup_video(obj: &serde_json::Value) -> Option<YtVideo> {
                 if cleaned.is_empty() {
                     continue;
                 }
+                let lower = cleaned.to_lowercase();
+                if lower.contains("sắp công chiếu")
+                    || lower.contains("dự kiến phát")
+                    || lower.contains("scheduled for")
+                    || lower.contains("premieres ")
+                {
+                    is_upcoming = true;
+                }
+                if lower.contains("đang xem") || lower.contains("watching") {
+                    is_live = true;
+                    if view_count.is_none() {
+                        view_count = parse_live_viewer_count(&cleaned);
+                    }
+                    continue;
+                }
                 if view_count.is_none() {
                     if let Some(v) = parse_short_views(&cleaned) {
                         view_count = Some(v);
@@ -937,12 +1086,19 @@ fn parse_lockup_video(obj: &serde_json::Value) -> Option<YtVideo> {
                     }
                 }
                 if published_text.is_empty()
-                    && (cleaned.contains("trước") || cleaned.contains("ago") || cleaned.contains('/'))
+                    && (lower.contains("trước")
+                        || lower.contains("ago")
+                        || lower.contains("streamed")
+                        || lower.contains("đã phát")
+                        || cleaned.contains('/'))
                 {
                     published_text = cleaned;
                 }
             }
         }
+    }
+    if is_upcoming {
+        return None;
     }
     if channel_name.is_empty() {
         channel_name = "YouTube".to_owned();
@@ -960,45 +1116,16 @@ fn parse_lockup_video(obj: &serde_json::Value) -> Option<YtVideo> {
         }
     };
 
-    let mut duration = 0u32;
-    let mut is_live = false;
-    if let Some(overlays) = obj
-        .pointer("/contentImage/thumbnailViewModel/overlays")
-        .and_then(serde_json::Value::as_array)
-    {
-        for ov in overlays {
-            if let Some(badges) = ov
-                .pointer("/thumbnailBottomOverlayViewModel/badges")
-                .and_then(serde_json::Value::as_array)
-            {
-                for b in badges {
-                    let Some(model) = b.get("thumbnailBadgeViewModel") else {
-                        continue;
-                    };
-                    let style = model
-                        .get("badgeStyle")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
-                    let text = model
-                        .get("text")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                        .trim();
-                    if style.contains("LIVE")
-                        || text.eq_ignore_ascii_case("LIVE")
-                        || text.eq_ignore_ascii_case("TRỰC TIẾP")
-                    {
-                        is_live = true;
-                    } else if duration == 0 {
-                        duration = parse_clock_duration(text);
-                    }
-                }
-            }
-        }
-    }
-    if !is_live && duration > 0 && duration <= 60 {
+    if filter_short_duration && !is_live && duration > 0 && duration <= 60 {
         return None;
     }
+
+    let now_ts = current_unix_ts();
+    let published_at = if is_live {
+        Some(now_ts)
+    } else {
+        estimate_published_at(&published_text, now_ts)
+    };
 
     Some(YtVideo {
         id,
@@ -1010,10 +1137,363 @@ fn parse_lockup_video(obj: &serde_json::Value) -> Option<YtVideo> {
         thumbnail,
         duration,
         view_count,
-        published_at: None,
+        published_at,
         published_text,
         is_live,
     })
+}
+
+fn parse_channel_video_renderer(obj: &serde_json::Value) -> Option<YtVideo> {
+    if obj.get("upcomingEventData").is_some() {
+        return None;
+    }
+    let id = obj
+        .get("videoId")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| valid_video_id(s))?
+        .to_owned();
+    if let Some(url) = obj
+        .pointer("/navigationEndpoint/commandMetadata/webCommandMetadata/url")
+        .and_then(serde_json::Value::as_str)
+    {
+        if url.starts_with("/shorts/") {
+            return None;
+        }
+    }
+    let title = obj.get("title").map(extract_text_value).unwrap_or_default();
+    if title.is_empty() {
+        return None;
+    }
+
+    let byline = obj
+        .get("shortBylineText")
+        .or_else(|| obj.get("longBylineText"))
+        .or_else(|| obj.get("ownerText"));
+    let channel_name = byline
+        .map(extract_text_value)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "YouTube".to_owned());
+    let channel_id = byline
+        .and_then(|b| b.pointer("/runs/0/navigationEndpoint/browseEndpoint/browseId"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|c| valid_channel_id(c))
+        .unwrap_or("")
+        .to_owned();
+    let channel_avatar = best_source_url(
+        obj.pointer("/channelThumbnailSupportedRenderers/channelThumbnailWithLinkRenderer/thumbnail/thumbnails")
+            .or_else(|| obj.pointer("/channelThumbnail/thumbnails"))
+            .and_then(serde_json::Value::as_array),
+    );
+    let channel_verified = obj
+        .get("ownerBadges")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|badges| {
+            badges.iter().any(|b| {
+                let style = b
+                    .pointer("/metadataBadgeRenderer/style")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                style.contains("VERIFIED") || style.contains("ARTIST")
+            })
+        });
+
+    let thumbnail = {
+        let found = best_source_url(
+            obj.pointer("/thumbnail/thumbnails")
+                .and_then(serde_json::Value::as_array),
+        );
+        if found.is_empty() {
+            format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")
+        } else {
+            found
+        }
+    };
+
+    let mut is_live = false;
+    let mut is_short = false;
+    let mut overlay_duration = 0u32;
+    if let Some(badges) = obj.get("badges").and_then(serde_json::Value::as_array) {
+        for b in badges {
+            let style = b
+                .pointer("/metadataBadgeRenderer/style")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let label = b
+                .pointer("/metadataBadgeRenderer/label")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if is_live_badge_style(style) || is_live_badge_text(label) {
+                is_live = true;
+            }
+        }
+    }
+    if let Some(overlays) = obj
+        .get("thumbnailOverlays")
+        .and_then(serde_json::Value::as_array)
+    {
+        for ov in overlays {
+            let Some(ts) = ov.get("thumbnailOverlayTimeStatusRenderer") else {
+                continue;
+            };
+            let style = ts
+                .get("style")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let text = ts.get("text").map(extract_text_value).unwrap_or_default();
+            if style.eq_ignore_ascii_case("SHORTS") || text.eq_ignore_ascii_case("SHORTS") {
+                is_short = true;
+            } else if is_live_badge_style(style) || is_live_badge_text(&text) {
+                is_live = true;
+            } else if overlay_duration == 0 {
+                overlay_duration = parse_clock_duration(&text);
+            }
+        }
+    }
+    if is_short {
+        return None;
+    }
+
+    let length_text = obj
+        .get("lengthText")
+        .map(extract_text_value)
+        .unwrap_or_default();
+    let duration = {
+        let d = parse_clock_duration(&length_text);
+        if d > 0 { d } else { overlay_duration }
+    };
+
+    let view_raw = obj
+        .get("viewCountText")
+        .or_else(|| obj.get("shortViewCountText"))
+        .map(extract_text_value)
+        .unwrap_or_default();
+    let view_lower = view_raw.to_lowercase();
+    if view_lower.contains("đang xem") || view_lower.contains("watching") {
+        is_live = true;
+    }
+    let view_count = if is_live {
+        parse_live_viewer_count(&view_raw)
+    } else {
+        parse_short_views(&view_raw)
+    };
+
+    let published_text = obj
+        .get("publishedTimeText")
+        .map(extract_text_value)
+        .unwrap_or_default();
+    let now_ts = current_unix_ts();
+    let published_at = if is_live {
+        Some(now_ts)
+    } else {
+        estimate_published_at(&published_text, now_ts)
+    };
+
+    Some(YtVideo {
+        id,
+        title,
+        channel_id,
+        channel_name,
+        channel_avatar,
+        channel_verified,
+        thumbnail,
+        duration,
+        view_count,
+        published_at,
+        published_text,
+        is_live,
+    })
+}
+
+#[derive(Debug, Default)]
+struct ParsedChannelTab {
+    videos: Vec<YtVideo>,
+    has_live_tab: bool,
+    streams_params: Option<String>,
+    selected_is_featured: bool,
+    live_tab_resolved: bool,
+    channel_meta: Option<YtChannel>,
+}
+
+fn tab_url_path(tr: &serde_json::Value) -> &str {
+    tr.pointer("/endpoint/commandMetadata/webCommandMetadata/url")
+        .and_then(serde_json::Value::as_str)
+        .map(|u| u.split(['?', '#']).next().unwrap_or(u))
+        .unwrap_or("")
+}
+
+fn collect_channel_tab_videos(
+    node: &serde_json::Value,
+    out: &mut Vec<YtVideo>,
+    seen: &mut HashSet<String>,
+) {
+    if let Some(arr) = node.as_array() {
+        for item in arr {
+            collect_channel_tab_videos(item, out, seen);
+        }
+        return;
+    }
+    let Some(map) = node.as_object() else {
+        return;
+    };
+    for key in ["videoRenderer", "gridVideoRenderer", "compactVideoRenderer"] {
+        if let Some(v) = map.get(key).and_then(parse_channel_video_renderer) {
+            if seen.insert(v.id.clone()) {
+                out.push(v);
+            }
+        }
+    }
+    if let Some(v) = map
+        .get("lockupViewModel")
+        .and_then(|obj| parse_lockup_video_inner(obj, false))
+    {
+        if seen.insert(v.id.clone()) {
+            out.push(v);
+        }
+    }
+    for container_key in [
+        "richGridRenderer",
+        "sectionListRenderer",
+        "itemSectionRenderer",
+        "shelfRenderer",
+        "gridRenderer",
+        "expandedShelfContentsRenderer",
+        "horizontalListRenderer",
+        "richItemRenderer",
+    ] {
+        if let Some(child) = map.get(container_key) {
+            if let Some(contents) = child.get("contents") {
+                collect_channel_tab_videos(contents, out, seen);
+            }
+            if let Some(items) = child.get("items") {
+                collect_channel_tab_videos(items, out, seen);
+            }
+            if let Some(content) = child.get("content") {
+                collect_channel_tab_videos(content, out, seen);
+            }
+        }
+    }
+}
+
+fn parse_channel_meta_from_browse(
+    expected_channel_id: &str,
+    json: &serde_json::Value,
+) -> Option<YtChannel> {
+    let meta = json.pointer("/metadata/channelMetadataRenderer")?;
+    let id = meta
+        .get("externalId")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| valid_channel_id(s) && *s == expected_channel_id)?
+        .to_owned();
+    let name = meta
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if name.is_empty() {
+        return None;
+    }
+    let description = meta
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let handle = meta
+        .get("vanityChannelUrl")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|u| u.rsplit('/').next())
+        .filter(|h| h.starts_with('@'))
+        .map(str::to_owned);
+    let avatar = best_source_url(
+        meta.pointer("/avatar/thumbnails")
+            .and_then(serde_json::Value::as_array),
+    );
+    let banner = best_source_url(
+        json.pointer("/header/pageHeaderRenderer/content/pageHeaderViewModel/banner/imageBannerViewModel/image/sources")
+            .or_else(|| json.pointer("/header/c4TabbedHeaderRenderer/banner/thumbnails"))
+            .and_then(serde_json::Value::as_array),
+    );
+    let verified = json
+        .pointer("/header/pageHeaderRenderer/content/pageHeaderViewModel/title")
+        .map(|v| v.to_string())
+        .is_some_and(|s| s.contains("CHECK_CIRCLE") || s.contains("AUDIO_BADGE"));
+    Some(YtChannel {
+        id,
+        name,
+        handle,
+        avatar,
+        banner,
+        subscriber_count: None,
+        video_count: None,
+        description,
+        verified,
+    })
+}
+
+fn parse_channel_browse_tab(
+    expected_channel_id: &str,
+    json: &serde_json::Value,
+) -> ParsedChannelTab {
+    let mut parsed = ParsedChannelTab {
+        channel_meta: parse_channel_meta_from_browse(expected_channel_id, json),
+        ..ParsedChannelTab::default()
+    };
+    let Some(tabs) = json
+        .pointer("/contents/twoColumnBrowseResultsRenderer/tabs")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return parsed;
+    };
+
+    let mut streams_content: Option<&serde_json::Value> = None;
+    let mut selected_known_tab = false;
+
+    for tab in tabs {
+        let Some(tr) = tab
+            .get("tabRenderer")
+            .or_else(|| tab.pointer("/expandableTabRenderer/tabRenderer"))
+        else {
+            continue;
+        };
+        let url_path = tab_url_path(tr);
+        let is_selected = tr
+            .get("selected")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let content = tr.get("content").filter(|c| {
+            c.get("richGridRenderer").is_some() || c.get("sectionListRenderer").is_some()
+        });
+
+        if url_path.ends_with("/streams") {
+            parsed.has_live_tab = true;
+            if parsed.streams_params.is_none() {
+                parsed.streams_params = tr
+                    .pointer("/endpoint/browseEndpoint/params")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+            if content.is_some() {
+                streams_content = content;
+            }
+        }
+        if is_selected {
+            parsed.selected_is_featured = url_path.ends_with("/featured");
+            selected_known_tab = !url_path.is_empty();
+        }
+    }
+
+    // A known channel page without a Streams tab is not a failed live lookup.
+    // An advertised Streams tab without its content is an incomplete response.
+    parsed.live_tab_resolved = streams_content.is_some()
+        || (!parsed.has_live_tab && parsed.channel_meta.is_some() && selected_known_tab);
+    if let Some(content) = streams_content {
+        let mut seen = HashSet::new();
+        collect_channel_tab_videos(content, &mut parsed.videos, &mut seen);
+        sort_feed_videos(&mut parsed.videos);
+    }
+    parsed
 }
 
 #[derive(Deserialize)]
@@ -1344,7 +1824,7 @@ fn subs_cache_key(subs: &[Subscription]) -> String {
     ids.sort_unstable();
     let mut hasher = DefaultHasher::new();
     ids.hash(&mut hasher);
-    format!("yt:subs:v2:{:x}", hasher.finish())
+    format!("yt:subs:v3:{:x}", hasher.finish())
 }
 
 impl YouTube {
@@ -1642,10 +2122,7 @@ impl YouTube {
                             .pointer("/metadataBadgeRenderer/label")
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or("");
-                        if style.contains("LIVE")
-                            || label.eq_ignore_ascii_case("LIVE")
-                            || label.eq_ignore_ascii_case("TRỰC TIẾP")
-                        {
+                        if is_live_badge_style(style) || is_live_badge_text(label) {
                             is_live = true;
                         }
                     }
@@ -1941,7 +2418,114 @@ impl YouTube {
             }
         }
     }
+}
 
+fn prioritize_live_candidates(
+    mut subs: Vec<Subscription>,
+    channel_latest_rss: &HashMap<String, i64>,
+    limit: usize,
+) -> Vec<Subscription> {
+    subs.sort_by_key(|s| {
+        let name_lower = s.name.to_lowercase();
+        let stream_hint = name_lower.contains("live")
+            || name_lower.contains("stream")
+            || name_lower.contains("gam")
+            || name_lower.contains("bô")
+            || name_lower.contains("bo");
+        let missing_rss = !channel_latest_rss.contains_key(&s.channel_id);
+        let latest_ts = channel_latest_rss.get(&s.channel_id).copied().unwrap_or(0);
+        (!missing_rss, !stream_hint, std::cmp::Reverse(latest_ts))
+    });
+    subs.truncate(limit);
+    subs
+}
+
+fn should_cache_channel(live_failed: bool) -> bool {
+    !live_failed
+}
+
+fn should_cache_subs_live(candidates_len: usize, live_ok: usize) -> bool {
+    candidates_len == live_ok
+}
+
+fn require_resolved_live_tab(tab: ParsedChannelTab) -> Result<ParsedChannelTab> {
+    if tab.live_tab_resolved {
+        Ok(tab)
+    } else {
+        Err(AppError::ProviderUnavailable)
+    }
+}
+
+async fn fetch_channel_browse_json_http(
+    http: &Client,
+    channel_id: &str,
+    params: &str,
+    timeout: Duration,
+) -> Result<serde_json::Value> {
+    let body = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20260101.00.00",
+                "hl": "vi",
+                "gl": "VN"
+            }
+        },
+        "browseId": channel_id,
+        "params": params
+    });
+    let resp = http
+        .post(BROWSE_API_URL)
+        .timeout(timeout)
+        .header("Content-Type", "application/json")
+        .header("User-Agent", INNERTUBE_USER_AGENT)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                AppError::Timeout
+            } else {
+                AppError::ProviderUnavailable
+            }
+        })?;
+    if resp.status().as_u16() == 429 {
+        return Err(AppError::RateLimited);
+    }
+    if !resp.status().is_success() {
+        return Err(AppError::ProviderUnavailable);
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .map_err(|_| AppError::ProviderUnavailable)
+}
+
+async fn fetch_channel_live_tab_http(
+    http: &Client,
+    channel_id: &str,
+    timeout: Duration,
+) -> Result<ParsedChannelTab> {
+    if !valid_channel_id(channel_id) {
+        return Err(AppError::InvalidInput);
+    }
+    let json =
+        fetch_channel_browse_json_http(http, channel_id, CHANNEL_STREAMS_PARAMS, timeout).await?;
+    let parsed = parse_channel_browse_tab(channel_id, &json);
+    if parsed.selected_is_featured {
+        if let Some(dynamic_params) = parsed
+            .streams_params
+            .as_deref()
+            .filter(|p| *p != CHANNEL_STREAMS_PARAMS)
+        {
+            let retry_json =
+                fetch_channel_browse_json_http(http, channel_id, dynamic_params, timeout).await?;
+            return require_resolved_live_tab(parse_channel_browse_tab(channel_id, &retry_json));
+        }
+    }
+    require_resolved_live_tab(parsed)
+}
+
+impl YouTube {
     pub async fn subscriptions_feed(&self, store: &Store, refresh: bool) -> Result<YtFeedResult> {
         let subs = store.list_subscriptions()?;
         if subs.is_empty() {
@@ -2039,66 +2623,65 @@ impl YouTube {
             }
         }
 
-        // Phase 2: Live-tab enrichment so livestreams & stream VODs (often excluded from RSS) appear cleanly.
-        let mut live_candidates: Vec<Subscription> = sub_list;
-        live_candidates.sort_by_key(|s| {
-            let name_lower = s.name.to_lowercase();
-            let stream_hint = name_lower.contains("live")
-                || name_lower.contains("stream")
-                || name_lower.contains("gam")
-                || name_lower.contains("bô")
-                || name_lower.contains("bo");
-            let missing_rss = !channel_latest_rss.contains_key(&s.channel_id);
-            let latest_ts = channel_latest_rss.get(&s.channel_id).copied().unwrap_or(0);
-            (!missing_rss, !stream_hint, latest_ts)
-        });
-        live_candidates.truncate(80);
-
-        let live_sem = Arc::new(Semaphore::new(10));
+        // Phase 2: Direct Innertube /browse live-tab enrichment so livestreams & stream VODs
+        // (often excluded from RSS) appear cleanly even with rustypipe 0.11.4.
+        let live_candidates = prioritize_live_candidates(sub_list, &channel_latest_rss, 120);
+        let live_candidates_len = live_candidates.len();
+        let live_sem = Arc::new(Semaphore::new(12));
         let mut live_set = tokio::task::JoinSet::new();
         for sub in live_candidates {
-            let client = self.client.clone();
+            let http = self.http.clone();
             let permit_sem = live_sem.clone();
+            let ch_id = sub.channel_id;
             live_set.spawn(async move {
                 let Ok(_permit) = permit_sem.acquire_owned().await else {
-                    return None;
+                    return (ch_id, Err(AppError::ProviderUnavailable));
                 };
-                let q = client.query().lang(Language::Vi).country(Country::Vn);
-                tokio::time::timeout(
-                    Duration::from_secs(5),
-                    q.channel_videos_tab(&sub.channel_id, ChannelVideoTab::Live),
-                )
-                .await
-                .ok()
-                .and_then(|res| res.ok())
-                .map(|ch| (sub.channel_id, ch))
+                let res = fetch_channel_live_tab_http(&http, &ch_id, Duration::from_secs(6)).await;
+                (ch_id, res)
             });
         }
 
         let mut live_items = Vec::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(9);
+        let mut live_ok = 0usize;
+        let mut live_failures = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         while let Ok(Some(joined)) = tokio::time::timeout_at(deadline, live_set.join_next()).await {
-            if let Ok(Some((ch_id, ch))) = joined {
-                had_success = true;
-                let sub_meta = sub_map.get(&ch_id);
-                let ch_name = sub_meta
-                    .map(|s| s.name.clone())
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or_else(|| ch.name.clone());
-                let ch_avatar = {
-                    let av = best_thumb(&ch.avatar);
-                    if !av.is_empty() {
-                        av
-                    } else {
-                        sub_meta.map(|s| s.avatar.clone()).unwrap_or_default()
-                    }
-                };
-                let verified = ch.verification.verified();
-                let mut vids: Vec<YtVideo> =
-                    map_videos(ch.content.items).into_iter().take(6).collect();
-                backfill_channel_meta(&mut vids, &ch_id, &ch_name, &ch_avatar, verified);
-                live_items.extend(vids);
+            match joined {
+                Ok((ch_id, Ok(tab))) => {
+                    had_success = true;
+                    live_ok += 1;
+                    let sub_meta = sub_map.get(&ch_id);
+                    let meta_fallback = tab.channel_meta.as_ref();
+                    let ch_name = sub_meta
+                        .map(|s| s.name.clone())
+                        .filter(|n| !n.is_empty())
+                        .or_else(|| meta_fallback.map(|m| m.name.clone()))
+                        .unwrap_or_default();
+                    let ch_avatar = sub_meta
+                        .map(|s| s.avatar.clone())
+                        .filter(|a| !a.is_empty())
+                        .or_else(|| meta_fallback.map(|m| m.avatar.clone()))
+                        .unwrap_or_default();
+                    let verified = meta_fallback.is_some_and(|m| m.verified);
+                    let mut vids: Vec<YtVideo> = tab.videos.into_iter().take(6).collect();
+                    backfill_channel_meta(&mut vids, &ch_id, &ch_name, &ch_avatar, verified);
+                    live_items.extend(vids);
+                }
+                Ok((ch_id, Err(err))) => {
+                    live_failures += 1;
+                    eprintln!("[youtube] subs live tab failed for {ch_id}: {err:?}");
+                }
+                Err(_) => {
+                    live_failures += 1;
+                }
             }
+        }
+        let live_aborted = live_candidates_len.saturating_sub(live_ok + live_failures);
+        if live_aborted > 0 || live_failures > 0 {
+            eprintln!(
+                "[youtube] subs live enrichment incomplete: ok={live_ok}, failed={live_failures}, aborted={live_aborted}"
+            );
         }
         live_set.abort_all();
 
@@ -2117,7 +2700,9 @@ impl YouTube {
             channels: Vec::new(),
             source: CacheSource::Live,
         };
-        if !result.videos.is_empty() {
+        if !result.videos.is_empty()
+            && should_cache_subs_live(live_candidates_len, live_ok)
+        {
             store.cache_put_raw(
                 &key,
                 &serde_json::to_string(&result).map_err(|_| AppError::Storage)?,
@@ -2214,7 +2799,7 @@ impl YouTube {
             }
         };
 
-        let key = format!("yt:channel:v2:{channel_id}");
+        let key = format!("yt:channel:v3:{channel_id}");
         let cache = cached::<YtChannelPage>(store, &key)?;
         if let Some((mut cached, true)) = cache.as_ref().filter(|_| !refresh).cloned() {
             cached.source = CacheSource::Cache;
@@ -2225,34 +2810,41 @@ impl YouTube {
             Duration::from_secs(10),
             q.channel_videos(&channel_id),
         );
-        let live_fut = tokio::time::timeout(
-            Duration::from_secs(10),
-            q.channel_videos_tab(&channel_id, ChannelVideoTab::Live),
-        );
+        let live_fut =
+            fetch_channel_live_tab_http(&self.http, &channel_id, Duration::from_secs(10));
         let (videos_res, live_res) = tokio::join!(videos_fut, live_fut);
         let videos_ch = videos_res.ok().and_then(|r| r.ok());
-        let live_ch = live_res.ok().and_then(|r| r.ok());
+        let live_failed = match &live_res {
+            Ok(_) => false,
+            Err(err) => {
+                eprintln!("[youtube] channel live tab failed for {channel_id}: {err:?}");
+                true
+            }
+        };
+        let live_tab = live_res.ok();
 
-        if let Some(meta_ch) = videos_ch.as_ref().or(live_ch.as_ref()) {
-            let avatar = best_thumb(&meta_ch.avatar);
-            let verified = meta_ch.verification.verified();
-            let channel = YtChannel {
+        let channel_opt = videos_ch
+            .as_ref()
+            .map(|meta_ch| YtChannel {
                 id: meta_ch.id.clone(),
                 name: meta_ch.name.clone(),
                 handle: meta_ch.handle.clone(),
-                avatar: avatar.clone(),
+                avatar: best_thumb(&meta_ch.avatar),
                 banner: best_thumb(&meta_ch.banner),
                 subscriber_count: meta_ch.subscriber_count,
                 video_count: meta_ch.video_count,
                 description: meta_ch.description.clone(),
-                verified,
-            };
+                verified: meta_ch.verification.verified(),
+            })
+            .or_else(|| live_tab.as_ref().and_then(|t| t.channel_meta.clone()));
+
+        if let Some(channel) = channel_opt {
+            let avatar = channel.avatar.clone();
+            let verified = channel.verified;
             let mut reg_videos = videos_ch
                 .map(|c| map_videos(c.content.items))
                 .unwrap_or_default();
-            let mut live_videos = live_ch
-                .map(|c| map_videos(c.content.items))
-                .unwrap_or_default();
+            let mut live_videos = live_tab.map(|t| t.videos).unwrap_or_default();
             backfill_channel_meta(&mut reg_videos, &channel.id, &channel.name, &avatar, verified);
             backfill_channel_meta(&mut live_videos, &channel.id, &channel.name, &avatar, verified);
 
@@ -2260,11 +2852,14 @@ impl YouTube {
                 channel,
                 videos: merge_videos_and_streams(reg_videos, live_videos),
                 source: CacheSource::Live,
+                live_tab_complete: !live_failed,
             };
-            store.cache_put_raw(
-                &key,
-                &serde_json::to_string(&page).map_err(|_| AppError::Storage)?,
-            )?;
+            if should_cache_channel(live_failed) {
+                store.cache_put_raw(
+                    &key,
+                    &serde_json::to_string(&page).map_err(|_| AppError::Storage)?,
+                )?;
+            }
             Ok(page)
         } else {
             if let Some((mut cached, _)) = cache {
@@ -3053,5 +3648,332 @@ mod tests {
             !top.messages.is_empty() || !live.messages.is_empty(),
             "expected real live chat messages from {vid}"
         );
+    }
+
+    #[test]
+    fn live_badge_text_supports_unicode_vietnamese() {
+        assert!(is_live_badge_text("LIVE"));
+        assert!(is_live_badge_text("Live now"));
+        assert!(is_live_badge_text("Trực tiếp"));
+        assert!(is_live_badge_text("TRỰC TIẾP"));
+        assert!(is_live_badge_text("Đang phát trực tiếp"));
+        assert!(!is_live_badge_text("12:34"));
+        assert!(!is_live_badge_text("SHORTS"));
+        assert!(is_live_badge_style("BADGE_STYLE_TYPE_LIVE_NOW"));
+        assert_eq!(parse_live_viewer_count("1.234 người đang xem"), Some(1234));
+        assert_eq!(parse_live_viewer_count("1,2 N người đang xem"), Some(1200));
+        assert_eq!(parse_live_viewer_count("2.5K watching"), Some(2500));
+    }
+
+    #[test]
+    fn parse_channel_browse_tab_parses_live_video_renderer_and_ignores_unselected_featured() {
+        let ch_id = "UC1234567890123456789012";
+        let payload = serde_json::json!({
+            "metadata": {
+                "channelMetadataRenderer": {
+                    "externalId": ch_id,
+                    "title": "Kênh Test Live",
+                    "description": "Mô tả",
+                    "vanityChannelUrl": "http://www.youtube.com/@kenhtestlive",
+                    "avatar": { "thumbnails": [{ "url": "https://yt3.ggpht.com/avatar.jpg" }] }
+                }
+            },
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [
+                        {
+                            "tabRenderer": {
+                                "selected": false,
+                                "endpoint": { "commandMetadata": { "webCommandMetadata": { "url": "/@kenhtestlive/featured" } } },
+                                "content": {
+                                    "sectionListRenderer": { "contents": [] }
+                                }
+                            }
+                        },
+                        {
+                            "tabRenderer": {
+                                "selected": true,
+                                "endpoint": {
+                                    "commandMetadata": { "webCommandMetadata": { "url": "/@kenhtestlive/streams?view=0" } },
+                                    "browseEndpoint": { "params": "EgdzdHJlYW1z8gYECgJ6AA==" }
+                                },
+                                "content": {
+                                    "richGridRenderer": {
+                                        "contents": [
+                                            {
+                                                "richItemRenderer": {
+                                                    "content": {
+                                                        "videoRenderer": {
+                                                            "videoId": "liveVid0001",
+                                                            "title": { "runs": [{ "text": "Đang phát game buổi tối" }] },
+                                                            "badges": [{
+                                                                "metadataBadgeRenderer": {
+                                                                    "style": "BADGE_STYLE_TYPE_LIVE_NOW",
+                                                                    "label": "Trực tiếp"
+                                                                }
+                                                            }],
+                                                            "viewCountText": {
+                                                                "runs": [{ "text": "1.234" }, { "text": " người đang xem" }]
+                                                            },
+                                                            "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/liveVid0001/hqdefault.jpg" }] }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            {
+                                                "richItemRenderer": {
+                                                    "content": {
+                                                        "videoRenderer": {
+                                                            "videoId": "upcomVid002",
+                                                            "title": { "simpleText": "Live sắp phát" },
+                                                            "upcomingEventData": { "startTime": "1800000000" }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            {
+                                                "richItemRenderer": {
+                                                    "content": {
+                                                        "videoRenderer": {
+                                                            "videoId": "vodVid00003",
+                                                            "title": { "simpleText": "Stream cũ hôm qua" },
+                                                            "lengthText": { "simpleText": "1:23:45" },
+                                                            "viewCountText": { "simpleText": "5,6 N lượt xem" },
+                                                            "publishedTimeText": { "simpleText": "Đã phát trực tiếp 2 ngày trước" }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let parsed = parse_channel_browse_tab(ch_id, &payload);
+        assert!(parsed.has_live_tab);
+        assert!(!parsed.selected_is_featured);
+        assert_eq!(parsed.streams_params.as_deref(), Some("EgdzdHJlYW1z8gYECgJ6AA=="));
+        assert_eq!(parsed.channel_meta.as_ref().map(|c| c.name.as_str()), Some("Kênh Test Live"));
+        assert_eq!(parsed.videos.len(), 2);
+        assert_eq!(parsed.videos[0].id, "liveVid0001");
+        assert!(parsed.videos[0].is_live);
+        assert_eq!(parsed.videos[0].view_count, Some(1234));
+        assert!(parsed.videos[0].published_at.is_some());
+        assert_eq!(parsed.videos[1].id, "vodVid00003");
+        assert!(!parsed.videos[1].is_live);
+        assert_eq!(parsed.videos[1].duration, 5025);
+    }
+
+    #[test]
+    fn parse_channel_browse_tab_parses_lockup_live_and_short_vod() {
+        let ch_id = "UC1234567890123456789012";
+        let payload = serde_json::json!({
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [
+                        {
+                            "tabRenderer": {
+                                "selected": true,
+                                "endpoint": { "commandMetadata": { "webCommandMetadata": { "url": "/channel/UC1234567890123456789012/streams" } } },
+                                "content": {
+                                    "richGridRenderer": {
+                                        "contents": [
+                                            {
+                                                "richItemRenderer": {
+                                                    "content": {
+                                                        "lockupViewModel": {
+                                                            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                                            "contentId": "lockLive001",
+                                                            "metadata": {
+                                                                "lockupMetadataViewModel": {
+                                                                    "title": { "content": "Phiên live Lockup" },
+                                                                    "metadata": {
+                                                                        "contentMetadataViewModel": {
+                                                                            "metadataRows": [
+                                                                                { "metadataParts": [{ "text": { "content": "1,2 N người đang xem" } }] }
+                                                                            ]
+                                                                        }
+                                                                    }
+                                                                }
+                                                            },
+                                                            "contentImage": {
+                                                                "thumbnailViewModel": {
+                                                                    "image": { "sources": [{ "url": "https://i.ytimg.com/vi/lockLive001/hqdefault.jpg" }] },
+                                                                    "overlays": [{
+                                                                        "thumbnailOverlayBadgeViewModel": {
+                                                                            "thumbnailBadges": [{
+                                                                                "thumbnailBadgeViewModel": {
+                                                                                    "text": "Trực tiếp",
+                                                                                    "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE"
+                                                                                }
+                                                                            }]
+                                                                        }
+                                                                    }]
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            {
+                                                "richItemRenderer": {
+                                                    "content": {
+                                                        "lockupViewModel": {
+                                                            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                                            "contentId": "lockVod0002",
+                                                            "metadata": {
+                                                                "lockupMetadataViewModel": {
+                                                                    "title": { "content": "Clip ngắn live 45s" },
+                                                                    "metadata": {
+                                                                        "contentMetadataViewModel": {
+                                                                            "metadataRows": [
+                                                                                { "metadataParts": [{ "text": { "content": "2 N lượt xem" } }, { "text": { "content": "3 giờ trước" } }] }
+                                                                            ]
+                                                                        }
+                                                                    }
+                                                                }
+                                                            },
+                                                            "contentImage": {
+                                                                "thumbnailViewModel": {
+                                                                    "overlays": [{
+                                                                        "thumbnailBottomOverlayViewModel": {
+                                                                            "badges": [{
+                                                                                "thumbnailBadgeViewModel": { "text": "0:45" }
+                                                                            }]
+                                                                        }
+                                                                    }]
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let parsed = parse_channel_browse_tab(ch_id, &payload);
+        assert_eq!(parsed.videos.len(), 2);
+        assert_eq!(parsed.videos[0].id, "lockLive001");
+        assert!(parsed.videos[0].is_live);
+        assert_eq!(parsed.videos[0].channel_name, "YouTube");
+        assert_eq!(parsed.videos[0].view_count, Some(1200));
+        assert!(parsed.videos[0].published_at.is_some());
+        assert_eq!(parsed.videos[1].id, "lockVod0002");
+        assert_eq!(parsed.videos[1].duration, 45);
+        assert!(!parsed.videos[1].is_live);
+    }
+
+    #[test]
+    fn parse_channel_browse_tab_detects_featured_fallback_with_dynamic_params() {
+        let ch_id = "UC1234567890123456789012";
+        let payload = serde_json::json!({
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [
+                        {
+                            "tabRenderer": {
+                                "selected": true,
+                                "endpoint": { "commandMetadata": { "webCommandMetadata": { "url": "/@demo/featured" } } },
+                                "content": {
+                                    "sectionListRenderer": {
+                                        "contents": [{
+                                            "videoRenderer": {
+                                                "videoId": "featVid0001",
+                                                "title": { "simpleText": "Video trang chủ không phải tab live" }
+                                            }
+                                        }]
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "tabRenderer": {
+                                "selected": false,
+                                "endpoint": {
+                                    "commandMetadata": { "webCommandMetadata": { "url": "/@demo/streams" } },
+                                    "browseEndpoint": { "params": "CUSTOM_STREAMS_PARAMS==" }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let parsed = parse_channel_browse_tab(ch_id, &payload);
+        assert!(parsed.selected_is_featured);
+        assert!(parsed.has_live_tab);
+        assert_eq!(parsed.streams_params.as_deref(), Some("CUSTOM_STREAMS_PARAMS=="));
+        assert!(parsed.videos.is_empty());
+        assert!(require_resolved_live_tab(parsed).is_err());
+    }
+
+    #[test]
+    fn resolves_empty_streams_and_channels_without_streams_but_not_unknown_payloads() {
+        let id = "UC1234567890123456789012";
+        let mut response = serde_json::json!({
+            "metadata": { "channelMetadataRenderer": { "externalId": id, "title": "Kênh" } },
+            "contents": { "twoColumnBrowseResultsRenderer": { "tabs": [{
+                "tabRenderer": {
+                    "selected": true,
+                    "endpoint": { "commandMetadata": { "webCommandMetadata": { "url": "/@test/featured" } } },
+                    "content": { "sectionListRenderer": { "contents": [] } }
+                }
+            }] } }
+        });
+        let no_streams = require_resolved_live_tab(parse_channel_browse_tab(id, &response)).unwrap();
+        assert!(no_streams.videos.is_empty());
+        response["contents"]["twoColumnBrowseResultsRenderer"]["tabs"][0]["tabRenderer"]["endpoint"]
+            ["commandMetadata"]["webCommandMetadata"]["url"] = serde_json::json!("/@test/streams");
+        let empty_streams = require_resolved_live_tab(parse_channel_browse_tab(id, &response)).unwrap();
+        assert!(empty_streams.videos.is_empty());
+        assert!(require_resolved_live_tab(parse_channel_browse_tab(id, &serde_json::json!({}))).is_err());
+    }
+
+    #[test]
+    fn prioritize_live_candidates_orders_recent_rss_first() {
+        let mk = |id: &str, name: &str| Subscription {
+            channel_id: id.to_owned(),
+            name: name.to_owned(),
+            avatar: String::new(),
+            handle: String::new(),
+            subscribed_at: 0,
+        };
+        let subs = vec![
+            mk("old", "Kênh Cũ"),
+            mk("new", "Kênh Mới"),
+            mk("hint", "Kênh Stream"),
+            mk("miss", "Kênh Không RSS"),
+        ];
+        let mut latest = HashMap::new();
+        latest.insert("old".to_owned(), 100);
+        latest.insert("new".to_owned(), 999);
+        latest.insert("hint".to_owned(), 50);
+
+        let ordered: Vec<String> = prioritize_live_candidates(subs, &latest, 3)
+            .into_iter()
+            .map(|s| s.channel_id)
+            .collect();
+        assert_eq!(ordered, vec!["miss", "hint", "new"]);
+    }
+
+    #[test]
+    fn cache_guards_skip_incomplete_live_results() {
+        assert!(should_cache_channel(false));
+        assert!(!should_cache_channel(true));
+        assert!(should_cache_subs_live(0, 0));
+        assert!(should_cache_subs_live(10, 10));
+        assert!(!should_cache_subs_live(10, 8)); // failures or deadline cancellation
+        assert!(!should_cache_subs_live(10, 1));
+        assert!(!should_cache_subs_live(10, 0));
     }
 }

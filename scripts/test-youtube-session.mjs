@@ -33,6 +33,8 @@ try {
       let callbackId = 0;
       const callbacks = new Map();
       window.sessionCommands = [];
+      let nativeState = { id: "", title: "", artist: "", image: "", source: "music", playing: false, position: 0, duration: 0, sleepRemaining: 0, error: "" };
+      let nativeClock = Date.now();
       window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
       window.__TAURI_INTERNALS__ = {
         metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
@@ -56,7 +58,19 @@ try {
           if (command === "get_lyrics") return { syncedLyrics: "", plainLyrics: "", source: null };
           if (command === "google_oauth_status") return { configured: false, connected: false, platform: "desktop", lastSyncedAt: null };
           if (command === "system_insets") return { top: 0, bottom: 0 };
-          if (command === "native_player") return { id: "", title: "", artist: "", playing: false, position: 0, duration: 0, sleepRemaining: 0, error: "" };
+          if (command === "start_native_video") { nativeState = { ...nativeState, ...args.track, source: "youtube-video", playing: true, position: 0 }; nativeClock = Date.now(); return null; }
+          if (command === "native_player") {
+            const now = Date.now();
+            if (nativeState.playing) nativeState.position += (now - nativeClock) / 1000;
+            nativeClock = now;
+            const payload = args.payload || {};
+            if (args.action === "video_control" && payload.id === nativeState.id) {
+              if (payload.command === "play") nativeState.playing = true;
+              if (payload.command === "pause") nativeState.playing = false;
+              if (payload.command === "seek") nativeState.position = payload.position;
+            }
+            return { ...nativeState };
+          }
           return null;
         },
       };
@@ -72,6 +86,31 @@ try {
     catch (e) { console.log("STARTUP", await page.locator("main").innerText(), await page.evaluate(() => window.sessionCommands), errors); throw e; }
     const video = page.locator("video.yt-video-el");
     const footer = page.locator("footer.player");
+    if (mobile) {
+      // Contract test for the native controller UI only. Real media, widgets and
+      // Android lifecycle are covered by YouTubeBackgroundIntegrationTest.
+      await expect(page.locator(".yt-native-player")).toBeVisible();
+      await expect(page.locator("video.yt-video-el")).toHaveCount(0);
+      await expect(footer).toHaveAttribute("data-playback-source", "youtube");
+      await expect(footer.locator(".player-track-info strong")).toHaveText("Video kiểm tra 1");
+      await expect.poll(() => page.locator(".yt-native-player button[aria-label='Tạm dừng video']").count()).toBe(1);
+      await page.locator(".yt-native-player button[aria-label='Tạm dừng video']").click();
+      await expect(page.locator(".yt-native-player button[aria-label='Phát video']")).toBeVisible();
+      await page.locator(".yt-native-player button[aria-label='Phát video']").click();
+      await expect(page.locator(".yt-native-player button[aria-label='Tạm dừng video']")).toBeVisible();
+      await page.locator(".yt-native-player button[aria-label='Thu nhỏ và quay lại']").click();
+      const miniBox = await page.locator(".yt-player-portal-host").boundingBox();
+      const nativeBox = await page.locator(".yt-native-player").boundingBox();
+      assert(nativeBox.height <= miniBox.height + 1, "Native controller overflowed its minimized container");
+      await nav.getByRole("button", { name: "Trang chủ", exact: true }).click();
+      await expect(page.locator(".widget-deck-section")).toContainText("Video kiểm tra 1");
+      await expect(footer.locator(".player-track-info strong")).toHaveText("Video kiểm tra 1");
+      assert.equal(await page.evaluate(() => window.sessionCommands.filter(c => c === "start_native_video").length), 1);
+      assert.deepEqual(errors, []);
+      console.log("PASS Android controller contract: one native session, shared footer and home widget, play/pause without a second WebView video");
+      await page.close();
+      continue;
+    }
     await expect.poll(() => video.evaluate(v => !v.paused && v.currentTime > 0.4)).toBe(true);
     await expect.poll(() => page.locator("audio").evaluateAll(elements => elements.every(el => el.paused))).toBe(true);
     await expect(footer).toHaveAttribute("data-playback-source", "youtube");
@@ -116,6 +155,7 @@ try {
       await footer.getByRole("slider", { name: "Vị trí phát", exact: true }).press("Home");
       await expect.poll(() => video.evaluate(v => v.currentTime)).toBeLessThan(2);
       await footer.getByRole("slider", { name: "Âm lượng", exact: true }).press("Home");
+      await expect.poll(() => video.evaluate(v => v.volume)).toBe(0);
       await footer.getByRole("slider", { name: "Âm lượng", exact: true }).press("ArrowRight");
       await expect.poll(() => video.evaluate(v => v.volume)).toBeCloseTo(0.01, 2);
     }

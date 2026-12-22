@@ -22,6 +22,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock3,
+  Cloud,
   Compass,
   Disc3,
   Download,
@@ -123,6 +124,8 @@ import {
   backendMessage,
   decorate,
   directAudius,
+  directSoundCloud,
+  isSoundCloudUrl,
   native,
   online,
   persistentLocal,
@@ -134,6 +137,7 @@ import {
   type LibraryState,
   type LyricsResult,
   type Playlist,
+  type SoundCloudPlaylist,
 } from "./backend";
 import {
   HomeWidgetDeck,
@@ -142,6 +146,11 @@ import {
 import { FullPlayerModal, type FullPlayerTab } from "./components/FullPlayerModal";
 import { PullToRefresh } from "./components/PullToRefresh";
 import { SyncedLyricsView } from "./components/SyncedLyricsView";
+import {
+  SoundCloudCatalog,
+  SoundCloudLinkCard,
+  SoundCloudView,
+} from "./components/SoundCloudView";
 import { YouTubeView } from "./components/YouTubeView";
 import {
   AURA_QUICK_THEMES,
@@ -214,6 +223,7 @@ const DISCOVERY_DEMO_POOL: Track[] = [
 type Page =
   | "home"
   | "youtube"
+  | "soundcloud"
   | "search"
   | "widgets"
   | "library"
@@ -384,7 +394,11 @@ function MobileMiniProgress({ fallbackDuration, youtube = false }: { fallbackDur
 export default function App() {
   const [page, setPage] = useState<Page>("home");
   const [query, setQuery] = useState("");
-  const [searchSource, setSearchSource] = useState<"audius" | "youtube">("youtube");
+  const [searchSource, setSearchSource] = useState<
+    "all" | "youtube" | "soundcloud" | "audius"
+  >("all");
+  const [pendingScPlaylist, setPendingScPlaylist] =
+    useState<SoundCloudPlaylist | null>(null);
   const [favorites, setFavorites] = useState<string[]>(() =>
     native ? [] : saved("dmusic-favorites", []),
   );
@@ -516,6 +530,7 @@ export default function App() {
   const [ytMounted, setYtMounted] = useState(false);
   const [playbackSource, setPlaybackSource] = useState<"music" | "youtube">("music");
   const [ytPlayback, setYtPlayback] = useState<YouTubePlaybackState | null>(null);
+  const [nativeVideoId, setNativeVideoId] = useState("");
   const ytControls = useRef<YouTubePlaybackControls | null>(null);
   const ytActive = playbackSource === "youtube" && ytPlayback !== null;
   const playbackSourceRef = useRef<"music" | "youtube">(playbackSource);
@@ -639,6 +654,77 @@ export default function App() {
     [],
   );
   const objectUrls = useRef(new Set<string>());
+  const hlsDecksRef = useRef<{
+    A: { destroy: () => void } | null;
+    B: { destroy: () => void } | null;
+  }>({ A: null, B: null });
+  const deckAttachTokenRef = useRef<{ A: number; B: number }>({ A: 0, B: 0 });
+  const detachHlsDeck = useCallback((deck: "A" | "B") => {
+    deckAttachTokenRef.current[deck]++;
+    const inst = hlsDecksRef.current[deck];
+    if (inst) {
+      try {
+        inst.destroy();
+      } catch {
+        // ignore teardown errors
+      }
+      hlsDecksRef.current[deck] = null;
+    }
+  }, []);
+  const attachAudioSource = useCallback(
+    async (
+      el: HTMLAudioElement,
+      src: string,
+      deck: "A" | "B",
+      isHls: boolean,
+      onReady?: () => void,
+      isStale?: () => boolean,
+    ): Promise<boolean> => {
+      detachHlsDeck(deck);
+      const attachToken = ++deckAttachTokenRef.current[deck];
+      const stillCurrent = () =>
+        deckAttachTokenRef.current[deck] === attachToken && !isStale?.();
+      if (isHls) {
+        const { default: Hls } = await import("hls.js");
+        if (!stillCurrent()) return false;
+        if (Hls.isSupported()) {
+          const hls = new Hls({
+            enableWorker: true,
+            lowLatencyMode: false,
+            backBufferLength: 60,
+          });
+          hlsDecksRef.current[deck] = hls;
+          hls.loadSource(src);
+          hls.attachMedia(el);
+          if (onReady) {
+            hls.once(Hls.Events.MANIFEST_PARSED, () => {
+              if (stillCurrent()) onReady();
+            });
+          }
+          return true;
+        }
+      }
+      if (!stillCurrent()) return false;
+      el.src = src;
+      if (onReady) {
+        const mark = () => {
+          if (stillCurrent()) onReady();
+        };
+        el.addEventListener("canplay", mark, { once: true });
+        el.addEventListener("loadeddata", mark, { once: true });
+        el.load();
+        if (el.readyState >= 2) mark();
+      }
+      return true;
+    },
+    [detachHlsDeck],
+  );
+  const openSoundCloudPlaylist = useCallback((pl: SoundCloudPlaylist) => {
+    setQuery("");
+    setPendingScPlaylist(pl);
+    setPage("soundcloud");
+    scrollToTop();
+  }, [scrollToTop]);
   const fullPlayerDialog = useRef<HTMLDivElement>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const deckNodesRef = useRef<{
@@ -1278,6 +1364,8 @@ export default function App() {
     const urls = objectUrls.current;
     return () => {
       urls.forEach(URL.revokeObjectURL);
+      detachHlsDeck("A");
+      detachHlsDeck("B");
       audioGraphRef.current = null;
       void audioCtxRef.current?.close();
     };
@@ -1454,9 +1542,11 @@ export default function App() {
       showNotice(
         directAudius(current)
           ? "Chưa phát được từ Audius. Hãy kiểm tra mạng và thử lại."
-          : online(current)
-            ? "Chưa phát được luồng âm thanh. Hãy bấm Phát để thử lại."
-            : "Không phát được file này. Hãy chọn định dạng âm thanh khác.",
+          : directSoundCloud(current)
+            ? "Chưa phát được từ SoundCloud. Hãy kiểm tra mạng và thử lại."
+            : online(current)
+              ? "Chưa phát được luồng âm thanh. Hãy bấm Phát để thử lại."
+              : "Không phát được file này. Hãy chọn định dạng âm thanh khác.",
       );
     }
   }
@@ -1904,11 +1994,27 @@ export default function App() {
           preloadedNextRef.current.ready = true;
         }
       };
-      standbyEl.addEventListener("canplay", markReady, { once: true });
-      standbyEl.addEventListener("loadeddata", markReady, { once: true });
-      standbyEl.src = srcUrl;
-      standbyEl.load();
-      if (standbyEl.readyState >= 2) markReady();
+      const isHls = directSoundCloud(nextTrack) || srcUrl.includes(".m3u8");
+      if (isHls) {
+        const attached = await attachAudioSource(
+          standbyEl,
+          srcUrl,
+          targetDeck,
+          true,
+          markReady,
+          () => preloadingForIdRef.current !== nextTrack.id,
+        );
+        if (!attached && preloadedNextRef.current?.trackId === nextTrack.id) {
+          preloadedNextRef.current = null;
+        }
+      } else {
+        detachHlsDeck(targetDeck);
+        standbyEl.addEventListener("canplay", markReady, { once: true });
+        standbyEl.addEventListener("loadeddata", markReady, { once: true });
+        standbyEl.src = srcUrl;
+        standbyEl.load();
+        if (standbyEl.readyState >= 2) markReady();
+      }
     } catch {
       // Preload failure falls back safely to on-demand play at track end.
     } finally {
@@ -1922,7 +2028,7 @@ export default function App() {
     const pre = preloadedNextRef.current;
     if (!pre || pre.trackId !== targetTrack.id) return false;
     const targetEl = getDeckEl(pre.deck);
-    if (!targetEl || !targetEl.src) return false;
+    if (!targetEl || (!targetEl.src && !hlsDecksRef.current[pre.deck])) return false;
 
     const oldEl = getActiveAudio();
     const request = ++pendingPlayback.current;
@@ -2170,12 +2276,14 @@ export default function App() {
       return;
     }
     if (resolvedTrack(track)) {
+      detachHlsDeck("A");
       if (audio.current?.hasAttribute("src")) {
         audio.current.removeAttribute("src");
         audio.current.load();
       }
       void playResolved(track, request, "A");
     } else if (track.url) {
+      detachHlsDeck("A");
       ensureWebAudio("A");
       const player = audio.current;
       if (player) {
@@ -2189,6 +2297,7 @@ export default function App() {
         });
       }
     } else {
+      detachHlsDeck("A");
       if (audio.current?.hasAttribute("src")) {
         audio.current.removeAttribute("src");
         audio.current.load();
@@ -2209,7 +2318,16 @@ export default function App() {
       setCurrent({ ...track, url: src });
       // Keep one owner of the media source. React must not rewrite src while play() waits.
       player.crossOrigin = "anonymous";
-      player.src = src;
+      const isHls = directSoundCloud(track) || src.includes(".m3u8");
+      const attached = await attachAudioSource(
+        player,
+        src,
+        deck,
+        isHls,
+        undefined,
+        () => request !== pendingPlayback.current,
+      );
+      if (!attached || request !== pendingPlayback.current || !player) return;
       player.volume = volume;
       await player.play();
 
@@ -2241,9 +2359,11 @@ export default function App() {
           error instanceof DOMException
             ? directAudius(track)
               ? "Chưa phát được từ Audius. Hãy bấm Phát để thử lại."
-              : online(track)
-                ? "Chưa phát được từ YouTube Music. Hãy bấm Phát để thử lại."
-                : "Chưa phát được file này. Hãy bấm Phát để thử lại."
+              : directSoundCloud(track)
+                ? "Chưa phát được từ SoundCloud. Hãy bấm Phát để thử lại."
+                : online(track)
+                  ? "Chưa phát được từ YouTube Music. Hãy bấm Phát để thử lại."
+                  : "Chưa phát được file này. Hãy bấm Phát để thử lại."
             : backendMessage(error),
         );
       }
@@ -2506,9 +2626,11 @@ export default function App() {
         showNotice(
           directAudius(current)
             ? "Mất kết nối với Audius. Hãy bấm Phát để thử lại."
-            : online(current)
-              ? "Mất kết nối luồng YouTube. Hãy bấm Phát để thử lại."
-              : "Không đọc được file âm thanh. Hãy chọn file khác.",
+            : directSoundCloud(current)
+              ? "Mất kết nối với SoundCloud. Hãy bấm Phát để thử lại."
+              : online(current)
+                ? "Mất kết nối luồng YouTube. Hãy bấm Phát để thử lại."
+                : "Không đọc được file âm thanh. Hãy chọn file khác.",
         );
       } else {
         showNotice("Không đọc được file âm thanh. Hãy chọn file khác.");
@@ -3111,6 +3233,8 @@ export default function App() {
       try {
         const state = await backend.player("state");
         if (disposed) return;
+        const videoId = state.source === "youtube-video" ? state.id : "";
+        setNativeVideoId(previous => previous === videoId ? previous : videoId);
         const nextSleep = state.sleepRemaining > 0 ? state.sleepRemaining : null;
         setSleepRemainingSec(prev => prev === nextSleep ? prev : nextSleep);
         if (state.sleepRemaining > 0) nativeSleepActive.current = true;
@@ -3121,13 +3245,14 @@ export default function App() {
           autoRadioGenRef.current++;
           setSleepMinutesState(null);
         }
-        if (state.id && !nativeStarting.current) {
+        const controlledVideo = state.source === "youtube-video" && ytControls.current !== null;
+        if (state.id && !nativeStarting.current && !controlledVideo) {
           nativeReady.current = state.id;
           const idxInPlay = queueStateRef.current.playQueue.findIndex((t) => t.id === state.id);
           if (idxInPlay >= 0 && idxInPlay !== queueStateRef.current.currentIndex) {
             commitQueueState({ ...queueStateRef.current, currentIndex: idxInPlay }, false);
           }
-          setCurrent(prev => prev.id === state.id ? (prev.url === "native:player" ? prev : { ...prev, url: "native:player" }) : { ...(liveQueue.current.find(t => t.id === state.id) ?? { id: state.id, title: state.title, artist: state.artist, image: "", duration: state.duration, album: "" }), url: "native:player" });
+          setCurrent(prev => prev.id === state.id ? (prev.url === "native:player" ? prev : { ...prev, url: "native:player" }) : { ...(liveQueue.current.find(t => t.id === state.id) ?? { id: state.id, title: state.title, artist: state.artist, image: state.image || "", duration: state.duration, album: state.source === "youtube-video" ? "YouTube" : "" }), url: "native:player" });
           setPlaying(prev => prev === state.playing ? prev : state.playing);
           if (state.cycleEnded && lastAndroidCycleEndId.current !== state.id) {
             lastAndroidCycleEndId.current = state.id;
@@ -3172,14 +3297,16 @@ export default function App() {
     return () => { for (const action of ["play", "pause", "previoustrack", "nexttrack", "seekto"] as MediaSessionAction[]) navigator.mediaSession.setActionHandler(action, null); };
   }, [current, playing, queue, shuffle, ytActive, ytPlayback]);
 
+  const widgetYouTube = android && ytActive;
   const widgetProps = {
-    current,
-    queue,
-    quickPicks: widgetQuickPicks,
+    youtube: widgetYouTube,
+    current: widgetYouTube ? { ...ytPlayback, album: "YouTube" } : current,
+    queue: widgetYouTube ? [] : queue,
+    quickPicks: widgetYouTube ? [] : widgetQuickPicks,
     playlists: widgetPlaylistsPayload,
-    playing,
-    duration,
-    liked,
+    playing: widgetYouTube ? ytPlayback.playing : playing,
+    duration: widgetYouTube ? ytPlayback.duration : duration,
+    liked: widgetYouTube ? favorites.includes(ytPlayback.id) : liked,
     favoritesCount: favorites.length,
     analyser,
     reduced,
@@ -3191,8 +3318,8 @@ export default function App() {
     customAuraColor,
     glassTuning,
     widgetAppearance,
-    syncedLyrics: lyricsData.result?.syncedLyrics || current.syncedLyrics || "",
-    plainLyrics: lyricsData.result?.plainLyrics || "",
+    syncedLyrics: widgetYouTube ? "" : lyricsData.result?.syncedLyrics || current.syncedLyrics || "",
+    plainLyrics: widgetYouTube ? "" : lyricsData.result?.plainLyrics || "",
     isAndroid: android,
     systemWidgetPinned,
     pinnedWidgets,
@@ -3270,9 +3397,11 @@ export default function App() {
                     ? " · YouTube"
                     : online(track)
                       ? " · YouTube Music"
-                      : directAudius(track)
-                        ? " · Audius"
-                        : ""}
+                      : directSoundCloud(track)
+                        ? " · SoundCloud"
+                        : directAudius(track)
+                          ? " · Audius"
+                          : ""}
                 </small>
               </span>
             </button>
@@ -3449,7 +3578,23 @@ export default function App() {
   }
 
   function renderContent() {
-    if (native && query.trim()) {
+    const trimmedQuery = query.trim();
+    if (trimmedQuery && isSoundCloudUrl(trimmedQuery)) {
+      return (
+        <>
+          <div className="page-title">
+            <h1>Mở liên kết SoundCloud</h1>
+            <p>Phát trực tiếp bài hát hoặc mở playlist từ đường dẫn bạn dán</p>
+          </div>
+          <SoundCloudLinkCard
+            url={trimmedQuery}
+            onPlayTrack={(track, list) => choose(track, list)}
+            onOpenPlaylist={openSoundCloudPlaylist}
+          />
+        </>
+      );
+    }
+    if (native && trimmedQuery) {
       const savedMatches = matching.filter((track) => !track.id.startsWith("demo-"));
       return (
         <>
@@ -3458,7 +3603,9 @@ export default function App() {
             value={searchSource}
             onValueChange={setSearchSource}
             options={[
+              { value: "all", label: "Tất cả" },
               { value: "youtube", label: "YouTube Music & YT" },
+              { value: "soundcloud", label: "SoundCloud" },
               { value: "audius", label: "Audius" },
             ]}
           />
@@ -3466,15 +3613,48 @@ export default function App() {
             <>
               <div className="page-title">
                 <h1>Kết quả tìm kiếm</h1>
-                <p>{query.trim()}</p>
+                <p>{trimmedQuery}</p>
               </div>
-              <AudiusCatalog query={query.trim()} renderTracks={trackRows} />
+              <AudiusCatalog query={trimmedQuery} renderTracks={trackRows} />
               {savedMatches.length > 0 && (
                 <section className="catalog-section">
                   <div className="section-heading"><h2>Trong thư viện của bạn</h2></div>
                   {trackRows(savedMatches)}
                 </section>
               )}
+            </>
+          ) : searchSource === "soundcloud" ? (
+            <>
+              <div className="page-title">
+                <h1>Kết quả tìm kiếm</h1>
+                <p>{trimmedQuery}</p>
+              </div>
+              <SoundCloudCatalog
+                query={trimmedQuery}
+                renderTracks={trackRows}
+                onOpenPlaylist={openSoundCloudPlaylist}
+              />
+              {savedMatches.length > 0 && (
+                <section className="catalog-section">
+                  <div className="section-heading"><h2>Trong thư viện của bạn</h2></div>
+                  {trackRows(savedMatches)}
+                </section>
+              )}
+            </>
+          ) : searchSource === "all" ? (
+            <>
+              <OnlineCatalog
+                query={query}
+                enabled={providerEnabled}
+                local={savedMatches}
+                renderTracks={trackRows}
+              />
+              <SoundCloudCatalog
+                query={trimmedQuery}
+                compact
+                renderTracks={trackRows}
+                onOpenPlaylist={openSoundCloudPlaylist}
+              />
             </>
           ) : (
             <OnlineCatalog
@@ -3552,6 +3732,18 @@ export default function App() {
 
     if (page === "youtube") {
       return null;
+    }
+
+    if (page === "soundcloud") {
+      return (
+        <SoundCloudView
+          renderTracks={trackRows}
+          onPlayTrack={(track, list) => choose(track, list)}
+          onPlayPlaylist={(list) => list[0] && choose(list[0], list)}
+          initialPlaylist={pendingScPlaylist}
+          onClearInitialPlaylist={() => setPendingScPlaylist(null)}
+        />
+      );
     }
 
     if (page === "settings") {
@@ -4404,11 +4596,13 @@ export default function App() {
           ? "YouTube · Phát trong DMusic"
           : online(current)
             ? "YouTube Music · Phát trong DMusic"
-            : directAudius(current)
-              ? "Audius · Phát trong DMusic"
-              : current.url || persistentLocal(current)
-                ? "Tệp âm thanh trên thiết bị"
-                : "Bài hát minh họa"}
+            : directSoundCloud(current)
+              ? "SoundCloud · Phát trong DMusic"
+              : directAudius(current)
+                ? "Audius · Phát trong DMusic"
+                : current.url || persistentLocal(current)
+                  ? "Tệp âm thanh trên thiết bị"
+                  : "Bài hát minh họa"}
       </div>
 
       <div className="next-heading">
@@ -4476,7 +4670,12 @@ export default function App() {
   const footerTrack = ytActive ? { ...current, id: ytPlayback.id, title: ytPlayback.title, artist: `YouTube · ${ytPlayback.artist}`, image: ytPlayback.image, duration: ytPlayback.duration } : current;
   const footerPlaying = ytActive ? ytPlayback.playing : playing;
   const footerVolume = ytActive ? ytPlayback.volume : volume;
-  const openActivePlayer = () => { if (ytActive) ytControls.current?.restore(); else setFullPlayer(true); };
+  const openActivePlayer = () => {
+    if (ytActive) ytControls.current?.restore();
+    else if (android && nativeVideoId === current.id) {
+      void backend.player("video_control", { id: nativeVideoId, command: "show" }).catch(error => showNotice(backendMessage(error)));
+    } else setFullPlayer(true);
+  };
   const setActiveVolume = (value: number) => {
     const next = Math.max(0, Math.min(1, value));
     if (ytActive) {
@@ -4598,7 +4797,7 @@ export default function App() {
                 aria-label="Tìm bài hát, nghệ sĩ"
                 size="md"
                 value={query}
-                placeholder="Bạn muốn nghe gì hôm nay?"
+                placeholder="Tìm bài hát, nghệ sĩ hoặc dán link SoundCloud..."
                 clearable
                 clearLabel="Xóa tìm kiếm"
                 start={<Search size={18} />}
@@ -4767,6 +4966,13 @@ export default function App() {
                 onClick={() => navigate("youtube")}
               >
                 <Tv size={19} /> YouTube
+              </button>
+              <button
+                type="button"
+                className={page === "soundcloud" ? "nav-active" : ""}
+                onClick={() => navigate("soundcloud")}
+              >
+                <Cloud size={19} /> SoundCloud
               </button>
               <button
                 type="button"
@@ -5189,7 +5395,7 @@ export default function App() {
                 type="button"
                 className="player-art"
                 onClick={openActivePlayer}
-                aria-label={ytActive ? "Mở lại video YouTube" : "Mở màn hình bài hát"}
+                aria-label={ytActive || (android && nativeVideoId === current.id) ? "Mở lại video YouTube" : "Mở màn hình bài hát"}
               >
                 <Artwork src={footerTrack.image} />
                 <Expand size={18} />
@@ -5539,11 +5745,13 @@ export default function App() {
                 ? "YouTube · Phát trong DMusic"
                 : online(current)
                   ? "YouTube Music · Phát trong DMusic"
-                  : directAudius(current)
-                    ? "Audius · Phát trong DMusic"
-                    : current.url || persistentLocal(current)
-                      ? "Tệp âm thanh trên thiết bị"
-                      : "Bài hát minh họa"
+                  : directSoundCloud(current)
+                    ? "SoundCloud · Phát trong DMusic"
+                    : directAudius(current)
+                      ? "Audius · Phát trong DMusic"
+                      : current.url || persistentLocal(current)
+                        ? "Tệp âm thanh trên thiết bị"
+                        : "Bài hát minh họa"
             }
             onChangeTab={setFullPlayerTab}
             onClose={() => setFullPlayer(false)}
