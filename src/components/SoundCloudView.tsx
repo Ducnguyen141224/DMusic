@@ -339,6 +339,7 @@ export const SoundCloudView = memo(function SoundCloudView({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const reqRef = useRef(0);
+  const activeInitialIdRef = useRef<string | null>(null);
 
   const openPlaylist = useCallback(async (pl: SoundCloudPlaylist, refresh = false) => {
     const id = ++reqRef.current;
@@ -360,7 +361,10 @@ export const SoundCloudView = memo(function SoundCloudView({
     } catch (err) {
       if (reqRef.current === id) setError(backendMessage(err));
     } finally {
-      if (reqRef.current === id) setLoading(false);
+      if (reqRef.current === id) {
+        activeInitialIdRef.current = null;
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -457,11 +461,28 @@ export const SoundCloudView = memo(function SoundCloudView({
     }
   }, [onPlayTrack]);
 
+  const closePlaylistDetail = useCallback(() => {
+    activeInitialIdRef.current = null;
+    setPlaylistDetail(null);
+    if (!home && !searchResults && !activeQuery) {
+      void loadHome(false);
+    }
+  }, [home, searchResults, activeQuery, loadHome]);
+
   useEffect(() => {
     if (initialPlaylist) {
-      void openPlaylist(initialPlaylist);
+      const pl = initialPlaylist;
+      activeInitialIdRef.current = pl.id;
+      void openPlaylist(pl);
       onClearInitialPlaylist?.();
-    } else if (!home && !activeQuery && !playlistDetail) {
+      return;
+    }
+    if (
+      !home &&
+      !activeQuery &&
+      !playlistDetail &&
+      !activeInitialIdRef.current
+    ) {
       void loadHome(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -469,7 +490,7 @@ export const SoundCloudView = memo(function SoundCloudView({
 
   useBackHandler(() => {
     if (playlistDetail) {
-      setPlaylistDetail(null);
+      closePlaylistDetail();
       return true;
     }
     if (resolvedTrack) {
@@ -502,7 +523,7 @@ export const SoundCloudView = memo(function SoundCloudView({
         <button
           type="button"
           className="back-link"
-          onClick={() => setPlaylistDetail(null)}
+          onClick={closePlaylistDetail}
         >
           <ArrowLeft size={16} /> Quay lại SoundCloud
         </button>

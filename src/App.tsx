@@ -644,7 +644,9 @@ export default function App() {
     A: { destroy: () => void } | null;
     B: { destroy: () => void } | null;
   }>({ A: null, B: null });
+  const deckAttachTokenRef = useRef<{ A: number; B: number }>({ A: 0, B: 0 });
   const detachHlsDeck = useCallback((deck: "A" | "B") => {
+    deckAttachTokenRef.current[deck]++;
     const inst = hlsDecksRef.current[deck];
     if (inst) {
       try {
@@ -662,10 +664,15 @@ export default function App() {
       deck: "A" | "B",
       isHls: boolean,
       onReady?: () => void,
-    ) => {
+      isStale?: () => boolean,
+    ): Promise<boolean> => {
       detachHlsDeck(deck);
+      const attachToken = ++deckAttachTokenRef.current[deck];
+      const stillCurrent = () =>
+        deckAttachTokenRef.current[deck] === attachToken && !isStale?.();
       if (isHls) {
         const { default: Hls } = await import("hls.js");
+        if (!stillCurrent()) return false;
         if (Hls.isSupported()) {
           const hls = new Hls({
             enableWorker: true,
@@ -676,19 +683,25 @@ export default function App() {
           hls.loadSource(src);
           hls.attachMedia(el);
           if (onReady) {
-            hls.once(Hls.Events.MANIFEST_PARSED, () => onReady());
+            hls.once(Hls.Events.MANIFEST_PARSED, () => {
+              if (stillCurrent()) onReady();
+            });
           }
-          return;
+          return true;
         }
       }
+      if (!stillCurrent()) return false;
       el.src = src;
       if (onReady) {
-        const mark = () => onReady();
+        const mark = () => {
+          if (stillCurrent()) onReady();
+        };
         el.addEventListener("canplay", mark, { once: true });
         el.addEventListener("loadeddata", mark, { once: true });
         el.load();
         if (el.readyState >= 2) mark();
       }
+      return true;
     },
     [detachHlsDeck],
   );
@@ -1945,7 +1958,17 @@ export default function App() {
       };
       const isHls = directSoundCloud(nextTrack) || srcUrl.includes(".m3u8");
       if (isHls) {
-        await attachAudioSource(standbyEl, srcUrl, targetDeck, true, markReady);
+        const attached = await attachAudioSource(
+          standbyEl,
+          srcUrl,
+          targetDeck,
+          true,
+          markReady,
+          () => preloadingForIdRef.current !== nextTrack.id,
+        );
+        if (!attached && preloadedNextRef.current?.trackId === nextTrack.id) {
+          preloadedNextRef.current = null;
+        }
       } else {
         detachHlsDeck(targetDeck);
         standbyEl.addEventListener("canplay", markReady, { once: true });
@@ -2248,8 +2271,15 @@ export default function App() {
       // Keep one owner of the media source. React must not rewrite src while play() waits.
       player.crossOrigin = "anonymous";
       const isHls = directSoundCloud(track) || src.includes(".m3u8");
-      await attachAudioSource(player, src, deck, isHls);
-      if (request !== pendingPlayback.current || !player) return;
+      const attached = await attachAudioSource(
+        player,
+        src,
+        deck,
+        isHls,
+        undefined,
+        () => request !== pendingPlayback.current,
+      );
+      if (!attached || request !== pendingPlayback.current || !player) return;
       player.volume = volume;
       await player.play();
 

@@ -92,9 +92,10 @@ async fn soundcloud_playlist(
 #[tauri::command]
 async fn soundcloud_resolve_url(
     sc: State<'_, Arc<SoundCloud>>,
+    store: State<'_, Store>,
     url: String,
 ) -> Result<SoundCloudResolveResult> {
-    sc.resolve_url(&url).await
+    sc.resolve_url(&store, &url).await
 }
 
 #[tauri::command]

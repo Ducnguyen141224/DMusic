@@ -498,7 +498,11 @@ impl SoundCloud {
         Ok(detail)
     }
 
-    pub async fn resolve_url(&self, raw_url: &str) -> Result<SoundCloudResolveResult> {
+    pub async fn resolve_url(
+        &self,
+        store: &Store,
+        raw_url: &str,
+    ) -> Result<SoundCloudResolveResult> {
         let clean = raw_url.trim();
         if !is_soundcloud_url(clean) {
             return Err(AppError::InvalidInput);
@@ -514,10 +518,12 @@ impl SoundCloud {
         match kind {
             "track" => {
                 let track = normalize_track(&raw).ok_or(AppError::StreamUnavailable)?;
+                persist_resolved_tracks(store, std::slice::from_ref(&track))?;
                 Ok(SoundCloudResolveResult::Track { track })
             }
             "playlist" => {
                 let detail = self.hydrate_playlist(&raw).await?;
+                persist_resolved_tracks(store, &detail.tracks)?;
                 Ok(SoundCloudResolveResult::Playlist { detail })
             }
             _ => Err(AppError::NotFound),
@@ -598,6 +604,13 @@ impl SoundCloud {
 
         Err(AppError::StreamUnavailable)
     }
+}
+
+fn persist_resolved_tracks(store: &Store, tracks: &[Track]) -> Result<()> {
+    if !tracks.is_empty() {
+        store.upsert_tracks(tracks)?;
+    }
+    Ok(())
 }
 
 pub fn is_soundcloud_url(raw: &str) -> bool {
@@ -936,5 +949,31 @@ mod tests {
         assert!(!is_soundcloud_url("https://soundcloud.com/"));
         assert!(!is_soundcloud_url("https://evil.com/soundcloud.com/track"));
         assert!(!is_soundcloud_url("sơn tùng remix"));
+    }
+
+    #[test]
+    fn resolved_soundcloud_track_persists_for_favorite_and_history() {
+        let dir = std::env::temp_dir().join(format!("dmusic-sc-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("dmusic.sqlite3")).unwrap();
+        let track = Track {
+            id: "sc:341606513".to_owned(),
+            title: "Lạc Trôi (Triple D Remix)".to_owned(),
+            artist: "Triple D".to_owned(),
+            image: "https://i1.sndcdn.com/artworks-abc-t500x500.jpg".to_owned(),
+            duration: 261,
+            album: "SoundCloud".to_owned(),
+        };
+        persist_resolved_tracks(&store, std::slice::from_ref(&track)).unwrap();
+        let lib = store
+            .change(crate::store::LibraryAction::Favorite {
+                id: track.id.clone(),
+                enabled: true,
+            })
+            .unwrap();
+        assert!(lib.favorites.contains(&track.id));
+        store.record_play(&track.id).unwrap();
+        assert!(store.history().unwrap().contains(&track.id));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
