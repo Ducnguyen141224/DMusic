@@ -76,7 +76,6 @@ import {
   GlassPopoverTitle,
   GlassPopoverTrigger,
   GlassRangeSlider,
-  GlassSearch,
   GlassSwitch,
   GlassTabs,
   GlassToaster,
@@ -117,6 +116,8 @@ import {
 } from "./playbackQueue";
 import { useBackHandler } from "./backNavigation";
 import { AudiusCatalog } from "./components/AudiusCatalog";
+import { DiscoverView } from "./components/DiscoverView";
+import { pickDiscoverArtists, type DiscoverFilter } from "./discoverCatalog";
 import { OnlineCatalog } from "./components/OnlineCatalog";
 import {
   backend,
@@ -409,6 +410,12 @@ export default function App() {
   const [libraryTracks, setLibraryTracks] = useState<Track[]>([]);
   const [providerEnabled, setProviderEnabled] = useState(true);
   const [history, setHistory] = useState<string[]>([]);
+  const [discoverReady, setDiscoverReady] = useState(false);
+  const [discoverFilter, setDiscoverFilter] = useState<DiscoverFilter>("all");
+  const discoverArtists = useMemo(
+    () => pickDiscoverArtists(history, libraryTracks, favorites),
+    [history, libraryTracks, favorites],
+  );
   const [preferencesReady, setPreferencesReady] = useState(false);
   const [current, setCurrent] = useState<Track>(native ? { id: "idle", title: "Chọn bài hát", artist: "DMusic", image: art.placeholder, duration: 0, album: "" } : tracks[0]);
   const [queueState, setQueueState] = useState<PlaybackQueueState>(() => {
@@ -647,6 +654,10 @@ export default function App() {
     reset();
     requestAnimationFrame(reset);
   }, []);
+  const discoverRefreshRef = useRef<(() => Promise<void>) | null>(null);
+  const registerDiscoverRefresh = useCallback((refresh: (() => Promise<void>) | null) => {
+    discoverRefreshRef.current = refresh;
+  }, []);
   const registerYtRefresh = useCallback(
     (fn: (() => Promise<void>) | null) => {
       ytRefreshRef.current = fn;
@@ -799,22 +810,21 @@ export default function App() {
   useEffect(() => {
     if (!native) return;
     let active = true;
-    void backend
-      .library()
-      .then((state) => {
+    void Promise.allSettled([
+      backend.library().then((state) => {
         if (active) applyLibrary(state);
-      })
-      .catch((error) => {
+      }).catch((error) => {
         if (active) showNotice(backendMessage(error));
-      });
-    void backend
-      .provider()
-      .then((enabled) => {
+      }),
+      backend.provider().then((enabled) => {
         if (active) setProviderEnabled(enabled);
-      })
-      .catch((error) => {
+      }).catch((error) => {
         if (active) showNotice(backendMessage(error));
-      });
+      }),
+      backend.history().then((ids) => {
+        if (active) setHistory((previous) => previous.length ? previous : ids);
+      }),
+    ]).then(() => { if (active) setDiscoverReady(true); });
     void backend
       .preferences<{
         reduced?: boolean;
@@ -1406,9 +1416,6 @@ export default function App() {
         .history()
         .then(setHistory)
         .catch((error) => showNotice(backendMessage(error)));
-    if (next === "search") {
-      requestAnimationFrame(() => focusSearchInput());
-    }
   }
 
   // Record view changes, not individual keystrokes or playback updates.
@@ -1790,6 +1797,10 @@ export default function App() {
   const handlePullToRefresh = useCallback(async () => {
     if (page === "youtube") {
       await ytRefreshRef.current?.();
+      return;
+    }
+    if (page === "search") {
+      await discoverRefreshRef.current?.();
       return;
     }
     if (page === "home") {
@@ -2783,43 +2794,6 @@ export default function App() {
     normalize(`${t.title} ${t.artist}`).includes(normalize(query)),
   );
 
-  const searchLayers = useMemo(
-    () => [
-      {
-        value: "tracks",
-        label: "Bài hát",
-        icon: <Music2 size={15} />,
-        items: allTracks.map((t) => ({
-          value: t.id,
-          label: t.title,
-          description: t.artist,
-          keywords: [t.album, t.mood ?? ""],
-        })),
-      },
-      {
-        value: "collections",
-        label: "Bộ sưu tập",
-        icon: <Disc3 size={15} />,
-        items: collections.map((c) => ({
-          value: c.id,
-          label: c.title,
-          description: c.subtitle,
-        })),
-      },
-      {
-        value: "playlists",
-        label: "Playlist",
-        icon: <ListMusic size={15} />,
-        items: playlists.map((p) => ({
-          value: p.id,
-          label: p.name,
-          description: `${p.ids.length} bài hát`,
-        })),
-      },
-    ],
-    [allTracks, playlists],
-  );
-
   function updateQueue(next: QueueEntry[]) {
     const cur = queueStateRef.current;
     const currTrack = cur.playQueue[cur.currentIndex] ?? current;
@@ -3667,62 +3641,42 @@ export default function App() {
         </>
       );
     }
-    if (query.trim() || page === "search") {
+    if (query.trim()) {
       return (
         <>
           <div className="page-title">
-            <h1>{query ? "Kết quả tìm kiếm" : "Tìm giai điệu của bạn"}</h1>
-            <p>
-              {query
-                ? `${matching.length} bài hát trong bản xem trước`
-                : "Tìm nhanh qua thanh kính đa tầng hoặc khám phá bộ sưu tập theo tâm trạng."}
-            </p>
+            <h1>Kết quả tìm kiếm</h1>
+            <p>{matching.length} bài hát trong bản xem trước</p>
           </div>
-          {!query && (
-            <div className="search-spotlight">
-              <GlassSearch
-                label="Tìm nhanh đa tầng"
-                placeholder="Tìm bài hát, bộ sưu tập, playlist..."
-                className="w-full max-w-xl"
-                layers={searchLayers}
-                layersAfter={900}
-                onAction={(item, layer) => {
-                  if (layer.value === "tracks") {
-                    const found = allTracks.find((t) => t.id === item.value);
-                    if (found) choose(found);
-                  } else if (layer.value === "collections") {
-                    const found = collections.find((c) => c.id === item.value);
-                    if (found) openCollection(found);
-                  } else if (layer.value === "playlists") {
-                    setSelectedPlaylist(item.value);
-                    setPage("library");
-                  }
-                }}
-              />
-            </div>
-          )}
-          {query ? (
-            trackRows(matching)
-          ) : (
-            <>
-              <h2 className="section-title">Khám phá theo cảm hứng</h2>
-              <div className="browse-grid">
-                {collections.map((c) => (
-                  <button
-                    type="button"
-                    key={c.id}
-                    className="album-card"
-                    onClick={() => openCollection(c)}
-                  >
-                    <Cover collection={c} />
-                    <strong>{c.title}</strong>
-                    <small>{c.subtitle}</small>
-                  </button>
-                ))}
-              </div>
-            </>
-          )}
+          {trackRows(matching)}
         </>
+      );
+    }
+    if (page === "search") {
+      return (
+        <DiscoverView
+          enabled={providerEnabled}
+          ready={discoverReady}
+          artists={discoverArtists}
+          filter={discoverFilter}
+          homeRec={homeRec}
+          libraryTracks={libraryTracks}
+          history={history}
+          favorites={favorites}
+          onHomeRec={setHomeRec}
+          onFilter={setDiscoverFilter}
+          onOpenSettings={() => navigate("settings")}
+          onScrollToTop={scrollToTop}
+          onRegisterRefresh={registerDiscoverRefresh}
+          onPlay={(list) => { if (list[0]) choose(list[0], list); }}
+          onSave={async (name, list) => {
+            await changeLibrary(
+              { kind: "create", name, tracks: list.map((track) => track.id) },
+              () => showNotice("Đã lưu vào thư viện dưới dạng playlist."),
+            );
+          }}
+          renderTracks={trackRows}
+        />
       );
     }
 
@@ -5131,7 +5085,7 @@ export default function App() {
           <main className="main-content" id="main-content" ref={scroll}>
             <PullToRefresh
               scrollRef={scroll}
-              enabled={(page === "youtube" && !ytWatchOpen) || page === "home"}
+              enabled={(page === "youtube" && !ytWatchOpen) || page === "home" || (page === "search" && native && discoverReady && providerEnabled && !query.trim())}
               onRefresh={handlePullToRefresh}
             />
             {updateInfo?.available && !updateDismissed && (

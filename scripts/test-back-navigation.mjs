@@ -59,15 +59,16 @@ try {
   console.log("PASS music overlay and search return in one Back, not one per character");
 
   // Restoring a collection must retain its detail view, not only its Home tab.
-  await nav.getByRole("button", { name: "Khám phá", exact: true }).click();
-  await page.locator(".browse-grid .album-card").first().click();
+  await page.locator(".widget-deck-section").getByRole("button", { name: "Đêm phố", exact: true }).click();
   const collectionTitle = await page.locator(".collection-hero h1").textContent();
   await page.getByRole("button", { name: "Mở cài đặt", exact: true }).click();
   await back();
   await expect(page.locator(".collection-hero h1")).toHaveText(collectionTitle);
   // The visible Back button must pop history too, avoiding a reopen loop.
   await page.locator(".main-content > .back-link").click();
-  await expect(page.locator(".browse-grid")).toBeVisible();
+  await home();
+  await nav.getByRole("button", { name: "Khám phá", exact: true }).click();
+  await expect(page.locator(".discover-page")).toBeVisible();
   await back();
   await home();
   await page.getByRole("button", { name: "Mở hàng đợi trên điện thoại", exact: true }).click();
