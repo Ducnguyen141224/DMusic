@@ -184,6 +184,7 @@ export type YtChannelPage = {
   channel: YtChannel;
   videos: YtVideo[];
   source: CatalogSource;
+  liveTabComplete?: boolean;
 };
 
 export type Subscription = {
