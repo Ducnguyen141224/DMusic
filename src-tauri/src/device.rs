@@ -372,7 +372,7 @@ fn spawn_or_show_widget(
         .background_color(tauri::window::Color(0, 0, 0, 0));
         // WebView2 windows sharing a profile must use identical environment options.
         #[cfg(target_os = "windows")]
-        let builder = builder.additional_browser_args("--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows");
+        let builder = builder.additional_browser_args("--disable-background-timer-throttling");
         #[cfg(all(debug_assertions, target_os = "windows"))]
         let builder = if let Some(dir) = std::env::var_os("DMUSIC_TEST_DATA_DIR") {
             builder.data_directory(std::path::PathBuf::from(dir).join("webview"))

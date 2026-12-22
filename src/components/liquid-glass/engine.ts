@@ -1808,9 +1808,18 @@ function createEngine(): GlassEngine | null {
   // painter first asks for one.
   type Layer = ReturnType<typeof layer>
   type Layers = { back: Layer; front: Layer | null; used: number }
-  const LAYER_SIZES = 12
+  const LAYER_SIZES = 6
   const layersOf = new Map<string, Layers>()
   let layerUse = 0
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) return
+      for (const entry of layersOf.values()) {
+        for (const o of [entry.back, entry.front]) if (o) o.canvas.width = o.canvas.height = 0
+      }
+      layersOf.clear()
+    })
+  }
   const sized = (w: number, h: number) => {
     const l = layer()
     l.canvas.width = w
@@ -2662,7 +2671,7 @@ function createEngine(): GlassEngine | null {
       st.height = `${m.height}px`
     }
     const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches
-    const dpr = Math.min(window.devicePixelRatio || 1, coarse ? 1.5 : 2)
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5)
     const devW = Math.max(2, Math.round(m.width * dpr))
     const devH = Math.max(2, Math.round(m.height * dpr))
     if (v.canvas.width !== devW || v.canvas.height !== devH) {

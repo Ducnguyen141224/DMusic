@@ -18,7 +18,7 @@
         "height": 900,
         "minWidth": 320,
         "minHeight": 540,
-        "additionalBrowserArgs": "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows"
+        "additionalBrowserArgs": "--disable-background-timer-throttling"
       }
     ],
     "security": {

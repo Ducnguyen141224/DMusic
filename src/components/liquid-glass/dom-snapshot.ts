@@ -149,12 +149,19 @@ const isSameOrigin = (src: string) => {
 }
 
 const copies = new Map<string, HTMLImageElement>()
+const MAX_IMAGE_COPIES = 64
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) copies.clear()
+  })
+}
 
 /** Our own copy of an image by URL: a CSS background, or an <img> the page loaded without CORS. */
 function imageCopy(src: string) {
   let image = copies.get(src)
   if (!image) {
-    if (copies.size > 200) copies.clear()
+    if (copies.size > MAX_IMAGE_COPIES) copies.clear()
     image = new Image()
     if (!isSameOrigin(src)) image.crossOrigin = 'anonymous'
     image.decoding = 'async'
@@ -303,7 +310,7 @@ function imagesOf(style: CSSStyleDeclaration) {
   const key = /currentcolor/i.test(value) ? `${value}|${style.color}` : value
   let images = parsed.get(key)
   if (!images) {
-    if (parsed.size > 300) parsed.clear()
+    if (parsed.size > 120) parsed.clear()
     images = splitTop(value, ',').map((image) => parseImage(image, style.color))
     parsed.set(key, images)
   }
