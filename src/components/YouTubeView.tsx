@@ -717,7 +717,7 @@ export const YouTubeView = memo(function YouTubeView({
     }
     setWatching(video);
     setMinimized(false);
-    setWatchDetail(null);
+    setWatchDetail((prev) => (prev?.id === video.id ? prev : null));
     setDescExpanded(false);
     const req = ++watchReqRef.current;
     if (!native) {
