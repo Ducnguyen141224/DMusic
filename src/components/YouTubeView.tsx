@@ -1,6 +1,9 @@
 import { createPortal } from "react-dom";
 import { YouTubeLiveChat } from "./YouTubeLiveChat";
-import { mergeSubscriptionChannelVideos } from "../youtubeSubscriptionVideos";
+import {
+  mergeSubscriptionChannelVideos,
+  resolveWatchIsLive,
+} from "../youtubeSubscriptionVideos";
 import { useBackHandler } from "../backNavigation";
 import { youtubeTimeStore } from "../playbackTime";
 import type { YouTubePlaybackControls, YouTubePlaybackState } from "../youtubePlayback";
@@ -499,7 +502,7 @@ export const YouTubeView = memo(function YouTubeView({
 
   const cacheChannelPill = useCallback((page: YtChannelPage, request: number) => {
     const id = page.channel.id;
-    const complete = page.liveTabComplete !== false;
+    const complete = page.liveTabComplete !== false && page.source !== "stale_cache";
     setChannelPillCache((previous) => {
       if ((previous[id]?.request ?? 0) > request) return previous;
       return {
@@ -1056,7 +1059,7 @@ export const YouTubeView = memo(function YouTubeView({
     const upNext = watchUpNext;
     const likeLabel = watchLikeLabel;
     const chapters = watchDetail?.chapters ?? [];
-    const liveStreamNow = Boolean(watching.isLive || watchDetail?.isLive);
+    const liveStreamNow = resolveWatchIsLive(watching, watchDetail);
 
     pageContent = (
       <div className="yt-watch-page">

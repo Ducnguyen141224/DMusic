@@ -1,4 +1,14 @@
-import type { YtVideo } from "./backend";
+import type { YtVideo, YtWatchDetail } from "./backend";
+
+export function resolveWatchIsLive(
+  watching: Pick<YtVideo, "id" | "isLive">,
+  watchDetail: Pick<YtWatchDetail, "id" | "isLive" | "source"> | null | undefined,
+): boolean {
+  if (watchDetail && watchDetail.id === watching.id && watchDetail.source !== "stale_cache") {
+    return Boolean(watchDetail.isLive);
+  }
+  return Boolean(watching.isLive || (watchDetail?.id === watching.id && watchDetail.isLive));
+}
 
 export function mergeSubscriptionChannelVideos(
   channelVideos: YtVideo[],

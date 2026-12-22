@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mergeSubscriptionChannelVideos } from "../src/youtubeSubscriptionVideos.ts";
+import {
+  mergeSubscriptionChannelVideos,
+  resolveWatchIsLive,
+} from "../src/youtubeSubscriptionVideos.ts";
 
 const video = { id: "stream00001", channelId: "UC1234567890123456789012", publishedAt: 1 };
 const live = { ...video, isLive: true, duration: 0 };
@@ -34,4 +37,13 @@ test("RSS alone cannot clear a live badge", () => {
   const [merged] = mergeSubscriptionChannelVideos([live], [rss], 1, 2);
   assert.equal(merged.isLive, true);
   assert.equal(merged.duration, 0);
+});
+
+test("watchDetail replay clears Live Chat when not stale_cache", () => {
+  assert.equal(resolveWatchIsLive(live, { id: live.id, isLive: false, source: "live" }), false);
+  assert.equal(resolveWatchIsLive(live, { id: live.id, isLive: false, source: "cache" }), false);
+  assert.equal(resolveWatchIsLive(live, { id: live.id, isLive: false, source: "stale_cache" }), true);
+  assert.equal(resolveWatchIsLive(replay, { id: replay.id, isLive: true, source: "live" }), true);
+  assert.equal(resolveWatchIsLive(live, { id: "other000001", isLive: false, source: "live" }), true);
+  assert.equal(resolveWatchIsLive(live, null), true);
 });
