@@ -19,10 +19,18 @@ export function mergeSubscriptionChannelVideos(
     const channelHasLiveEvidence = channel.isLive || channel.duration > 0;
     const preferFeedEvidence =
       feedHasLiveEvidence && (!channelHasLiveEvidence || feedLiveOrder > channelLiveOrder);
+    const nextIsLive = preferFeedEvidence ? video.isLive : channel.isLive;
+    const nextDuration = nextIsLive
+      ? preferFeedEvidence
+        ? video.duration
+        : channel.duration
+      : preferFeedEvidence
+        ? video.duration || channel.duration
+        : channel.duration || video.duration;
     byId.set(video.id, {
       ...channel,
-      isLive: preferFeedEvidence ? video.isLive : channel.isLive,
-      duration: channel.duration || video.duration,
+      isLive: nextIsLive,
+      duration: nextDuration,
       publishedAt: channel.publishedAt ?? video.publishedAt,
       channelAvatar: channel.channelAvatar || video.channelAvatar,
     });

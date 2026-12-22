@@ -790,6 +790,11 @@ export const YouTubeView = memo(function YouTubeView({
     const feedRequest = loadSubsFeed(true);
     if (native && selectedChannelId) {
       const liveRequest = ++liveEvidenceRequest.current;
+      setChannelPillCache((previous) =>
+        previous[selectedChannelId]
+          ? { [selectedChannelId]: previous[selectedChannelId] }
+          : {},
+      );
       await Promise.all([
         feedRequest,
         backend.ytChannel(selectedChannelId, true)

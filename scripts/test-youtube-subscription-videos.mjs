@@ -21,9 +21,17 @@ test("fresh channel replay clears cached feed LIVE", () => {
 test("a later confirmed LIVE wins over an older replay", () => {
   const [merged] = mergeSubscriptionChannelVideos([replay], [live], 1, 2);
   assert.equal(merged.isLive, true);
+  assert.equal(merged.duration, 0);
+});
+
+test("fresh channel LIVE clears stale duration from an older cached replay", () => {
+  const [merged] = mergeSubscriptionChannelVideos([live], [replay], 2, 1);
+  assert.equal(merged.isLive, true);
+  assert.equal(merged.duration, 0);
 });
 
 test("RSS alone cannot clear a live badge", () => {
   const [merged] = mergeSubscriptionChannelVideos([live], [rss], 1, 2);
   assert.equal(merged.isLive, true);
+  assert.equal(merged.duration, 0);
 });
