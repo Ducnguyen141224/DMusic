@@ -38,6 +38,10 @@ export type NativePlayerState = {
   id: string;
   title: string;
   artist: string;
+  image?: string;
+  source?: "music" | "youtube-video";
+  live?: boolean;
+  volume?: number;
   playing: boolean;
   position: number;
   duration: number;
@@ -72,6 +76,38 @@ export type CatalogDetail = {
   source: CatalogSource;
 };
 export type AudiusResults = { tracks: Track[]; source: CatalogSource };
+export type SoundCloudPlaylist = {
+  id: string;
+  title: string;
+  subtitle: string;
+  image: string;
+  trackCount: number;
+  permalinkUrl: string;
+};
+export type SoundCloudResults = {
+  tracks: Track[];
+  playlists: SoundCloudPlaylist[];
+  source: CatalogSource;
+};
+export type SoundCloudSection = {
+  id: string;
+  title: string;
+  playlists: SoundCloudPlaylist[];
+  tracks: Track[];
+};
+export type SoundCloudHome = {
+  sections: SoundCloudSection[];
+  tracks: Track[];
+  source: CatalogSource;
+};
+export type SoundCloudPlaylistDetail = {
+  playlist: SoundCloudPlaylist;
+  tracks: Track[];
+  source: CatalogSource;
+};
+export type SoundCloudResolveResult =
+  | { kind: "track"; track: Track }
+  | { kind: "playlist"; detail: SoundCloudPlaylistDetail };
 export type Playlist = { id: string; name: string; ids: string[] };
 export type LibraryState = {
   favorites: string[];
@@ -221,14 +257,41 @@ export const decorate = (track: Track): Track => ({
   ...track,
   image:
     track.image ||
-    (online(track) || directAudius(track) ? art.placeholder : art.night),
+    (online(track) || directAudius(track) || directSoundCloud(track)
+      ? art.placeholder
+      : art.night),
 });
 export const online = (track: Track) =>
   track.id.startsWith("ytm:") || track.id.startsWith("yt:");
 export const directAudius = (track: Track) => track.id.startsWith("audius:");
+export const directSoundCloud = (track: Track) => track.id.startsWith("sc:");
 export const persistentLocal = (track: Track) => track.id.startsWith("local:");
 export const resolvedTrack = (track: Track) =>
-  online(track) || directAudius(track) || persistentLocal(track);
+  online(track) ||
+  directAudius(track) ||
+  directSoundCloud(track) ||
+  persistentLocal(track);
+
+export function isSoundCloudUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512 || /\s/.test(trimmed)) return false;
+  const normalized = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : /^(www\.|m\.|on\.)?soundcloud\.com\//i.test(trimmed)
+      ? `https://${trimmed}`
+      : "";
+  if (!normalized) return false;
+  try {
+    const parsed = new URL(normalized);
+    return (
+      ["soundcloud.com", "www.soundcloud.com", "m.soundcloud.com", "on.soundcloud.com"].includes(
+        parsed.hostname.toLowerCase(),
+      ) && parsed.pathname.length > 1
+    );
+  } catch {
+    return false;
+  }
+}
 
 export const backend = {
   library: () => invoke<LibraryState>("get_library"),
@@ -238,6 +301,14 @@ export const backend = {
     invoke<CatalogResults>("search_catalog", { query, kind, refresh }),
   audius: (query: string, refresh = false) =>
     invoke<AudiusResults>("list_audius", { query, refresh }),
+  scSearch: (query: string, refresh = false) =>
+    invoke<SoundCloudResults>("soundcloud_search", { query, refresh }),
+  scHome: (refresh = false) =>
+    invoke<SoundCloudHome>("soundcloud_home", { refresh }),
+  scPlaylist: (id: string, refresh = false) =>
+    invoke<SoundCloudPlaylistDetail>("soundcloud_playlist", { id, refresh }),
+  scResolveUrl: (url: string) =>
+    invoke<SoundCloudResolveResult>("soundcloud_resolve_url", { url }),
   more: (cursor: string) => invoke<CatalogResults>("more_results", { cursor }),
   detail: (id: string, kind: CatalogKind, refresh = false) =>
     invoke<CatalogDetail>("catalog_detail", { id, kind, refresh }),
@@ -323,6 +394,8 @@ export const backend = {
   openYouTube: (id: string, title: string, artist: string) => invoke<void>("open_youtube_player", { id, title, artist }),
   player: (action: string, payload?: object) => invoke<NativePlayerState>("native_player", { action, payload }),
   startPlayer: (tracks: Track[], id: string, update = false) => invoke<void>("start_native_playback", { tracks, id, update }),
+  startVideo: (track: Track, playback: VideoPlayback, live: boolean) =>
+    invoke<void>("start_native_video", { track, url: playback.url, kind: playback.kind, live }),
   saveBackup: () => invoke<boolean>("save_library_backup"),
   ytSubscriptionsFeed: (refresh = false) =>
     invoke<YtFeedResult>("youtube_subscriptions_feed", { refresh }),
@@ -373,7 +446,9 @@ const messages: Record<string, string> = {
   provider_unavailable:
     "Chưa lấy được dữ liệu YouTube Music. Hãy kiểm tra mạng rồi thử lại.",
   audius_unavailable: "Chưa kết nối được Audius. Kiểm tra mạng rồi thử lại.",
-  stream_unavailable: "Bài này hiện không còn mở phát công khai trên Audius.",
+  sound_cloud_unavailable: "Chưa kết nối được SoundCloud. Kiểm tra mạng rồi thử lại.",
+  soundcloud_unavailable: "Chưa kết nối được SoundCloud. Kiểm tra mạng rồi thử lại.",
+  stream_unavailable: "Bài này hiện không còn mở phát công khai hoặc bị giới hạn Go+.",
   timeout: "YouTube Music không trả lời kịp. Hãy thử lại.",
   rate_limited:
     "Nguồn nhạc đang giới hạn yêu cầu. Hãy đợi một lát rồi thử lại.",

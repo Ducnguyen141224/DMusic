@@ -4,6 +4,7 @@ mod catalog;
 mod model;
 mod oauth;
 mod recommend;
+mod soundcloud;
 mod store;
 mod stream;
 mod live_hls;
@@ -14,9 +15,14 @@ use std::path::{Path, PathBuf};
 
 use audius::{Audius, AudiusResults};
 use catalog::{Catalog, Detail, Kind, LyricsResult, Results};
-use model::{audius_id, remote_track_id, video_id, AppError, Library, Result, Subscription, Track};
+use model::{audius_id, remote_track_id, soundcloud_id, video_id, AppError, Library, Result, Subscription, Track};
 use oauth::{load_config, save_config, sync_youtube_subscriptions, GoogleOAuthConfig};
 use serde::Serialize;
+use soundcloud::{
+    SoundCloud, SoundCloudHome, SoundCloudPlaylistDetail, SoundCloudResolveResult,
+    SoundCloudResults,
+};
+use std::sync::Arc;
 use store::{Backup, LibraryAction, Store};
 use stream::{StreamProxy, VideoPlayback};
 use tauri::{AppHandle, Manager, State};
@@ -52,6 +58,44 @@ async fn list_audius(
     refresh: bool,
 ) -> Result<AudiusResults> {
     audius.list(&store, query, refresh).await
+}
+
+#[tauri::command]
+async fn soundcloud_search(
+    sc: State<'_, Arc<SoundCloud>>,
+    store: State<'_, Store>,
+    query: String,
+    refresh: Option<bool>,
+) -> Result<SoundCloudResults> {
+    sc.search(&store, &query, refresh.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn soundcloud_home(
+    sc: State<'_, Arc<SoundCloud>>,
+    store: State<'_, Store>,
+    refresh: Option<bool>,
+) -> Result<SoundCloudHome> {
+    sc.home(&store, refresh.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn soundcloud_playlist(
+    sc: State<'_, Arc<SoundCloud>>,
+    store: State<'_, Store>,
+    id: String,
+    refresh: Option<bool>,
+) -> Result<SoundCloudPlaylistDetail> {
+    sc.playlist_detail(&store, &id, refresh.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn soundcloud_resolve_url(
+    sc: State<'_, Arc<SoundCloud>>,
+    store: State<'_, Store>,
+    url: String,
+) -> Result<SoundCloudResolveResult> {
+    sc.resolve_url(&store, &url).await
 }
 
 #[tauri::command]
@@ -104,6 +148,7 @@ async fn catalog_charts(
 async fn catalog_radio(
     catalog: State<'_, Catalog>,
     audius: State<'_, Audius>,
+    sc: State<'_, Arc<SoundCloud>>,
     store: State<'_, Store>,
     id: String,
     title: Option<String>,
@@ -114,6 +159,7 @@ async fn catalog_radio(
     recommend::related_tracks(
         &catalog,
         &audius,
+        &sc,
         &store,
         &id,
         title.as_deref(),
@@ -128,6 +174,7 @@ async fn catalog_radio(
 async fn get_home_recommendations(
     catalog: State<'_, Catalog>,
     audius: State<'_, Audius>,
+    sc: State<'_, Arc<SoundCloud>>,
     yt: State<'_, YouTube>,
     store: State<'_, Store>,
     local_hour: u8,
@@ -137,6 +184,7 @@ async fn get_home_recommendations(
     recommend::home_recommendations(
         &catalog,
         &audius,
+        &sc,
         &yt,
         &store,
         local_hour,
@@ -547,6 +595,10 @@ async fn request_playback(
         let url = audius.playback(id).await?;
         return Ok(Playback::Stream { url });
     }
+    if let Some(sc_id) = soundcloud_id(&id) {
+        let url = stream_proxy.resolve_soundcloud_hls_url(sc_id).await?;
+        return Ok(Playback::Stream { url });
+    }
     if let Some(vid) = video_id(&id) {
         let url = stream_proxy.resolve_and_url(vid).await?;
         return Ok(Playback::Stream { url });
@@ -568,9 +620,15 @@ async fn request_playback(
 }
 
 #[tauri::command]
-fn open_source(app: AppHandle, id: String) -> Result<()> {
+async fn open_source(
+    app: AppHandle,
+    sc: State<'_, Arc<SoundCloud>>,
+    id: String,
+) -> Result<()> {
     let url = if let Some(vid) = video_id(&id) {
         format!("https://music.youtube.com/watch?v={vid}")
+    } else if let Some(sc_id) = soundcloud_id(&id) {
+        sc.track_permalink_url(sc_id).await?
     } else if id.len() == 11 && model::valid_id(&id, 11) {
         format!("https://www.youtube.com/watch?v={id}")
     } else {
@@ -622,7 +680,8 @@ pub fn run() {
             let catalog = Catalog::new(&dir.join("catalog")).map_err(|e| {
                 std::io::Error::other(format!("Could not initialize catalog: {e:?}"))
             })?;
-            let stream_proxy = StreamProxy::start(catalog.raw_client()).map_err(|e| {
+            let soundcloud = Arc::new(SoundCloud::new()?);
+            let stream_proxy = StreamProxy::start(catalog.raw_client(), soundcloud.clone()).map_err(|e| {
                 std::io::Error::other(format!("Could not start local stream proxy: {e:?}"))
             })?;
             let youtube = YouTube::new(catalog.raw_client())?;
@@ -630,6 +689,7 @@ pub fn run() {
             app.manage(catalog);
             app.manage(stream_proxy);
             app.manage(youtube);
+            app.manage(soundcloud);
             app.manage(Audius::new()?);
             #[cfg(desktop)]
             device::setup_desktop(app.handle())?;
@@ -637,6 +697,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_audius,
+            soundcloud_search,
+            soundcloud_home,
+            soundcloud_playlist,
+            soundcloud_resolve_url,
             search_catalog,
             more_results,
             catalog_detail,
@@ -699,10 +763,32 @@ pub fn run() {
             device::native_player,
             device::open_youtube_player,
             device::start_native_playback,
+            device::start_native_video,
             updater::get_app_version,
             updater::check_app_update,
             updater::install_app_update
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to run DMusic");
+        .build(tauri::generate_context!())
+        .expect("failed to build DMusic")
+        .run(|app, event| {
+            // Android owns process lifetime. Closing the last Activity must not
+            // call process::exit and kill Media3 or the loopback media server.
+            #[cfg(target_os = "android")]
+            match event {
+                tauri::RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
+                tauri::RunEvent::ActivityRequested { activity_id, activity_name, .. }
+                    if activity_name.ends_with("MainActivity") => {
+                    if let Some(config) = app.config().app.windows.first() {
+                        let result = tauri::WebviewWindowBuilder::from_config(app, config)
+                            .and_then(|builder| builder.activity_id(activity_id).build());
+                        if let Err(error) = result {
+                            eprintln!("Could not restore DMusic activity: {error}");
+                        }
+                    }
+                }
+                _ => {}
+            }
+            #[cfg(not(target_os = "android"))]
+            let _ = (app, event);
+        });
 }

@@ -37,7 +37,7 @@ import {
   type WidgetActionHandlers,
   type WidgetPlayerState,
 } from "./DesktopWidget";
-import { usePlaybackTime } from "../playbackTime";
+import { playbackTimeStore, usePlaybackTime, youtubeTimeStore } from "../playbackTime";
 import {
   DEFAULT_WIDGET_APPEARANCE,
   EQ_PRESETS,
@@ -56,6 +56,7 @@ import {
 } from "../data";
 
 export interface WidgetCommonProps {
+  youtube?: boolean;
   current: Track;
   queue: Track[];
   quickPicks: Array<{ id: string; title: string; artist: string; image: string }>;
@@ -120,12 +121,14 @@ function DeckNowProgress({
   effectiveDuration,
   accent,
   controls,
+  youtube,
 }: {
   effectiveDuration: number;
   accent: string;
   controls: ReactNode;
+  youtube?: boolean;
 }) {
-  const { position } = usePlaybackTime();
+  const { position } = usePlaybackTime(youtube ? youtubeTimeStore : playbackTimeStore);
   const progressPct = Math.min(
     100,
     Math.max(0, (position / effectiveDuration) * 100),
@@ -321,6 +324,7 @@ export const HomeWidgetDeck = memo(function HomeWidgetDeck(
               </div>
             </div>
             <DeckNowProgress
+              youtube={props.youtube}
               effectiveDuration={effectiveDuration}
               accent={accent}
               controls={
@@ -538,7 +542,7 @@ export const WidgetStudioPage = memo(function WidgetStudioPage(
 
   const [wallpaperId, setWallpaperId] =
     useState<WidgetWallpaperId>("midnight-silk");
-  const { position } = usePlaybackTime();
+  const { position } = usePlaybackTime(props.youtube ? youtubeTimeStore : playbackTimeStore);
   const wallpaper =
     WIDGET_WALLPAPERS.find((w) => w.id === wallpaperId) ?? WIDGET_WALLPAPERS[0];
   const theme = resolveAuraTheme(auraTheme, props.customAuraColor);

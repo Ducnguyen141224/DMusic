@@ -4,6 +4,7 @@ import {
   mergeSubscriptionChannelVideos,
   resolveWatchIsLive,
 } from "../youtubeSubscriptionVideos";
+import { AndroidYouTubePlayer } from "./AndroidYouTubePlayer";
 import { useBackHandler } from "../backNavigation";
 import { youtubeTimeStore } from "../playbackTime";
 import type { YouTubePlaybackControls, YouTubePlaybackState } from "../youtubePlayback";
@@ -1851,7 +1852,7 @@ export const YouTubeView = memo(function YouTubeView({
                 : undefined
             }
           >
-            <ShakaVideoPlayer
+            <WatchVideoPlayer
               video={watching}
               title={watchDetail?.title || watching.title}
               channelName={watchChannelName}
@@ -1896,6 +1897,8 @@ export const YouTubeView = memo(function YouTubeView({
     </>
   );
 });
+
+const WatchVideoPlayer = android ? AndroidYouTubePlayer : ShakaVideoPlayer;
 
 function ShakaVideoPlayer({
   video,
