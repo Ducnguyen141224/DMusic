@@ -137,6 +137,16 @@ pub struct StreamProxy {
 }
 
 impl StreamProxy {
+    #[cfg(target_os = "android")]
+    pub fn owns_video_url(&self, vid: &str, kind: &str, url: &str) -> bool {
+        let path = match kind {
+            "hls" => format!("/video-hls/{vid}/master.m3u8"),
+            "dash" => format!("/video-dash/{vid}.mpd"),
+            "direct" => format!("/video-direct/{vid}"),
+            _ => return false,
+        };
+        url == format!("http://127.0.0.1:{}{path}", self.port)
+    }
     pub fn start(yt: RustyPipe, sc: Arc<SoundCloud>) -> std::io::Result<Self> {
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         std_listener.set_nonblocking(true)?;
@@ -716,8 +726,8 @@ fn build_visionos_dash_mpd(
     );
 
     for (set_id, mime_type, list) in [
-        ("v-mp4", "video/mp4", mp4_videos),
-        ("v-webm", "video/webm", webm_videos),
+        (0, "video/mp4", mp4_videos),
+        (1, "video/webm", webm_videos),
     ] {
         if list.is_empty() {
             continue;
@@ -755,7 +765,7 @@ fn build_visionos_dash_mpd(
 
     let _ = writeln!(
         xml,
-        r#"    <AdaptationSet id="a-0" contentType="audio" mimeType="{a_mime}" subsegmentAlignment="true">"#
+        r#"    <AdaptationSet id="2" contentType="audio" mimeType="{a_mime}" subsegmentAlignment="true">"#
     );
     for a in a_list {
         let codecs = xml_escape(&a.codecs);
@@ -1080,8 +1090,8 @@ fn build_dash_mpd(
         .collect();
 
     for (set_id, mime_type, list, fallback_codec) in [
-        ("v-mp4", "video/mp4", mp4_videos, "avc1.4d401f"),
-        ("v-webm", "video/webm", webm_videos, "vp9"),
+        (0, "video/mp4", mp4_videos, "avc1.4d401f"),
+        (1, "video/webm", webm_videos, "vp9"),
     ] {
         if list.is_empty() {
             continue;
@@ -1151,7 +1161,7 @@ fn build_dash_mpd(
     if !a_list.is_empty() {
         let _ = writeln!(
             xml,
-            r#"    <AdaptationSet id="a-0" contentType="audio" mimeType="{a_mime}" subsegmentAlignment="true">"#
+            r#"    <AdaptationSet id="2" contentType="audio" mimeType="{a_mime}" subsegmentAlignment="true">"#
         );
         for a in a_list {
             let (Some(init), Some(idx)) = (&a.init_range, &a.index_range) else {

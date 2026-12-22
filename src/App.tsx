@@ -530,6 +530,7 @@ export default function App() {
   const [ytMounted, setYtMounted] = useState(false);
   const [playbackSource, setPlaybackSource] = useState<"music" | "youtube">("music");
   const [ytPlayback, setYtPlayback] = useState<YouTubePlaybackState | null>(null);
+  const [nativeVideoId, setNativeVideoId] = useState("");
   const ytControls = useRef<YouTubePlaybackControls | null>(null);
   const ytActive = playbackSource === "youtube" && ytPlayback !== null;
   useEffect(() => { if (page === "youtube") setYtMounted(true); }, [page]);
@@ -3185,17 +3186,20 @@ export default function App() {
       try {
         const state = await backend.player("state");
         if (disposed) return;
+        const videoId = state.source === "youtube-video" ? state.id : "";
+        setNativeVideoId(previous => previous === videoId ? previous : videoId);
         const nextSleep = state.sleepRemaining > 0 ? state.sleepRemaining : null;
         setSleepRemainingSec(prev => prev === nextSleep ? prev : nextSleep);
         if (state.sleepRemaining > 0) nativeSleepActive.current = true;
         else if (nativeSleepActive.current) { nativeSleepActive.current = false; setSleepMinutesState(null); }
-        if (state.id && !nativeStarting.current) {
+        const controlledVideo = state.source === "youtube-video" && ytControls.current !== null;
+        if (state.id && !nativeStarting.current && !controlledVideo) {
           nativeReady.current = state.id;
           const idxInPlay = queueStateRef.current.playQueue.findIndex((t) => t.id === state.id);
           if (idxInPlay >= 0 && idxInPlay !== queueStateRef.current.currentIndex) {
             commitQueueState({ ...queueStateRef.current, currentIndex: idxInPlay }, false);
           }
-          setCurrent(prev => prev.id === state.id ? (prev.url === "native:player" ? prev : { ...prev, url: "native:player" }) : { ...(liveQueue.current.find(t => t.id === state.id) ?? { id: state.id, title: state.title, artist: state.artist, image: "", duration: state.duration, album: "" }), url: "native:player" });
+          setCurrent(prev => prev.id === state.id ? (prev.url === "native:player" ? prev : { ...prev, url: "native:player" }) : { ...(liveQueue.current.find(t => t.id === state.id) ?? { id: state.id, title: state.title, artist: state.artist, image: state.image || "", duration: state.duration, album: state.source === "youtube-video" ? "YouTube" : "" }), url: "native:player" });
           setPlaying(prev => prev === state.playing ? prev : state.playing);
           if (state.cycleEnded && lastAndroidCycleEndId.current !== state.id) {
             lastAndroidCycleEndId.current = state.id;
@@ -3240,14 +3244,16 @@ export default function App() {
     return () => { for (const action of ["play", "pause", "previoustrack", "nexttrack", "seekto"] as MediaSessionAction[]) navigator.mediaSession.setActionHandler(action, null); };
   }, [current, playing, queue, shuffle, ytActive, ytPlayback]);
 
+  const widgetYouTube = android && ytActive;
   const widgetProps = {
-    current,
-    queue,
-    quickPicks: widgetQuickPicks,
+    youtube: widgetYouTube,
+    current: widgetYouTube ? { ...ytPlayback, album: "YouTube" } : current,
+    queue: widgetYouTube ? [] : queue,
+    quickPicks: widgetYouTube ? [] : widgetQuickPicks,
     playlists: widgetPlaylistsPayload,
-    playing,
-    duration,
-    liked,
+    playing: widgetYouTube ? ytPlayback.playing : playing,
+    duration: widgetYouTube ? ytPlayback.duration : duration,
+    liked: widgetYouTube ? favorites.includes(ytPlayback.id) : liked,
     favoritesCount: favorites.length,
     analyser,
     reduced,
@@ -3259,8 +3265,8 @@ export default function App() {
     customAuraColor,
     glassTuning,
     widgetAppearance,
-    syncedLyrics: lyricsData.result?.syncedLyrics || current.syncedLyrics || "",
-    plainLyrics: lyricsData.result?.plainLyrics || "",
+    syncedLyrics: widgetYouTube ? "" : lyricsData.result?.syncedLyrics || current.syncedLyrics || "",
+    plainLyrics: widgetYouTube ? "" : lyricsData.result?.plainLyrics || "",
     isAndroid: android,
     systemWidgetPinned,
     pinnedWidgets,
@@ -4608,7 +4614,12 @@ export default function App() {
   const footerTrack = ytActive ? { ...current, id: ytPlayback.id, title: ytPlayback.title, artist: `YouTube · ${ytPlayback.artist}`, image: ytPlayback.image, duration: ytPlayback.duration } : current;
   const footerPlaying = ytActive ? ytPlayback.playing : playing;
   const footerVolume = ytActive ? ytPlayback.volume : volume;
-  const openActivePlayer = () => { if (ytActive) ytControls.current?.restore(); else setFullPlayer(true); };
+  const openActivePlayer = () => {
+    if (ytActive) ytControls.current?.restore();
+    else if (android && nativeVideoId === current.id) {
+      void backend.player("video_control", { id: nativeVideoId, command: "show" }).catch(error => showNotice(backendMessage(error)));
+    } else setFullPlayer(true);
+  };
   const setActiveVolume = (value: number) => { if (ytActive) ytControls.current?.setVolume(value); else setVolume(value); };
   const showRightPanel = rightOpen && (page !== "youtube" || Boolean(query.trim()));
 
@@ -5307,7 +5318,7 @@ export default function App() {
                 type="button"
                 className="player-art"
                 onClick={openActivePlayer}
-                aria-label={ytActive ? "Mở lại video YouTube" : "Mở màn hình bài hát"}
+                aria-label={ytActive || (android && nativeVideoId === current.id) ? "Mở lại video YouTube" : "Mở màn hình bài hát"}
               >
                 <Artwork src={footerTrack.image} />
                 <Expand size={18} />

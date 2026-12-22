@@ -1114,6 +1114,7 @@ pub async fn native_player(
         "options",
         "sleep",
         "equalizer",
+        "video_control",
     ]
     .contains(&action.as_str())
     {
@@ -1131,6 +1132,37 @@ pub async fn native_player(
     #[cfg(not(target_os = "android"))]
     {
         let _ = (app, payload);
+        Err(AppError::MediaUnavailable)
+    }
+}
+
+#[tauri::command]
+pub async fn start_native_video(
+    app: AppHandle,
+    track: crate::model::Track,
+    url: String,
+    kind: String,
+    live: bool,
+) -> Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        let vid = crate::model::video_id(&track.id).ok_or(AppError::InvalidInput)?;
+        if !app.state::<crate::stream::StreamProxy>().owns_video_url(vid, &kind, &url)
+            || track.title.len() > 512 || track.artist.len() > 512
+            || (!track.image.is_empty() && !crate::model::safe_artwork(&track.image))
+        {
+            return Err(AppError::InvalidInput);
+        }
+        app.state::<crate::store::Store>().upsert_tracks(std::slice::from_ref(&track))?;
+        call(&app, "startVideo", serde_json::json!({
+            "id": track.id, "title": track.title, "artist": track.artist,
+            "image": track.image, "url": url, "kind": kind, "live": live,
+        })).await?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, track, url, kind, live);
         Err(AppError::MediaUnavailable)
     }
 }

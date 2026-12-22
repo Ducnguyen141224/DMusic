@@ -763,10 +763,32 @@ pub fn run() {
             device::native_player,
             device::open_youtube_player,
             device::start_native_playback,
+            device::start_native_video,
             updater::get_app_version,
             updater::check_app_update,
             updater::install_app_update
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to run DMusic");
+        .build(tauri::generate_context!())
+        .expect("failed to build DMusic")
+        .run(|app, event| {
+            // Android owns process lifetime. Closing the last Activity must not
+            // call process::exit and kill Media3 or the loopback media server.
+            #[cfg(target_os = "android")]
+            match event {
+                tauri::RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
+                tauri::RunEvent::ActivityRequested { activity_id, activity_name, .. }
+                    if activity_name.ends_with("MainActivity") => {
+                    if let Some(config) = app.config().app.windows.first() {
+                        let result = tauri::WebviewWindowBuilder::from_config(app, config)
+                            .and_then(|builder| builder.activity_id(activity_id).build());
+                        if let Err(error) = result {
+                            eprintln!("Could not restore DMusic activity: {error}");
+                        }
+                    }
+                }
+                _ => {}
+            }
+            #[cfg(not(target_os = "android"))]
+            let _ = (app, event);
+        });
 }
