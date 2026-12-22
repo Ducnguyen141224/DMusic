@@ -1,6 +1,7 @@
 param(
     [string]$Repo = 'Ducnguyen141224/DMusic',
-    [string]$Notes = ''
+    [string]$Notes = '',
+    [switch]$AllowSingleAbiPrimary
 )
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
@@ -27,20 +28,32 @@ if ($androidManifest.version -ne $version) {
 }
 $expectedUrlPrefix = "https://github.com/${Repo}/releases/download/${tag}/"
 $expectedHashes = @{}
-if ($androidManifest.url) {
-    if (-not $androidManifest.url.StartsWith($expectedUrlPrefix)) {
-        throw "Android manifest URL does not match release tag ${tag}: $($androidManifest.url)"
-    }
-    $name = [System.IO.Path]::GetFileName(([Uri]$androidManifest.url).AbsolutePath)
-    $expectedHashes[$name] = ([string]$androidManifest.sha256).ToLowerInvariant()
+if (-not $androidManifest.url) {
+    throw "Android manifest is missing top-level 'url' required by legacy updaters."
 }
+if (-not $androidManifest.url.StartsWith($expectedUrlPrefix)) {
+    throw "Android manifest URL does not match release tag ${tag}: $($androidManifest.url)"
+}
+$primaryPath = ([Uri]$androidManifest.url).AbsolutePath
+if (-not $AllowSingleAbiPrimary -and -not $primaryPath.EndsWith('_universal.apk')) {
+    throw "Refusing to publish non-universal primary Android APK ($primaryPath): legacy v0.5.5 x86_64 devices would download the wrong ABI. Build both targets without -SkipLegacyUniversal, or pass -AllowSingleAbiPrimary explicitly."
+}
+$primaryHash = ([string]$androidManifest.sha256).ToLowerInvariant()
+if ($primaryHash -notmatch '^[0-9a-f]{64}$') {
+    throw "Invalid primary SHA-256 in Android manifest: '$($androidManifest.sha256)'."
+}
+$expectedHashes[[System.IO.Path]::GetFileName($primaryPath)] = $primaryHash
 if ($androidManifest.PSObject.Properties['artifacts'] -and $androidManifest.artifacts) {
     foreach ($prop in $androidManifest.artifacts.PSObject.Properties) {
         if (-not $prop.Value.url -or -not $prop.Value.url.StartsWith($expectedUrlPrefix)) {
             throw "Android artifact URL for '$($prop.Name)' does not match release tag ${tag}: $($prop.Value.url)"
         }
+        $artifactHash = ([string]$prop.Value.sha256).ToLowerInvariant()
+        if ($artifactHash -notmatch '^[0-9a-f]{64}$') {
+            throw "Invalid SHA-256 for Android artifact '$($prop.Name)': '$($prop.Value.sha256)'."
+        }
         $name = [System.IO.Path]::GetFileName(([Uri]$prop.Value.url).AbsolutePath)
-        $expectedHashes[$name] = ([string]$prop.Value.sha256).ToLowerInvariant()
+        $expectedHashes[$name] = $artifactHash
     }
 }
 if ($expectedHashes.Count -eq 0) {
