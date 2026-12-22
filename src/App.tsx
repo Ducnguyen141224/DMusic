@@ -1031,6 +1031,7 @@ export default function App() {
   }, []);
   const activateYouTube = useCallback(() => {
     pendingPlayback.current++;
+    nativeStarting.current = false;
     pauseAudio();
     setPlaying(false);
     playbackSourceRef.current = "youtube";
@@ -3116,6 +3117,7 @@ export default function App() {
         else if (nativeSleepActive.current) {
           nativeSleepActive.current = false;
           pendingPlayback.current++;
+          nativeStarting.current = false;
           autoRadioGenRef.current++;
           setSleepMinutesState(null);
         }
