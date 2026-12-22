@@ -38,6 +38,10 @@ export type NativePlayerState = {
   id: string;
   title: string;
   artist: string;
+  image?: string;
+  source?: "music" | "youtube-video";
+  live?: boolean;
+  volume?: number;
   playing: boolean;
   position: number;
   duration: number;
@@ -389,6 +393,8 @@ export const backend = {
   openYouTube: (id: string, title: string, artist: string) => invoke<void>("open_youtube_player", { id, title, artist }),
   player: (action: string, payload?: object) => invoke<NativePlayerState>("native_player", { action, payload }),
   startPlayer: (tracks: Track[], id: string, update = false) => invoke<void>("start_native_playback", { tracks, id, update }),
+  startVideo: (track: Track, playback: VideoPlayback, live: boolean) =>
+    invoke<void>("start_native_video", { track, url: playback.url, kind: playback.kind, live }),
   saveBackup: () => invoke<boolean>("save_library_backup"),
   ytSubscriptionsFeed: (refresh = false) =>
     invoke<YtFeedResult>("youtube_subscriptions_feed", { refresh }),
