@@ -48,6 +48,7 @@ pub enum AppError {
     ProviderDisabled,
     ProviderUnavailable,
     AudiusUnavailable,
+    SoundCloudUnavailable,
     StreamUnavailable,
     Timeout,
     RateLimited,
@@ -86,8 +87,13 @@ pub fn audius_id(id: &str) -> Option<&str> {
     })
 }
 
+pub fn soundcloud_id(id: &str) -> Option<&str> {
+    id.strip_prefix("sc:")
+        .filter(|id| !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
 pub fn remote_track_id(id: &str) -> bool {
-    video_id(id).is_some() || audius_id(id).is_some()
+    video_id(id).is_some() || audius_id(id).is_some() || soundcloud_id(id).is_some()
 }
 
 pub fn valid_track_id(id: &str) -> bool {
@@ -118,6 +124,7 @@ pub fn safe_artwork(raw: &str) -> bool {
                         "monophonic.digital",
                         "theblueprint.xyz",
                         "figment.io",
+                        "sndcdn.com",
                     ]
                     .iter()
                     .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))

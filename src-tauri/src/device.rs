@@ -561,19 +561,17 @@ pub fn apply_widget_pack(app: AppHandle, pack: String) -> Result<Vec<String>> {
         if !matches!(pack.as_str(), "chill" | "minimal" | "full" | "clear") {
             return Err(AppError::InvalidInput);
         }
-        // Close existing widgets first for a crisp non-overlapping arrangement.
-        let mut store = load_widgets_store(&app);
-        for (kind, label, ..) in WIDGET_SPECS {
-            if let Some(entry) = store.items.get_mut(kind) {
-                entry.pinned = false;
-            }
-            if let Some(win) = app.get_webview_window(label) {
-                let _ = win.close();
-            }
-        }
-        save_widgets_store(&app, &store);
-
         if pack == "clear" {
+            let mut store = load_widgets_store(&app);
+            for (kind, label, ..) in WIDGET_SPECS {
+                if let Some(entry) = store.items.get_mut(kind) {
+                    entry.pinned = false;
+                }
+                if let Some(win) = app.get_webview_window(label) {
+                    let _ = win.close();
+                }
+            }
+            save_widgets_store(&app, &store);
             broadcast_widget_status(&app);
             return Ok(Vec::new());
         }
@@ -643,6 +641,22 @@ pub fn apply_widget_pack(app: AppHandle, pack: String) -> Result<Vec<String>> {
             }
             _ => Vec::new(),
         };
+
+        // Close only widgets not in the target pack so kept windows are repositioned in place
+        // instead of racing async close/destroy against spawn_or_show_widget.
+        let mut store = load_widgets_store(&app);
+        for (kind, label, ..) in WIDGET_SPECS {
+            if layout.iter().any(|(target, ..)| *target == kind) {
+                continue;
+            }
+            if let Some(entry) = store.items.get_mut(kind) {
+                entry.pinned = false;
+            }
+            if let Some(win) = app.get_webview_window(label) {
+                let _ = win.close();
+            }
+        }
+        save_widgets_store(&app, &store);
 
         let mut active = Vec::new();
         for (kind, x, y) in layout {
@@ -1114,6 +1128,7 @@ pub async fn native_player(
         "options",
         "sleep",
         "equalizer",
+        "video_control",
     ]
     .contains(&action.as_str())
     {
@@ -1136,6 +1151,37 @@ pub async fn native_player(
 }
 
 #[tauri::command]
+pub async fn start_native_video(
+    app: AppHandle,
+    track: crate::model::Track,
+    url: String,
+    kind: String,
+    live: bool,
+) -> Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        let vid = crate::model::video_id(&track.id).ok_or(AppError::InvalidInput)?;
+        if !app.state::<crate::stream::StreamProxy>().owns_video_url(vid, &kind, &url)
+            || track.title.len() > 512 || track.artist.len() > 512
+            || (!track.image.is_empty() && !crate::model::safe_artwork(&track.image))
+        {
+            return Err(AppError::InvalidInput);
+        }
+        app.state::<crate::store::Store>().upsert_tracks(std::slice::from_ref(&track))?;
+        call(&app, "startVideo", serde_json::json!({
+            "id": track.id, "title": track.title, "artist": track.artist,
+            "image": track.image, "url": url, "kind": kind, "live": live,
+        })).await?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, track, url, kind, live);
+        Err(AppError::MediaUnavailable)
+    }
+}
+
+#[tauri::command]
 pub async fn start_native_playback(
     app: AppHandle,
     tracks: Vec<crate::model::Track>,
@@ -1146,7 +1192,7 @@ pub async fn start_native_playback(
     {
         use crate::{
             audius::Audius,
-            model::{audius_id, video_id},
+            model::{audius_id, soundcloud_id, video_id},
             store::Store,
             stream::StreamProxy,
         };
@@ -1160,6 +1206,8 @@ pub async fn start_native_playback(
         for track in tracks {
             let url = if let Some(vid) = video_id(&track.id) {
                 proxy.lazy_audio_url(vid)
+            } else if let Some(sc_id) = soundcloud_id(&track.id) {
+                proxy.lazy_soundcloud_url(sc_id)
             } else if track.id.starts_with("local:") {
                 url::Url::from_file_path(store.local_file(&track.id)?)
                     .map_err(|_| AppError::MediaUnavailable)?

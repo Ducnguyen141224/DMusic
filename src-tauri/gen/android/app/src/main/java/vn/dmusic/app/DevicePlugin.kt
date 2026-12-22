@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.result.ActivityResult
@@ -19,6 +20,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
+import androidx.media3.common.MimeTypes
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import app.tauri.annotation.ActivityCallback
@@ -168,6 +170,43 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
     @Command
+    fun startVideo(invoke: Invoke) {
+        val args = invoke.getArgs()
+        val id = args.optString("id")
+        val uri = Uri.parse(args.optString("url"))
+        if (!id.matches(Regex("ytm?:[A-Za-z0-9_-]{11}")) || uri.scheme != "http" || uri.host != "127.0.0.1") {
+            invoke.reject("invalid_input"); return
+        }
+        val mime = when (args.optString("kind")) {
+            "dash" -> MimeTypes.APPLICATION_MPD
+            "hls" -> MimeTypes.APPLICATION_M3U8
+            "direct" -> MimeTypes.VIDEO_MP4
+            else -> { invoke.reject("invalid_input"); return }
+        }
+        val metadata = MediaMetadata.Builder().setTitle(args.optString("title"))
+            .setArtist(args.optString("artist"))
+            .setExtras(Bundle().apply {
+                putBoolean("youtubeVideo", true)
+                putBoolean("live", args.optBoolean("live"))
+            })
+        args.optString("image").takeIf { it.startsWith("https://") }?.let { metadata.setArtworkUri(Uri.parse(it)) }
+        val item = MediaItem.Builder().setMediaId(id).setUri(uri).setMimeType(mime)
+            .setMediaMetadata(metadata.build()).build()
+        withPlayer(invoke) { player ->
+            PlaybackService.lastError = ""
+            PlaybackService.instance?.clearHistoryAndResetCycle(id)
+            PlaybackService.instance?.applyRepeatMode("off")
+            player.setMediaItem(item)
+            player.shuffleModeEnabled = false
+            player.prepare()
+            player.play()
+            DMusicWidget.updateAll(activity, player)
+            activity.startActivity(Intent(activity, NativeVideoActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+            invoke.resolve()
+        }
+    }
+    @Command
     fun startPlayback(invoke: Invoke) {
         val args = invoke.getArgs()
         val array = args.getJSONArray("items")
@@ -241,6 +280,20 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
         val payload = args.optJSONObject("payload") ?: org.json.JSONObject()
         withPlayer(invoke) { player ->
             when (args.getString("action")) {
+                "video_control" -> {
+                    // A delayed web callback must never pause a newer music selection.
+                    if (player.currentMediaItem?.mediaId == payload.optString("id") &&
+                        player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true) {
+                        when (payload.optString("command")) {
+                            "play" -> { if (player.playbackState == Player.STATE_ENDED) player.seekToDefaultPosition(); player.play() }
+                            "pause" -> player.pause()
+                            "seek" -> player.seekTo((payload.optDouble("position").coerceAtLeast(0.0) * 1000).toLong())
+                            "volume" -> player.volume = payload.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f)
+                            "show" -> activity.startActivity(Intent(activity, NativeVideoActivity::class.java)
+                                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                        }
+                    }
+                }
                 "play" -> { PlaybackService.instance?.cycleEnded = false; if (player.playbackState == Player.STATE_IDLE) player.prepare(); if (player.playbackState == Player.STATE_ENDED) player.seekTo(0); player.play() }
                 "pause" -> player.pause()
                 "seek" -> player.seekTo((payload.optDouble("position", 0.0).coerceAtLeast(0.0) * 1000).toLong())
@@ -271,7 +324,12 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
             invoke.resolve(JSObject().put("id", player.currentMediaItem?.mediaId ?: "")
                 .put("title", player.mediaMetadata.title?.toString() ?: "")
                 .put("artist", player.mediaMetadata.artist?.toString() ?: "")
-                .put("playing", player.isPlaying).put("position", player.currentPosition.coerceAtLeast(0) / 1000.0)
+                .put("image", player.mediaMetadata.artworkUri?.toString().orEmpty())
+                .put("source", if (player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true) "youtube-video" else "music")
+                .put("live", player.mediaMetadata.extras?.getBoolean("live") == true)
+                .put("volume", player.volume.toDouble())
+                .put("playing", player.playWhenReady && player.playbackState in intArrayOf(Player.STATE_BUFFERING, Player.STATE_READY))
+                .put("position", player.currentPosition.coerceAtLeast(0) / 1000.0)
                 .put("duration", if (player.duration == C.TIME_UNSET) 0 else player.duration.coerceAtLeast(0) / 1000.0)
                 .put("sleepRemaining", ((PlaybackService.sleepUntil - SystemClock.elapsedRealtime()).coerceAtLeast(0) / 1000))
                 .put("eqPreset", eqPreset)

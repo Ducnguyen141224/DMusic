@@ -1,5 +1,10 @@
 import { createPortal } from "react-dom";
 import { YouTubeLiveChat } from "./YouTubeLiveChat";
+import {
+  mergeSubscriptionChannelVideos,
+  resolveWatchIsLive,
+} from "../youtubeSubscriptionVideos";
+import { AndroidYouTubePlayer } from "./AndroidYouTubePlayer";
 import { useBackHandler } from "../backNavigation";
 import { youtubeTimeStore } from "../playbackTime";
 import type { YouTubePlaybackControls, YouTubePlaybackState } from "../youtubePlayback";
@@ -289,7 +294,11 @@ export const YouTubeView = memo(function YouTubeView({
   const [searchKind, setSearchKind] = useState<YtSearchKind>("videos");
 
   const [trending, setTrending] = useState<YtFeedResult>();
-  const [subsFeed, setSubsFeed] = useState<YtFeedResult>();
+  const [subsFeedSnapshot, setSubsFeedSnapshot] = useState<{
+    feed: YtFeedResult;
+    liveOrder: number;
+  }>();
+  const subsFeed = subsFeedSnapshot?.feed;
   const [searchResult, setSearchResult] = useState<YtFeedResult>();
 
   const [subscriptions, setSubscriptions] = useState<Subscription[]>(() =>
@@ -299,9 +308,10 @@ export const YouTubeView = memo(function YouTubeView({
     null,
   );
   const [channelPillCache, setChannelPillCache] = useState<
-    Record<string, YtVideo[]>
+    Record<string, { videos: YtVideo[]; request: number; liveOrder: number; complete: boolean }>
   >({});
   const [channelPillLoading, setChannelPillLoading] = useState(false);
+  const selectedPillComplete = selectedChannelId !== null && channelPillCache[selectedChannelId]?.complete === true;
 
   const [channelPage, setChannelPage] = useState<YtChannelPage | null>(null);
   const [openingChannel, setOpeningChannel] = useState(false);
@@ -356,6 +366,7 @@ export const YouTubeView = memo(function YouTubeView({
   });
 
   const feedReqRef = useRef(0);
+  const liveEvidenceRequest = useRef(0);
   const watchReqRef = useRef(0);
   const channelReqRef = useRef(0);
   const watchHistoryRef = useRef<YtVideo[]>([]);
@@ -408,22 +419,31 @@ export const YouTubeView = memo(function YouTubeView({
 
   const loadSubsFeed = useCallback(async (refresh = false) => {
     const req = ++feedReqRef.current;
+    const liveRequest = ++liveEvidenceRequest.current;
     setLoading(true);
     setError("");
     if (!native) {
       const list = loadDemoSubs();
       const ids = new Set(list.map((s) => s.channelId));
-      setSubsFeed({
-        videos: DEMO_VIDEOS.filter((v) => ids.has(v.channelId)),
-        channels: [],
-        source: "live",
+      setSubsFeedSnapshot({
+        feed: {
+          videos: DEMO_VIDEOS.filter((v) => ids.has(v.channelId)),
+          channels: [],
+          source: "live",
+        },
+        liveOrder: liveRequest,
       });
       setLoading(false);
       return;
     }
     try {
       const res = await backend.ytSubscriptionsFeed(refresh);
-      if (feedReqRef.current === req) setSubsFeed(res);
+      if (feedReqRef.current === req) {
+        setSubsFeedSnapshot({
+          feed: res,
+          liveOrder: res.source === "live" ? liveRequest : 0,
+        });
+      }
     } catch (e) {
       if (feedReqRef.current === req) setError(backendMessage(e));
     } finally {
@@ -481,6 +501,23 @@ export const YouTubeView = memo(function YouTubeView({
     [],
   );
 
+  const cacheChannelPill = useCallback((page: YtChannelPage, request: number) => {
+    const id = page.channel.id;
+    const complete = page.liveTabComplete !== false && page.source !== "stale_cache";
+    setChannelPillCache((previous) => {
+      if ((previous[id]?.request ?? 0) > request) return previous;
+      return {
+        ...previous,
+        [id]: {
+          videos: page.videos,
+          request,
+          liveOrder: page.source === "live" && complete ? request : 0,
+          complete,
+        },
+      };
+    });
+  }, []);
+
   useEffect(() => {
     void loadSubscriptions();
   }, [loadSubscriptions]);
@@ -503,21 +540,17 @@ export const YouTubeView = memo(function YouTubeView({
       tab !== "subscriptions" ||
       searchQuery ||
       !selectedChannelId ||
-      channelPillCache[selectedChannelId]
+      selectedPillComplete
     ) {
       return;
     }
     let cancelled = false;
+    const liveRequest = ++liveEvidenceRequest.current;
     setChannelPillLoading(true);
     void backend
       .ytChannel(selectedChannelId, false)
       .then((page) => {
-        if (!cancelled) {
-          setChannelPillCache((prev) => ({
-            ...prev,
-            [selectedChannelId]: page.videos,
-          }));
-        }
+        if (!cancelled) cacheChannelPill(page, liveRequest);
       })
       .catch(() => {})
       .finally(() => {
@@ -526,7 +559,7 @@ export const YouTubeView = memo(function YouTubeView({
     return () => {
       cancelled = true;
     };
-  }, [tab, searchQuery, selectedChannelId, channelPillCache]);
+  }, [tab, searchQuery, selectedChannelId, selectedPillComplete, cacheChannelPill]);
 
   async function toggleSubscribe(channel: {
     channelId: string;
@@ -614,9 +647,13 @@ export const YouTubeView = memo(function YouTubeView({
       setLoading(false);
       return;
     }
+    const liveRequest = ++liveEvidenceRequest.current;
     try {
       const page = await backend.ytChannel(channelIdOrUrl, false);
-      if (request === channelReqRef.current) setChannelPage(page);
+      if (request === channelReqRef.current) {
+        setChannelPage(page);
+        cacheChannelPill(page, liveRequest);
+      }
     } catch (e) {
       if (request === channelReqRef.current) setError(backendMessage(e));
     } finally {
@@ -722,7 +759,7 @@ export const YouTubeView = memo(function YouTubeView({
   const refreshActiveView = useCallback(async () => {
     if (watching) {
       if (!native) return;
-      const req = watchReqRef.current;
+      const req = ++watchReqRef.current;
       try {
         const detail = await backend.ytWatch(watching.id, true);
         if (watchReqRef.current === req) setWatchDetail(detail);
@@ -733,10 +770,14 @@ export const YouTubeView = memo(function YouTubeView({
     }
     if (channelPage) {
       if (!native) return;
-      const req = channelReqRef.current;
+      const req = ++channelReqRef.current;
+      const liveRequest = ++liveEvidenceRequest.current;
       try {
         const page = await backend.ytChannel(channelPage.channel.id, true);
-        if (channelReqRef.current === req) setChannelPage(page);
+        if (channelReqRef.current === req) {
+          setChannelPage(page);
+          cacheChannelPill(page, liveRequest);
+        }
       } catch (e) {
         onNotify(backendMessage(e));
       }
@@ -750,20 +791,24 @@ export const YouTubeView = memo(function YouTubeView({
       await loadTrending(true);
       return;
     }
-    await Promise.all([
-      loadSubsFeed(true),
-      native && selectedChannelId
-        ? backend
-            .ytChannel(selectedChannelId, true)
-            .then((page) =>
-              setChannelPillCache((prev) => ({
-                ...prev,
-                [selectedChannelId]: page.videos,
-              })),
-            )
-            .catch(() => {})
-        : Promise.resolve(),
-    ]);
+    const feedRequest = loadSubsFeed(true);
+    if (native && selectedChannelId) {
+      const liveRequest = ++liveEvidenceRequest.current;
+      setChannelPillCache((previous) =>
+        previous[selectedChannelId]
+          ? { [selectedChannelId]: previous[selectedChannelId] }
+          : {},
+      );
+      await Promise.all([
+        feedRequest,
+        backend.ytChannel(selectedChannelId, true)
+          .then((page) => cacheChannelPill(page, liveRequest))
+          .catch(() => {}),
+      ]);
+    } else {
+      setChannelPillCache({});
+      await feedRequest;
+    }
   }, [
     watching,
     channelPage,
@@ -771,6 +816,7 @@ export const YouTubeView = memo(function YouTubeView({
     searchKind,
     tab,
     selectedChannelId,
+    cacheChannelPill,
     runSearch,
     loadTrending,
     loadSubsFeed,
@@ -975,33 +1021,16 @@ export const YouTubeView = memo(function YouTubeView({
     const list = activeFeed?.videos ?? [];
     if (tab === "subscriptions" && !searchQuery && selectedChannelId) {
       const feedMatches = list.filter((v) => v.channelId === selectedChannelId);
-      const channelVideos = channelPillCache[selectedChannelId] ?? [];
-      if (!channelVideos.length) return feedMatches;
-      const byId = new Map<string, YtVideo>();
-      for (const v of channelVideos) {
-        byId.set(v.id, v);
-      }
-      for (const v of feedMatches) {
-        const existing = byId.get(v.id);
-        if (!existing) {
-          byId.set(v.id, v);
-        } else {
-          byId.set(v.id, {
-            ...existing,
-            isLive: existing.isLive || v.isLive,
-            duration: existing.duration || v.duration,
-            publishedAt: existing.publishedAt ?? v.publishedAt,
-            channelAvatar: existing.channelAvatar || v.channelAvatar,
-          });
-        }
-      }
-      return Array.from(byId.values()).sort((a, b) => {
-        if (a.isLive !== b.isLive) return a.isLive ? -1 : 1;
-        return (b.publishedAt ?? 0) - (a.publishedAt ?? 0);
-      });
+      const channel = channelPillCache[selectedChannelId];
+      return mergeSubscriptionChannelVideos(
+        channel?.videos ?? [],
+        feedMatches,
+        channel?.liveOrder ?? 0,
+        subsFeedSnapshot?.liveOrder ?? 0,
+      );
     }
     return list;
-  }, [activeFeed, tab, searchQuery, selectedChannelId, channelPillCache]);
+  }, [activeFeed, tab, searchQuery, selectedChannelId, channelPillCache, subsFeedSnapshot?.liveOrder]);
 
   const watchChannelId = watchDetail?.channelId || watching?.channelId || "";
   const watchChannelName = watchDetail?.channelName || watching?.channelName || "";
@@ -1031,7 +1060,7 @@ export const YouTubeView = memo(function YouTubeView({
     const upNext = watchUpNext;
     const likeLabel = watchLikeLabel;
     const chapters = watchDetail?.chapters ?? [];
-    const liveStreamNow = Boolean(watching.isLive || watchDetail?.isLive);
+    const liveStreamNow = resolveWatchIsLive(watching, watchDetail);
 
     pageContent = (
       <div className="yt-watch-page">
@@ -1823,7 +1852,7 @@ export const YouTubeView = memo(function YouTubeView({
                 : undefined
             }
           >
-            <ShakaVideoPlayer
+            <WatchVideoPlayer
               video={watching}
               title={watchDetail?.title || watching.title}
               channelName={watchChannelName}
@@ -1834,6 +1863,7 @@ export const YouTubeView = memo(function YouTubeView({
               isSubscribed={subIds.has(watchChannelId)}
               hasPreviousVideo={hasPrevVideo}
               minimized={minimized}
+              visible={activeTab && !minimized}
               pauseSignal={pauseSignal}
               controlRef={playerCtrlRef}
               onPlaybackChange={onPlaybackChange}
@@ -1869,6 +1899,8 @@ export const YouTubeView = memo(function YouTubeView({
   );
 });
 
+const WatchVideoPlayer = android ? AndroidYouTubePlayer : ShakaVideoPlayer;
+
 function ShakaVideoPlayer({
   video,
   title,
@@ -1880,6 +1912,7 @@ function ShakaVideoPlayer({
   isSubscribed,
   hasPreviousVideo,
   minimized,
+  visible,
   pauseSignal,
   controlRef,
   onPlaybackChange,
@@ -1904,6 +1937,7 @@ function ShakaVideoPlayer({
   isSubscribed: boolean;
   hasPreviousVideo: boolean;
   minimized: boolean;
+  visible: boolean;
   pauseSignal: number;
   controlRef: React.MutableRefObject<YouTubePlaybackControls | null>;
   onPlaybackChange?: (state: YouTubePlaybackState | null) => void;
@@ -1920,6 +1954,8 @@ function ShakaVideoPlayer({
 }) {
   const stageRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
   const playAllowedRef = useRef(true);
   const lastPauseSignalRef = useRef(pauseSignal);
   const scrubberRef = useRef<HTMLDivElement>(null);
@@ -2067,6 +2103,8 @@ function ShakaVideoPlayer({
     }
   });
   const [muted, setMuted] = useState(false);
+  const lastVolumeRef = useRef(volume > 0 ? volume : 0.8);
+  if (volume > 0) lastVolumeRef.current = volume;
   useEffect(() => {
     onPlaybackChange?.({
       id: `yt:${video.id}`, title, artist: channelName, image: video.thumbnail,
@@ -2372,16 +2410,37 @@ function ShakaVideoPlayer({
   // Keyboard shortcuts (Desktop)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!playAllowedRef.current || (e.target as HTMLElement | null)?.closest("button")) return;
+      const surfaceActive = visibleRef.current || isFullscreen;
+      const canToggleSpace = surfaceActive || playAllowedRef.current;
+      if (!surfaceActive && !canToggleSpace) return;
+      if ((e.target as HTMLElement | null)?.closest("button")) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       const el = videoRef.current;
       if (e.key === "Escape") {
+        if (!surfaceActive) return;
         if (menuOpen) setMenuOpen(false);
         else if (moreOpen) setMoreOpen(false);
         else if (isFullscreen) applyFullscreen(false, true);
         return;
       }
+      if (e.code === "Space") {
+        if (!canToggleSpace) return;
+        if (el) {
+          e.preventDefault();
+          if (liveRef.current) livePausedRef.current = !el.paused;
+          if (el.paused) {
+            playAllowedRef.current = true;
+            onPauseAudioRef.current();
+            void el.play().catch(() => {});
+          } else {
+            el.pause();
+          }
+          setControlsVisible(true);
+        }
+        return;
+      }
+      if (!surfaceActive) return;
       if (e.key.toLowerCase() === "i" && !isFullscreen) {
         e.preventDefault();
         if (minimizedRef.current) onExpandRef.current();
@@ -2391,12 +2450,17 @@ function ShakaVideoPlayer({
       if (e.key.toLowerCase() === "f") {
         e.preventDefault();
         applyFullscreen(!isFullscreen, true);
-      } else if (e.key.toLowerCase() === "k" || e.code === "Space") {
+      } else if (e.key.toLowerCase() === "k") {
         if (el) {
           e.preventDefault();
           if (liveRef.current) livePausedRef.current = !el.paused;
-          if (el.paused) { playAllowedRef.current = true; void el.play().catch(() => {}); }
-          else el.pause();
+          if (el.paused) {
+            playAllowedRef.current = true;
+            onPauseAudioRef.current();
+            void el.play().catch(() => {});
+          } else {
+            el.pause();
+          }
           setControlsVisible(true);
         }
       } else if (e.key === "ArrowLeft" || e.key.toLowerCase() === "j") {
@@ -2424,6 +2488,7 @@ function ShakaVideoPlayer({
         e.preventDefault();
         setVolume((v) => {
           const next = Math.min(1, Number((v + 0.05).toFixed(2)));
+          lastVolumeRef.current = next;
           try {
             localStorage.setItem("dmusic-yt-volume", String(next));
           } catch {
@@ -2442,6 +2507,7 @@ function ShakaVideoPlayer({
         e.preventDefault();
         setVolume((v) => {
           const next = Math.max(0, Number((v - 0.05).toFixed(2)));
+          if (next > 0) lastVolumeRef.current = next;
           try {
             localStorage.setItem("dmusic-yt-volume", String(next));
           } catch {
@@ -2963,11 +3029,45 @@ function ShakaVideoPlayer({
     setCurrentTime(clamped);
   }
   controlRef.current = {
-    seek: (seconds) => { seekTo(seconds); youtubeTimeStore.setTime(videoRef.current?.currentTime ?? seconds, duration); },
+    seek: (seconds) => {
+      const target = liveRef.current && liveWindow.end > liveWindow.start
+        ? liveWindow.start + seconds
+        : seconds;
+      seekTo(target);
+      const el = videoRef.current;
+      const pos = el?.currentTime ?? target;
+      if (liveRef.current && liveWindow.end > liveWindow.start) {
+        youtubeTimeStore.setTime(
+          Math.max(0, pos - liveWindow.start),
+          liveWindow.end - liveWindow.start,
+        );
+      } else {
+        youtubeTimeStore.setTime(pos, duration);
+      }
+    },
     toggle: togglePlayPause,
     play: () => { playAllowedRef.current = true; livePausedRef.current = false; onPauseAudioRef.current(); void videoRef.current?.play().catch(() => {}); },
     pause: () => { playAllowedRef.current = false; livePausedRef.current = true; videoRef.current?.pause(); },
-    setVolume: (value) => { setVolume(Math.max(0, Math.min(1, value))); setMuted(value <= 0); },
+    setVolume: (value) => {
+      const next = Math.max(0, Math.min(1, value));
+      if (next <= 0) {
+        setMuted(true);
+        if (videoRef.current) videoRef.current.muted = true;
+        return;
+      }
+      lastVolumeRef.current = next;
+      setVolume(next);
+      setMuted(false);
+      if (videoRef.current) {
+        videoRef.current.volume = next;
+        videoRef.current.muted = false;
+      }
+      try {
+        localStorage.setItem("dmusic-yt-volume", String(next));
+      } catch {
+        // ignore
+      }
+    },
     previous: () => onPreviousVideo(),
     next: () => { const next = upNextRef.current[0]; if (next) onSelectVideoRef.current(next); },
     restore: () => onExpandRef.current(),
@@ -3299,7 +3399,14 @@ function ShakaVideoPlayer({
             onTimeUpdate={(e) => {
               const el = e.currentTarget;
               const t = el.currentTime;
-              youtubeTimeStore.setTime(t, Number.isFinite(el.duration) ? el.duration : liveWindow.end);
+              if (liveRef.current && liveWindow.end > liveWindow.start) {
+                youtubeTimeStore.setTime(
+                  Math.max(0, t - liveWindow.start),
+                  liveWindow.end - liveWindow.start,
+                );
+              } else {
+                youtubeTimeStore.setTime(t, Number.isFinite(el.duration) ? el.duration : 0);
+              }
               setCurrentTime(t);
               if (el.buffered.length > 0) {
                 setBufferedEnd(el.buffered.end(el.buffered.length - 1));
@@ -3577,10 +3684,12 @@ function ShakaVideoPlayer({
                           const next = !prev;
                           if (videoRef.current) videoRef.current.muted = next;
                           if (!next && volume === 0) {
-                            setVolume(0.8);
-                            if (videoRef.current) videoRef.current.volume = 0.8;
+                            const restored =
+                              lastVolumeRef.current > 0 ? lastVolumeRef.current : 0.8;
+                            setVolume(restored);
+                            if (videoRef.current) videoRef.current.volume = restored;
                             try {
-                              localStorage.setItem("dmusic-yt-volume", "0.8");
+                              localStorage.setItem("dmusic-yt-volume", String(restored));
                             } catch {
                               // ignore
                             }
@@ -3607,6 +3716,7 @@ function ShakaVideoPlayer({
                       value={muted ? 0 : volume}
                       onChange={(e) => {
                         const next = Number(e.target.value);
+                        if (next > 0) lastVolumeRef.current = next;
                         setVolume(next);
                         setMuted(next === 0);
                         if (videoRef.current) {
