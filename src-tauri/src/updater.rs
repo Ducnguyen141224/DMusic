@@ -95,11 +95,14 @@ fn current_android_abi() -> &'static str {
 }
 
 #[cfg(any(target_os = "android", test))]
-fn resolve_android_artifact(manifest: &AndroidManifest, abi: &str) -> (String, String) {
+fn resolve_android_artifact(manifest: &AndroidManifest, abi: &str) -> Option<(String, String)> {
     if let Some(artifact) = manifest.artifacts.get(abi) {
-        return (artifact.url.clone(), artifact.sha256.clone());
+        return Some((artifact.url.clone(), artifact.sha256.clone()));
     }
-    (manifest.url.clone(), manifest.sha256.clone())
+    if manifest.artifacts.is_empty() || manifest.url.ends_with("_universal.apk") {
+        return Some((manifest.url.clone(), manifest.sha256.clone()));
+    }
+    None
 }
 
 fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
@@ -211,7 +214,7 @@ async fn fetch_android_manifest() -> Result<AndroidManifest> {
     }
     let mut manifest: AndroidManifest = resp.json().await.map_err(|_| AppError::ProviderUnavailable)?;
     let (resolved_url, resolved_sha256) =
-        resolve_android_artifact(&manifest, current_android_abi());
+        resolve_android_artifact(&manifest, current_android_abi()).ok_or(AppError::InvalidInput)?;
     if !resolved_url.starts_with(ALLOWED_RELEASE_PREFIX) || !valid_sha256(&resolved_sha256) {
         return Err(AppError::InvalidInput);
     }
@@ -458,30 +461,39 @@ mod tests {
                 sha256: "b".repeat(64),
             },
         );
-        let manifest = AndroidManifest {
+        let universal_manifest = AndroidManifest {
             version: "0.6.0".to_owned(),
             notes: "test".to_owned(),
             pub_date: Some("2026-12-22T00:00:00Z".to_owned()),
+            url: "https://example.com/DMusic_0.6.0_universal.apk".to_owned(),
+            sha256: "u".repeat(64),
+            artifacts: artifacts.clone(),
+        };
+        assert_eq!(universal_manifest.version, "0.6.0");
+        assert_eq!(universal_manifest.notes, "test");
+        assert!(universal_manifest.pub_date.is_some());
+        assert_eq!(
+            resolve_android_artifact(&universal_manifest, "x86_64"),
+            Some((
+                "https://example.com/DMusic_0.6.0_x86_64.apk".to_owned(),
+                "b".repeat(64)
+            ))
+        );
+        assert_eq!(
+            resolve_android_artifact(&universal_manifest, "arm64-v8a"),
+            Some((
+                "https://example.com/DMusic_0.6.0_universal.apk".to_owned(),
+                "u".repeat(64)
+            ))
+        );
+        let single_abi_manifest = AndroidManifest {
+            version: "0.6.0".to_owned(),
+            notes: "test".to_owned(),
+            pub_date: None,
             url: "https://example.com/DMusic_0.6.0_arm64-v8a.apk".to_owned(),
             sha256: "a".repeat(64),
             artifacts,
         };
-        assert_eq!(manifest.version, "0.6.0");
-        assert_eq!(manifest.notes, "test");
-        assert!(manifest.pub_date.is_some());
-        assert_eq!(
-            resolve_android_artifact(&manifest, "x86_64"),
-            (
-                "https://example.com/DMusic_0.6.0_x86_64.apk".to_owned(),
-                "b".repeat(64)
-            )
-        );
-        assert_eq!(
-            resolve_android_artifact(&manifest, "arm64-v8a"),
-            (
-                "https://example.com/DMusic_0.6.0_arm64-v8a.apk".to_owned(),
-                "a".repeat(64)
-            )
-        );
+        assert_eq!(resolve_android_artifact(&single_abi_manifest, "armeabi-v7a"), None);
     }
 }

@@ -18,28 +18,47 @@ $assets = @(
     "releases\windows\latest.json",
     $androidManifestPath
 )
-if (Test-Path -LiteralPath $androidManifestPath) {
-    $androidManifest = Get-Content $androidManifestPath -Raw | ConvertFrom-Json
-    $apkNames = New-Object System.Collections.Generic.HashSet[string]
-    if ($androidManifest.url) {
-        [void]$apkNames.Add([System.IO.Path]::GetFileName(([Uri]$androidManifest.url).AbsolutePath))
+if (-not (Test-Path -LiteralPath $androidManifestPath)) {
+    throw "Missing Android manifest: $androidManifestPath. Run scripts/build-android.ps1 first."
+}
+$androidManifest = Get-Content $androidManifestPath -Raw | ConvertFrom-Json
+if ($androidManifest.version -ne $version) {
+    throw "Stale Android manifest: version is '$($androidManifest.version)', expected '$version'. Run scripts/build-android.ps1 first."
+}
+$expectedUrlPrefix = "https://github.com/${Repo}/releases/download/${tag}/"
+$expectedHashes = @{}
+if ($androidManifest.url) {
+    if (-not $androidManifest.url.StartsWith($expectedUrlPrefix)) {
+        throw "Android manifest URL does not match release tag ${tag}: $($androidManifest.url)"
     }
-    if ($androidManifest.PSObject.Properties['artifacts'] -and $androidManifest.artifacts) {
-        foreach ($prop in $androidManifest.artifacts.PSObject.Properties) {
-            if ($prop.Value.url) {
-                [void]$apkNames.Add([System.IO.Path]::GetFileName(([Uri]$prop.Value.url).AbsolutePath))
-            }
+    $name = [System.IO.Path]::GetFileName(([Uri]$androidManifest.url).AbsolutePath)
+    $expectedHashes[$name] = ([string]$androidManifest.sha256).ToLowerInvariant()
+}
+if ($androidManifest.PSObject.Properties['artifacts'] -and $androidManifest.artifacts) {
+    foreach ($prop in $androidManifest.artifacts.PSObject.Properties) {
+        if (-not $prop.Value.url -or -not $prop.Value.url.StartsWith($expectedUrlPrefix)) {
+            throw "Android artifact URL for '$($prop.Name)' does not match release tag ${tag}: $($prop.Value.url)"
         }
+        $name = [System.IO.Path]::GetFileName(([Uri]$prop.Value.url).AbsolutePath)
+        $expectedHashes[$name] = ([string]$prop.Value.sha256).ToLowerInvariant()
     }
-    foreach ($name in $apkNames) {
-        $assets += (Join-Path 'releases\android' $name)
-    }
-} else {
-    $assets += "releases\android\DMusic_${version}_arm64-v8a.apk"
+}
+if ($expectedHashes.Count -eq 0) {
+    throw "Android manifest contains no APK entries."
+}
+foreach ($name in $expectedHashes.Keys) {
+    $assets += (Join-Path 'releases\android' $name)
 }
 foreach ($asset in $assets) {
     if (-not (Test-Path -LiteralPath $asset)) {
         throw "Missing release asset: $asset"
+    }
+}
+foreach ($entry in $expectedHashes.GetEnumerator()) {
+    $apkPath = Join-Path 'releases\android' $entry.Key
+    $actualHash = (Get-FileHash -LiteralPath $apkPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualHash -ne $entry.Value) {
+        throw "SHA-256 mismatch for ${apkPath}: actual=$actualHash manifest=$($entry.Value). Rebuild Android first."
     }
 }
 

@@ -1,6 +1,7 @@
 param(
     [string[]]$Targets = @('aarch64', 'x86_64'),
-    [switch]$Universal
+    [switch]$Universal,
+    [switch]$SkipLegacyUniversal
 )
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
@@ -65,11 +66,53 @@ if ($Universal) {
         $sha256 = (Get-FileHash -LiteralPath $apkDest -Algorithm SHA256).Hash.ToLowerInvariant()
         $url = "${baseUrl}/${apkName}"
         $artifacts[$meta.abi] = [ordered]@{ url = $url; sha256 = $sha256 }
-        if ($meta.abi -eq 'arm64-v8a' -or -not $primaryUrl) {
-            $primaryUrl = $url
-            $primarySha256 = $sha256
-        }
     }
+    # Build a legacy universal APK from the already-compiled Rust .so libs so older
+    # v0.5.5 clients (which ignore `artifacts`) never download the wrong ABI APK.
+    if (-not $SkipLegacyUniversal -and $Targets.Count -gt 1) {
+        $abiList = ($Targets | ForEach-Object { $targetMeta[$_].abi }) -join ','
+        $archList = ($Targets | ForEach-Object { $targetMeta[$_].flavor }) -join ','
+        $targetList = $Targets -join ','
+        Push-Location 'src-tauri\gen\android'
+        try {
+            $gradleArgs = @(
+                ':app:assembleUniversalRelease',
+                '-x', ':app:rustBuildUniversalRelease',
+                "-PabiList=$abiList",
+                "-ParchList=$archList",
+                "-PtargetList=$targetList",
+                '--no-configuration-cache',
+                '--console=plain'
+            )
+            foreach ($target in $Targets) {
+                $flavor = $targetMeta[$target].flavor
+                $cap = $flavor.Substring(0, 1).ToUpperInvariant() + $flavor.Substring(1)
+                $gradleArgs += @('-x', ":app:rustBuild${cap}Release")
+            }
+            & .\gradlew.bat @gradleArgs
+            if ($LASTEXITCODE -ne 0) { throw 'Legacy universal APK assembly failed.' }
+        } finally {
+            Pop-Location
+        }
+        $universalSrc = 'src-tauri\gen\android\app\build\outputs\apk\universal\release\app-universal-release.apk'
+        if (-not (Test-Path -LiteralPath $universalSrc)) { throw "Missing universal APK: $universalSrc" }
+        $universalName = "DMusic_${version}_universal.apk"
+        $universalDest = Join-Path $output $universalName
+        Copy-Item -LiteralPath $universalSrc -Destination $universalDest -Force
+        $primarySha256 = (Get-FileHash -LiteralPath $universalDest -Algorithm SHA256).Hash.ToLowerInvariant()
+        $primaryUrl = "${baseUrl}/${universalName}"
+    } elseif ($artifacts.Contains('arm64-v8a')) {
+        $primaryUrl = $artifacts['arm64-v8a'].url
+        $primarySha256 = $artifacts['arm64-v8a'].sha256
+    } elseif ($artifacts.Count -gt 0) {
+        $first = $artifacts.GetEnumerator() | Select-Object -First 1
+        $primaryUrl = $first.Value.url
+        $primarySha256 = $first.Value.sha256
+    }
+}
+
+if (-not $primaryUrl -or -not $primarySha256) {
+    throw 'Could not determine primary Android APK for android-latest.json.'
 }
 
 $manifest = [ordered]@{

@@ -518,13 +518,7 @@ export default function App() {
   const [ytPlayback, setYtPlayback] = useState<YouTubePlaybackState | null>(null);
   const ytControls = useRef<YouTubePlaybackControls | null>(null);
   const ytActive = playbackSource === "youtube" && ytPlayback !== null;
-  useEffect(() => {
-    if (page === "youtube") {
-      setYtMounted(true);
-    } else if (!ytPlayback && !ytMiniActive && !ytWatchOpen) {
-      setYtMounted(false);
-    }
-  }, [page, ytPlayback, ytMiniActive, ytWatchOpen]);
+  useEffect(() => { if (page === "youtube") setYtMounted(true); }, [page]);
   const receiveYouTubePlayback = useCallback((state: YouTubePlaybackState | null) => {
     setYtPlayback(state);
     if (!state) setPlaybackSource("music");
