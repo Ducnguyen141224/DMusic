@@ -185,20 +185,46 @@ input {
   letter-spacing: 0.04em;
   border: 1px solid rgba(255, 255, 255, 0.22);
 }
+.search-tabs-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  margin-bottom: 6px;
+}
+.search-tabs-wrap::-webkit-scrollbar {
+  display: none;
+}
 .css-glass-tabs {
   display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
   border-radius: 999px;
   padding: 4px;
   gap: 4px;
   background: rgba(255, 255, 255, 0.08);
   border: 1px solid rgba(255, 255, 255, 0.16);
 }
+.css-glass-tabs::-webkit-scrollbar {
+  display: none;
+}
 .css-glass-tabs button {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   height: 36px;
-  padding: 0 16px;
+  padding: 0 14px;
   border-radius: 999px;
   font-size: 13px;
   font-weight: 600;
+  white-space: nowrap;
   color: #c8cbd8;
 }
 .css-glass-tabs button[aria-checked="true"] {
@@ -2909,6 +2935,9 @@ html.desktop-widget-window,
   .discover-detail-hero { grid-template-columns: 1fr; justify-items: center; text-align: center; }
   .discover-detail-cover { width: min(41vw, 156px); }
   .discover-detail-actions { justify-content: center; }
+  .search-tabs-wrap .css-glass-tabs button,
+  .search-tabs-wrap .content-tabs [role="radio"] { padding-left: 12px; padding-right: 12px; font-size: 12.5px; }
+  .catalog-section .section-heading { flex-wrap: wrap; align-items: center; }
 }
 
 .yt-native-player { position: relative; aspect-ratio: 16 / 9; min-height: 200px; overflow: hidden; background: #09090e; color: white; }

@@ -18,10 +18,12 @@ export const AudiusCatalog = memo(function AudiusCatalog({
   query = "",
   renderTracks,
   onTracksLoaded,
+  onRegisterRefresh,
 }: {
   query?: string;
   renderTracks: (tracks: Track[], options?: { radioOnSelect?: boolean }) => ReactNode;
   onTracksLoaded?: (tracks: Track[]) => void;
+  onRegisterRefresh?: (handler: (() => Promise<void>) | null) => void;
 }) {
   const [results, setResults] = useState<AudiusResults>();
   const [loading, setLoading] = useState(true);
@@ -58,6 +60,16 @@ export const AudiusCatalog = memo(function AudiusCatalog({
       request.current++;
     };
   }, [load, query]);
+
+  const refreshCatalog = useCallback(async () => {
+    await load(true);
+  }, [load]);
+
+  useEffect(() => {
+    if (!onRegisterRefresh) return;
+    onRegisterRefresh(refreshCatalog);
+    return () => onRegisterRefresh(null);
+  }, [onRegisterRefresh, refreshCatalog]);
 
   return (
     <section

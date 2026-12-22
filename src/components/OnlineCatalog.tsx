@@ -58,11 +58,13 @@ export const OnlineCatalog = memo(function OnlineCatalog({
   enabled,
   local,
   renderTracks,
+  onRegisterRefresh,
 }: {
   query: string;
   enabled: boolean;
   local: Track[];
   renderTracks: (tracks: Track[], options?: { radioOnSelect?: boolean }) => ReactNode;
+  onRegisterRefresh?: (handler: (() => Promise<void>) | null) => void;
 }) {
   const [kind, setKind] = useState<CatalogKind>("tracks");
   const [results, setResults] = useState<CatalogResults>();
@@ -151,23 +153,41 @@ export const OnlineCatalog = memo(function OnlineCatalog({
     }
   }
 
-  async function showDetail(entry: CatalogEntry, refresh = false) {
-    const epoch = generation.current;
-    setError(undefined);
-    setDetailLoading(true);
-    try {
-      const page = await backend.detail(entry.id, kind, refresh);
-      if (generation.current === epoch) setDetail(page);
-    } catch (failure) {
-      if (generation.current === epoch)
-        setError({
-          message: backendMessage(failure),
-          retry: () => void showDetail(entry, refresh),
-        });
-    } finally {
-      if (generation.current === epoch) setDetailLoading(false);
+  const showDetail = useCallback(
+    async (entry: CatalogEntry, refresh = false) => {
+      const epoch = generation.current;
+      setError(undefined);
+      setDetailLoading(true);
+      try {
+        const page = await backend.detail(entry.id, kind, refresh);
+        if (generation.current === epoch) setDetail(page);
+      } catch (failure) {
+        if (generation.current === epoch)
+          setError({
+            message: backendMessage(failure),
+            retry: () => void showDetail(entry, refresh),
+          });
+      } finally {
+        if (generation.current === epoch) setDetailLoading(false);
+      }
+    },
+    [kind],
+  );
+
+  const refreshActiveView = useCallback(async () => {
+    if (!enabled || !text) return;
+    if (detail) {
+      await showDetail(detail.entry, true);
+      return;
     }
-  }
+    await search(++generation.current, true);
+  }, [enabled, text, detail, showDetail, search]);
+
+  useEffect(() => {
+    if (!onRegisterRefresh) return;
+    onRegisterRefresh(enabled && text ? refreshActiveView : null);
+    return () => onRegisterRefresh(null);
+  }, [onRegisterRefresh, enabled, text, refreshActiveView]);
 
   if (detail)
     return (
@@ -213,12 +233,16 @@ export const OnlineCatalog = memo(function OnlineCatalog({
         <h1>Kết quả tìm kiếm</h1>
         <p>{text}</p>
       </div>
-      <GlassTabs
-        aria-label="Loại kết quả"
-        value={kind}
-        options={options}
-        onValueChange={setKind}
-      />
+      <div className="search-tabs-wrap">
+        <GlassTabs
+          aria-label="Loại kết quả"
+          className="content-tabs"
+          highlightClassName="bg-[#f3eef1]"
+          value={kind}
+          options={options}
+          onValueChange={setKind}
+        />
+      </div>
       <section
         className="catalog-section"
         aria-label="Kết quả YouTube Music"

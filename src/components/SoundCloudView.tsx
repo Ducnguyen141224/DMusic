@@ -7,14 +7,13 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
-import { ArrowLeft, Cloud, Link2, ListMusic, Play, RefreshCw, Search } from "lucide-react";
+import { ArrowLeft, Cloud, Link2, ListMusic, Play, Search } from "lucide-react";
 import {
   backend,
   backendMessage,
   decorate,
   isSoundCloudUrl,
   native,
-  type CatalogSource,
   type SoundCloudHome,
   type SoundCloudPlaylist,
   type SoundCloudPlaylistDetail,
@@ -60,22 +59,18 @@ const DEMO_SC_TRACKS: Track[] = [
   },
 ];
 
-function cacheLabel(source?: CatalogSource) {
-  if (source === "cache") return "Đã lưu tạm";
-  if (source === "stale_cache") return "Đang xem dữ liệu đã lưu";
-  return "";
-}
-
 export const SoundCloudCatalog = memo(function SoundCloudCatalog({
   query = "",
   compact = false,
   renderTracks,
   onOpenPlaylist,
+  onRegisterRefresh,
 }: {
   query?: string;
   compact?: boolean;
   renderTracks: (tracks: Track[], options?: { radioOnSelect?: boolean }) => ReactNode;
   onOpenPlaylist?: (playlist: SoundCloudPlaylist) => void;
+  onRegisterRefresh?: (handler: (() => Promise<void>) | null) => void;
 }) {
   const [results, setResults] = useState<SoundCloudResults>();
   const [loading, setLoading] = useState(true);
@@ -129,6 +124,17 @@ export const SoundCloudCatalog = memo(function SoundCloudCatalog({
     };
   }, [load, cleanQuery]);
 
+  const refreshCatalog = useCallback(async () => {
+    if (!cleanQuery) return;
+    await load(true);
+  }, [cleanQuery, load]);
+
+  useEffect(() => {
+    if (!onRegisterRefresh) return;
+    onRegisterRefresh(cleanQuery ? refreshCatalog : null);
+    return () => onRegisterRefresh(null);
+  }, [onRegisterRefresh, cleanQuery, refreshCatalog]);
+
   if (!cleanQuery) return null;
   const shownTracks = results
     ? compact
@@ -143,25 +149,9 @@ export const SoundCloudCatalog = memo(function SoundCloudCatalog({
       aria-busy={loading}
     >
       <div className="section-heading">
-        <div>
-          <h2>
-            <Cloud size={18} className="sc-heading-icon" /> SoundCloud
-          </h2>
-          <p>Remix, Lofi, Cover & bản phát đầy đủ (tự lọc bỏ bản xem trước 30s Go+)</p>
-        </div>
-        {cacheLabel(results?.source) && (
-          <div className="catalog-cache">
-            <span className="muted">{cacheLabel(results?.source)}</span>
-            <button
-              type="button"
-              className="secondary-action"
-              disabled={loading}
-              onClick={() => void load(true)}
-            >
-              Làm mới
-            </button>
-          </div>
-        )}
+        <h2>
+          <Cloud size={18} className="sc-heading-icon" /> SoundCloud
+        </h2>
       </div>
       {loading && (
         <p role="status" className="muted">
@@ -213,10 +203,12 @@ export const SoundCloudLinkCard = memo(function SoundCloudLinkCard({
   url,
   onPlayTrack,
   onOpenPlaylist,
+  onRegisterRefresh,
 }: {
   url: string;
   onPlayTrack: (track: Track, list?: Track[]) => void;
   onOpenPlaylist: (playlist: SoundCloudPlaylist) => void;
+  onRegisterRefresh?: (handler: (() => Promise<void>) | null) => void;
 }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -256,6 +248,12 @@ export const SoundCloudLinkCard = memo(function SoundCloudLinkCard({
       reqRef.current++;
     };
   }, [resolve]);
+
+  useEffect(() => {
+    if (!onRegisterRefresh) return;
+    onRegisterRefresh(resolve);
+    return () => onRegisterRefresh(null);
+  }, [onRegisterRefresh, resolve]);
 
   return (
     <section className="catalog-section sc-link-resolver" aria-label="Mở liên kết SoundCloud">
@@ -322,12 +320,14 @@ export const SoundCloudView = memo(function SoundCloudView({
   onPlayPlaylist,
   initialPlaylist,
   onClearInitialPlaylist,
+  onRegisterRefresh,
 }: {
   renderTracks: (tracks: Track[], options?: { radioOnSelect?: boolean }) => ReactNode;
   onPlayTrack: (track: Track, list?: Track[]) => void;
   onPlayPlaylist?: (tracks: Track[]) => void;
   initialPlaylist?: SoundCloudPlaylist | null;
   onClearInitialPlaylist?: () => void;
+  onRegisterRefresh?: (handler: (() => Promise<void>) | null) => void;
 }) {
   const [input, setInput] = useState("");
   const [activeQuery, setActiveQuery] = useState("");
@@ -488,6 +488,24 @@ export const SoundCloudView = memo(function SoundCloudView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialPlaylist]);
 
+  const refreshActiveView = useCallback(async () => {
+    if (playlistDetail) {
+      await openPlaylist(playlistDetail.playlist, true);
+      return;
+    }
+    if (activeQuery) {
+      await runSearch(activeQuery, true);
+      return;
+    }
+    await loadHome(true);
+  }, [playlistDetail, activeQuery, openPlaylist, runSearch, loadHome]);
+
+  useEffect(() => {
+    if (!onRegisterRefresh) return;
+    onRegisterRefresh(refreshActiveView);
+    return () => onRegisterRefresh(null);
+  }, [onRegisterRefresh, refreshActiveView]);
+
   useBackHandler(() => {
     if (playlistDetail) {
       closePlaylistDetail();
@@ -568,20 +586,9 @@ export const SoundCloudView = memo(function SoundCloudView({
           </span>
           <h1>SoundCloud</h1>
           <p>
-            Nghe nhạc Remix, Vinahouse, Lofi Việt, Cover không quảng cáo — tự động
-            lọc bản xem trước 30s Go+ và hỗ trợ dán trực tiếp link SoundCloud.
+            Tìm bài hát, playlist hoặc dán trực tiếp link SoundCloud.
           </p>
         </div>
-        <button
-          type="button"
-          className="secondary-action sc-refresh-btn"
-          disabled={loading}
-          onClick={() =>
-            activeQuery ? void runSearch(activeQuery, true) : void loadHome(true)
-          }
-        >
-          <RefreshCw size={15} /> Làm mới
-        </button>
       </div>
 
       <form className="sc-search-bar" onSubmit={handleSubmit}>
