@@ -1,8 +1,12 @@
-# DMusic 0.6.1 — cài đặt và phát hành
+# DMusic 0.6.2 — cài đặt và phát hành
 
-Tải EXE Windows hoặc APK Android tại [DMusic Releases](https://github.com/Ducnguyen141224/DMusic/releases/latest). Bản **0.6.1** tổng hợp các nâng cấp YouTube TV / InnerTube, phát video YouTube inline trên Android qua Media3, tích hợp sửa lỗi SoundCloud/Khám phá, sửa lỗi mất ảnh bìa `429`, thêm ô tìm kiếm YouTube trên màn xem desktop và vá toàn bộ lỗi hồi quy sau PR #10–#14.
+Tải EXE Windows hoặc APK Android tại [DMusic Releases](https://github.com/Ducnguyen141224/DMusic/releases/latest). Bản **0.6.2** (sau PR #15) sửa lỗi kết nối YouTube TV theo chuẩn RFC 8628 và chống lệch/mất khung mini-player YouTube khi kéo trên điện thoại.
 
-## Thay đổi nổi bật trong 0.6.1
+## Thay đổi nổi bật trong 0.6.2
+
+- **Đăng nhập YouTube TV (RFC 8628):** chuyển `poll_login` sang `device_code` + `grant_type: "urn:ietf:params:oauth:grant-type:device_code"` (sửa lỗi `400 unsupported_grant_type` khiến UI báo sai *"mã đã hết hạn"*), cộng dồn `+5s` mỗi khi gặp `slow_down`, bắt cả lỗi kèm HTTP 200 và hiển thị mã lỗi thật nếu xác thực thất bại.
+- **Mini-player YouTube Android:** tắt CSS `transition` `auto ↔ px` khi `html.yt-native-hole .yt-player-portal-host.is-minimized`, đồng bộ `miniLayoutKey` / `scheduleAnimationSync(280)`, giới hạn vùng kéo an toàn tránh đè thanh trên/thanh phát dưới mobile, thêm viền bo tròn `inset` ngay trên `.yt-mini-overlay` và dùng `slot.translationX`/`slot.translationY` trong `MainActivity.kt` thay vì đổi `leftMargin`/`topMargin`.
+- **Kế thừa từ 0.6.1:** gỡ **Chế độ Khám phá** khỏi phần chuyển bài/hàng đợi/Cài đặt, sửa mất ảnh bìa `429` (`no-referrer` + retry), thêm ô tìm kiếm YouTube cạnh `← Quay lại` trên màn xem desktop, sao lưu JSON nguyên tử 16 MiB và toàn bộ bản sửa PR #10–#14.
 
 - **Ảnh bìa & màn xem YouTube desktop:** bổ sung `referrerPolicy="no-referrer"` (chống `HTTP 429` từ `yt3.googleusercontent.com`) và tự retry ngầm tối đa 2 lần trong `Artwork.tsx`; đồng bộ `no-referrer` cho Liquid Glass `dom-snapshot.ts` và các thẻ `<img>` còn thiếu. Rút gọn nút quay lại màn xem desktop thành `← Quay lại` (giữ lại khi thu hẹp cửa sổ `<= 760px`) và đặt ô tìm kiếm YouTube ngay kế bên trên desktop (giữ nguyên mobile).
 - **YouTube TV, InnerTube & stream:** tích hợp feed YouTube TV thật, tab Nhạc, gợi ý tìm kiếm, bình luận, storyboard, DeArrow, Return YouTube Dislike, SponsorBlock 11 danh mục (đồng bộ cả Android), fallback stream `yt-dlp`/TV+JSC, sửa race khi đổi video/tài khoản, đóng `channelPage` khi tìm kiếm từ Watch và ngăn `subscriptions` xóa kết quả tìm kiếm khi bấm đăng ký/hủy đăng ký.
@@ -67,7 +71,7 @@ Các file này đã được thêm vào `.gitignore`. Không đưa refresh/acces
 
 ## Kiểm tra và giới hạn
 
-`test-results` lưu log kiểm tra. Bản mã nguồn **0.6.1** (sau PR #14) đã qua `npm run build` (`tsc -b && vite build`), `cargo test --lib` (**91 passed, 0 failed, 1 ignored**), `scripts/test-apk-release.ps1` (**16/16 offline packaging checks**), toàn bộ bài unit JS (37/37 + `test-artwork-retry.mjs`), và toàn bộ **13/13** bài Playwright E2E (`test-home-history-epoch`, `test-back-navigation`, `test-backup-regressions`, `test-android-sleep-surface-widget`, `test-youtube-account-search`, `test-youtube-tv-upgrades`, `test-youtube-watch-refresh-ui`, `test-review-regressions`, `test-youtube-session`, `test-soundcloud-regressions`, `test-discover`, `test-widget-studio`, `test-ui`).
+`test-results` lưu log kiểm tra. Bản mã nguồn **0.6.2** (sau PR #15) đã qua `npm run build` (`tsc -b && vite build`), `cargo test --lib` (**92 passed, 0 failed, 1 ignored** — gồm test RFC 8628 mới), `test-youtube-tv-ui-races` (8/8), `test-android-playback-lifecycle` (8/8), `test-youtube-tv-upgrades`, `test-youtube-session` (3/3), `test-youtube-account-search` (8/8), `test-youtube-watch-refresh-ui`, `test-android-sleep-surface-widget` (6/6), `test-review-regressions` (3/3) và kiểm thử giả lập mobile `393×852` (thông báo lỗi TV thật & kéo mini-player khớp bề mặt native `0px`).
 
 Script `test-native-features.mjs` cần bản debug dùng thư mục dữ liệu thử riêng, một tệp WAV đã đăng ký với tên `DMusic native test 2`, và CDP nội bộ; không dùng trên thư viện thật. Không bật cổng debug khi phân phối. `./scripts/test-android.ps1` chạy bài tích hợp trên máy ảo riêng sau khi đã build APK; không chạy bài này trên thiết bị cá nhân.
 

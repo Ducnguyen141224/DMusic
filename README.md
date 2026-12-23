@@ -17,8 +17,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ducnguyen141224/DMusic/releases/download/v0.6.1/DMusic_0.6.1_x64-setup.exe"><img src="docs/assets/badges/download-windows.svg" alt="Tải DMusic 0.6.1 cho Windows x64"></a>
-  <a href="https://github.com/Ducnguyen141224/DMusic/releases/download/v0.6.1/DMusic_0.6.1_universal.apk"><img src="docs/assets/badges/download-android.svg" alt="Tải APK DMusic 0.6.1 cho Android"></a>
+  <a href="https://github.com/Ducnguyen141224/DMusic/releases/download/v0.6.2/DMusic_0.6.2_x64-setup.exe"><img src="docs/assets/badges/download-windows.svg" alt="Tải DMusic 0.6.2 cho Windows x64"></a>
+  <a href="https://github.com/Ducnguyen141224/DMusic/releases/download/v0.6.2/DMusic_0.6.2_universal.apk"><img src="docs/assets/badges/download-android.svg" alt="Tải APK DMusic 0.6.2 cho Android"></a>
 </p>
 
 <p align="center">Windows x64 · Android 7.0 trở lên · APK split ARM64 / x86_64 &amp; universal</p>
@@ -91,8 +91,8 @@ Rust đảm nhiệm xử lý dữ liệu, cache và thư viện SQLite; React hi
 ### Cài ứng dụng
 
 1. Mở [DMusic Releases](https://github.com/Ducnguyen141224/DMusic/releases/latest).
-2. **Windows:** tải `DMusic_0.6.1_x64-setup.exe`, chạy bộ cài rồi mở DMusic.
-3. **Android:** tải `DMusic_0.6.1_universal.apk` (hoặc bản split `arm64-v8a` / `x86_64` phù hợp thiết bị), mở trên điện thoại và xác nhận cài đặt. Hệ thống có thể yêu cầu cho phép ứng dụng đang mở APK cài từ nguồn này.
+2. **Windows:** tải `DMusic_0.6.2_x64-setup.exe`, chạy bộ cài rồi mở DMusic.
+3. **Android:** tải `DMusic_0.6.2_universal.apk` (hoặc bản split `arm64-v8a` / `x86_64` phù hợp thiết bị), mở trên điện thoại và xác nhận cài đặt. Hệ thống có thể yêu cầu cho phép ứng dụng đang mở APK cài từ nguồn này.
 
 Từ **0.4.8**, nguồn tự cập nhật nằm ngay trong repo này. Nếu đang dùng bản cũ còn trỏ tới kho `dmusic-releases` đã không còn truy cập được, hãy cài bản mới từ trang Releases một lần. Bộ cài tiếp tục dùng khóa ký hiện có; không cần gỡ ứng dụng để cập nhật.
 
