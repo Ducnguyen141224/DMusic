@@ -1498,6 +1498,58 @@ fn parse_channel_browse_tab(
     parsed
 }
 
+fn parse_channel_videos_tab(channel_id: &str, json: &serde_json::Value) -> ParsedChannelTab {
+    let mut parsed = ParsedChannelTab {
+        channel_meta: parse_channel_meta_from_browse(channel_id, json),
+        ..ParsedChannelTab::default()
+    };
+    let tabs = json
+        .pointer("/contents/twoColumnBrowseResultsRenderer/tabs")
+        .and_then(serde_json::Value::as_array);
+    let Some(tabs) = tabs else {
+        return parsed;
+    };
+    let mut picked: Option<&serde_json::Value> = None;
+    let mut fallback: Option<&serde_json::Value> = None;
+    for tab in tabs {
+        let Some(tr) = tab
+            .get("tabRenderer")
+            .or_else(|| tab.pointer("/expandableTabRenderer/tabRenderer"))
+        else {
+            continue;
+        };
+        let url_path = tab_url_path(tr);
+        let is_selected = tr
+            .get("selected")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let content = tr.get("content").filter(|c| {
+            c.get("richGridRenderer").is_some() || c.get("sectionListRenderer").is_some()
+        });
+        if let Some(c) = content {
+            if is_selected
+                && (url_path.ends_with("/videos")
+                    || url_path.ends_with("/shorts")
+                    || url_path.ends_with("/streams"))
+            {
+                picked = Some(c);
+                break;
+            }
+            if url_path.ends_with("/videos") || url_path.ends_with("/shorts") {
+                fallback = fallback.or(Some(c));
+            } else if is_selected {
+                fallback = fallback.or(Some(c));
+            }
+        }
+    }
+    if let Some(content) = picked.or(fallback) {
+        let mut seen = HashSet::new();
+        collect_channel_tab_videos(content, &mut parsed.videos, &mut seen);
+        sort_feed_videos(&mut parsed.videos);
+    }
+    parsed
+}
+
 #[derive(Deserialize)]
 struct ChannelsAvatarResponse {
     #[serde(default)]
@@ -2655,7 +2707,7 @@ impl YouTube {
                 )
                 .await
                 .ok()
-                .map(|json| parse_channel_browse_tab(&ch_id, &json))
+                .map(|json| parse_channel_videos_tab(&ch_id, &json))
                 .filter(|tab| !tab.videos.is_empty());
 
                 let mut shorts = Vec::new();
@@ -2668,7 +2720,7 @@ impl YouTube {
                     )
                     .await
                     {
-                        let parsed = parse_channel_browse_tab(&ch_id, &json);
+                        let parsed = parse_channel_videos_tab(&ch_id, &json);
                         let now_ts = current_unix_ts();
                         for mut v in parsed.videos.into_iter().take(4) {
                             if v.published_at.is_none() {
@@ -2694,7 +2746,16 @@ impl YouTube {
         let mut rss_items = Vec::new();
         let mut channel_latest_rss: HashMap<String, i64> = HashMap::new();
         let mut had_success = false;
-        while let Some(joined) = rss_set.join_next().await {
+        let rss_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let joined = match tokio::time::timeout_at(rss_deadline, rss_set.join_next()).await {
+                Ok(Some(res)) => res,
+                Ok(None) => break,
+                Err(_) => {
+                    rss_set.abort_all();
+                    break;
+                }
+            };
             let Ok((ch_id, videos_tab, rss_opt, mut shorts)) = joined else {
                 continue;
             };
@@ -3008,7 +3069,7 @@ impl YouTube {
             if !direct_page.videos.is_empty() {
                 let avatar = direct_page.channel.avatar.clone();
                 let verified = direct_page.channel.verified;
-                let mut live_videos = live_tab.map(|t| t.videos).unwrap_or_default();
+                let mut live_videos = live_tab.as_ref().map(|t| t.videos.clone()).unwrap_or_default();
                 backfill_channel_meta(
                     &mut live_videos,
                     &direct_page.channel.id,
@@ -3034,7 +3095,6 @@ impl YouTube {
         )
         .await;
         let videos_ch = videos_res.ok().and_then(|r| r.ok());
-        let live_tab = None::<ParsedChannelTab>;
 
         let channel_opt = videos_ch
             .as_ref()
@@ -4260,5 +4320,31 @@ mod tests {
         assert!(!should_cache_subs_live(10, 8)); // failures or deadline cancellation
         assert!(!should_cache_subs_live(10, 1));
         assert!(!should_cache_subs_live(10, 0));
+    }
+
+    #[test]
+    fn parse_channel_videos_tab_extracts_videos_and_shorts() {
+        let id = "UC_x5XG1OV2P6uZZ5FSM9Ttw";
+        for path in ["/@test/videos", "/@test/shorts"] {
+            let response = serde_json::json!({
+                "contents": { "twoColumnBrowseResultsRenderer": { "tabs": [{
+                    "tabRenderer": {
+                        "selected": true,
+                        "endpoint": { "commandMetadata": { "webCommandMetadata": { "url": path } } },
+                        "content": { "richGridRenderer": { "contents": [{
+                            "richItemRenderer": { "content": { "videoRenderer": {
+                                "videoId": "dQw4w9WgXcQ",
+                                "title": { "simpleText": "Clip Tab Test" },
+                                "lengthText": { "simpleText": "2:00" },
+                                "viewCountText": { "simpleText": "1.500 lượt xem" }
+                            }}}
+                        }]}}
+                    }
+                }]}}
+            });
+            let parsed = parse_channel_videos_tab(id, &response);
+            assert_eq!(parsed.videos.len(), 1, "expected video from {path}");
+            assert_eq!(parsed.videos[0].id, "dQw4w9WgXcQ");
+        }
     }
 }

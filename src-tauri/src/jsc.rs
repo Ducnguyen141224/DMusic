@@ -522,9 +522,33 @@ fn run_embedded_quickjs(program: String) -> Option<String> {
     use std::ffi::{CStr, CString};
     use std::ptr;
 
+    unsafe extern "C" fn interrupt_on_deadline(
+        _rt: *mut rquickjs_sys::JSRuntime,
+        opaque: *mut std::ffi::c_void,
+    ) -> i32 {
+        if opaque.is_null() {
+            return 0;
+        }
+        let deadline = &*(opaque as *const std::time::Instant);
+        if std::time::Instant::now() >= *deadline {
+            1
+        } else {
+            0
+        }
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    const WORKER_STACK: usize = 16 << 20;
+    #[cfg(not(target_pointer_width = "32"))]
+    const WORKER_STACK: usize = 64 << 20;
+    #[cfg(target_pointer_width = "32")]
+    const JS_MAX_STACK: usize = 12 << 20;
+    #[cfg(not(target_pointer_width = "32"))]
+    const JS_MAX_STACK: usize = 48 << 20;
+
     let worker = std::thread::Builder::new()
         .name("dmusic-quickjs".into())
-        .stack_size(64 << 20)
+        .stack_size(WORKER_STACK)
         .spawn(move || -> Option<String> {
             // Capture the solver output via a global string buffer inside QuickJS
             // instead of registering C callbacks, keeping the FFI surface minimal.
@@ -540,12 +564,18 @@ fn run_embedded_quickjs(program: String) -> Option<String> {
             );
             let script = CString::new(wrapped).ok()?;
             let filename = CString::new("<dmusic-jsc>").ok()?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
             unsafe {
                 let rt = rquickjs_sys::JS_NewRuntime();
                 if rt.is_null() {
                     return None;
                 }
-                rquickjs_sys::JS_SetMaxStackSize(rt, 48 << 20);
+                rquickjs_sys::JS_SetMaxStackSize(rt, JS_MAX_STACK as _);
+                rquickjs_sys::JS_SetInterruptHandler(
+                    rt,
+                    Some(interrupt_on_deadline),
+                    (&deadline as *const std::time::Instant) as *mut std::ffi::c_void,
+                );
                 let ctx = rquickjs_sys::JS_NewContext(rt);
                 if ctx.is_null() {
                     rquickjs_sys::JS_FreeRuntime(rt);

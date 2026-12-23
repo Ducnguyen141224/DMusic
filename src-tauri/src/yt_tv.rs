@@ -121,31 +121,48 @@ fn load_session(store: &Store) -> Option<StoredTvSession> {
         .filter(|s| !s.refresh_token.is_empty())
 }
 
+fn clear_tv_feed_cache(store: &Store) {
+    for key in ["yt:home:tv", "yt:subs:tv", "yt:music:tv"] {
+        let _ = store.cache_put_raw(key, "");
+    }
+}
+
 fn save_session(store: &Store, session: &StoredTvSession) -> Result<()> {
+    clear_tv_feed_cache(store);
     #[cfg(target_os = "windows")]
     {
-        if let Ok(raw) = serde_json::to_string(session) {
-            if let Ok(entry) = tv_credential() {
-                if entry.set_password(&raw).is_ok() {
-                    let _ = store.set_setting(SESSION_SETTING_KEY, &Value::Null);
-                    if let Some(ref acct) = session.account {
-                        if let Ok(val) = serde_json::to_value(acct) {
-                            let _ = store.set_setting(ACCOUNT_SETTING_KEY, &val);
-                        }
-                    }
-                    return Ok(());
+        let raw = serde_json::to_string(session).map_err(|_| AppError::Storage)?;
+        let entry = tv_credential().map_err(|_| AppError::Storage)?;
+        entry.set_password(&raw).map_err(|_| AppError::Storage)?;
+        let _ = store.set_setting(SESSION_SETTING_KEY, &Value::Null);
+        match session.account {
+            Some(ref acct) => {
+                if let Ok(val) = serde_json::to_value(acct) {
+                    let _ = store.set_setting(ACCOUNT_SETTING_KEY, &val);
                 }
             }
+            None => {
+                let _ = store.set_setting(ACCOUNT_SETTING_KEY, &Value::Null);
+            }
         }
+        return Ok(());
     }
-    let val = serde_json::to_value(session).map_err(|_| AppError::Storage)?;
-    store.set_setting(SESSION_SETTING_KEY, &val)?;
-    if let Some(ref acct) = session.account {
-        if let Ok(val) = serde_json::to_value(acct) {
-            let _ = store.set_setting(ACCOUNT_SETTING_KEY, &val);
+    #[cfg(not(target_os = "windows"))]
+    {
+        let val = serde_json::to_value(session).map_err(|_| AppError::Storage)?;
+        store.set_setting(SESSION_SETTING_KEY, &val)?;
+        match session.account {
+            Some(ref acct) => {
+                if let Ok(val) = serde_json::to_value(acct) {
+                    let _ = store.set_setting(ACCOUNT_SETTING_KEY, &val);
+                }
+            }
+            None => {
+                let _ = store.set_setting(ACCOUNT_SETTING_KEY, &Value::Null);
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 fn delete_session(store: &Store) -> Result<()> {
@@ -155,6 +172,7 @@ fn delete_session(store: &Store) -> Result<()> {
             let _ = entry.delete_credential();
         }
     }
+    clear_tv_feed_cache(store);
     store.set_setting(SESSION_SETTING_KEY, &Value::Null)?;
     store.set_setting(ACCOUNT_SETTING_KEY, &Value::Null)?;
     Ok(())
@@ -336,7 +354,21 @@ pub async fn disconnect(store: &Store) -> Result<()> {
     Ok(())
 }
 
+fn tv_refresh_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 async fn current_access_token(http: &Client, store: &Store) -> Option<String> {
+    {
+        let guard = tv_token_cache().read().await;
+        if let Some((tok, created)) = guard.as_ref() {
+            if created.elapsed() < ACCESS_TOKEN_TTL && !tok.is_empty() {
+                return Some(tok.clone());
+            }
+        }
+    }
+    let _refresh_guard = tv_refresh_lock().lock().await;
     {
         let guard = tv_token_cache().read().await;
         if let Some((tok, created)) = guard.as_ref() {
@@ -408,8 +440,23 @@ async fn tv_post(http: &Client, token: &str, endpoint: &str, mut body: Value) ->
         .map_err(|_| AppError::ProviderUnavailable)
 }
 
-async fn tv_browse(http: &Client, token: &str, body: Value) -> Result<Value> {
-    tv_post(http, token, "browse", body).await
+async fn tv_post_authed(http: &Client, store: &Store, endpoint: &str, body: Value) -> Result<Value> {
+    let token = current_access_token(http, store)
+        .await
+        .ok_or(AppError::AuthRequired)?;
+    match tv_post(http, &token, endpoint, body.clone()).await {
+        Err(AppError::AuthRequired) => {
+            let fresh = current_access_token(http, store)
+                .await
+                .ok_or(AppError::AuthRequired)?;
+            tv_post(http, &fresh, endpoint, body).await
+        }
+        other => other,
+    }
+}
+
+async fn tv_browse_authed(http: &Client, store: &Store, body: Value) -> Result<Value> {
+    tv_post_authed(http, store, "browse", body).await
 }
 
 pub async fn search_suggestions(
@@ -625,14 +672,11 @@ pub async fn tv_home(
     store: &Store,
     continuation: Option<&str>,
 ) -> Result<YtFeedResult> {
-    let token = current_access_token(http, store)
-        .await
-        .ok_or(AppError::AuthRequired)?;
     let body = match continuation.filter(|c| !c.is_empty()) {
         Some(tok) => json!({ "continuation": tok }),
         None => json!({ "browseId": "FEwhat_to_watch" }),
     };
-    let resp = tv_browse(http, &token, body).await?;
+    let resp = tv_browse_authed(http, store, body).await?;
     let (mut videos, next_cont) = parse_tv_page(&resp);
     if continuation.is_none() {
         videos = yt_services::spread_by_channel(videos, |v| {
@@ -658,14 +702,11 @@ pub async fn tv_subscriptions(
     continuation: Option<&str>,
     max_pages: usize,
 ) -> Result<YtFeedResult> {
-    let token = current_access_token(http, store)
-        .await
-        .ok_or(AppError::AuthRequired)?;
     let initial_body = match continuation.filter(|c| !c.is_empty()) {
         Some(tok) => json!({ "continuation": tok }),
         None => json!({ "browseId": "FEsubscriptions" }),
     };
-    let first = tv_browse(http, &token, initial_body).await?;
+    let first = tv_browse_authed(http, store, initial_body).await?;
     let (first_videos, mut next_cont) = parse_tv_page(&first);
     let mut seen = HashSet::new();
     let mut all = Vec::new();
@@ -679,7 +720,7 @@ pub async fn tv_subscriptions(
         let Some(tok) = next_cont.take() else {
             break;
         };
-        let Ok(page) = tv_browse(http, &token, json!({ "continuation": tok })).await else {
+        let Ok(page) = tv_browse_authed(http, store, json!({ "continuation": tok })).await else {
             next_cont = Some(tok);
             break;
         };
@@ -710,14 +751,11 @@ pub async fn tv_music(
     store: &Store,
     continuation: Option<&str>,
 ) -> Result<YtFeedResult> {
-    let token = current_access_token(http, store)
-        .await
-        .ok_or(AppError::AuthRequired)?;
     let body = match continuation.filter(|c| !c.is_empty()) {
         Some(tok) => json!({ "continuation": tok }),
         None => json!({ "browseId": "FEtopics_music" }),
     };
-    let resp = tv_browse(http, &token, body).await?;
+    let resp = tv_browse_authed(http, store, body).await?;
     let (videos, next_cont) = parse_tv_page(&resp);
     Ok(YtFeedResult {
         videos,
@@ -729,10 +767,7 @@ pub async fn tv_music(
 }
 
 pub async fn sync_subscriptions(http: &Client, store: &Store) -> Result<Vec<Subscription>> {
-    let token = current_access_token(http, store)
-        .await
-        .ok_or(AppError::AuthRequired)?;
-    let resp = tv_browse(http, &token, json!({ "browseId": "FEsubscriptions" })).await?;
+    let resp = tv_browse_authed(http, store, json!({ "browseId": "FEsubscriptions" })).await?;
     let extracted = parse_tv_subscribed_channels(&resp);
     if extracted.is_empty() {
         return store.list_subscriptions();
@@ -756,13 +791,20 @@ pub fn channel_id_from_params(params: &str) -> Option<String> {
         .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
         .ok()?;
     let text = String::from_utf8_lossy(&bytes);
-    let idx = text.find("UC")?;
-    let id: String = text[idx..].chars().take(24).collect();
-    (id.len() == 24
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-    .then_some(id)
+    let mut rest = text.as_ref();
+    while let Some(idx) = rest.find("UC") {
+        let candidate = &rest[idx..];
+        let id: String = candidate.chars().take(24).collect();
+        if id.len() == 24
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Some(id);
+        }
+        rest = &candidate[2..];
+    }
+    None
 }
 
 pub fn parse_tv_subscribed_channels(value: &Value) -> Vec<Subscription> {
@@ -1384,5 +1426,15 @@ mod tests {
         let params = built_chat_params("UC_x5XG1OV2P6uZZ5FSM9Ttw", "dQw4w9WgXcQ");
         assert!(!params.is_empty());
         assert!(base64::engine::general_purpose::STANDARD.decode(&params).is_ok());
+    }
+
+    #[test]
+    fn channel_id_from_params_skips_false_uc_prefix() {
+        let raw = "xUC!bad_UC_x5XG1OV2P6uZZ5FSM9Ttw==";
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw.as_bytes());
+        assert_eq!(
+            channel_id_from_params(&encoded).as_deref(),
+            Some("UC_x5XG1OV2P6uZZ5FSM9Ttw")
+        );
     }
 }

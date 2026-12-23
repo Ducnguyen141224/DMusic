@@ -444,7 +444,15 @@ export const YouTubeView = memo(function YouTubeView({
     }
   }, [onNotify]);
 
+  const tvPollGenRef = useRef(0);
+  const deArrowRequestedRef = useRef(new Set<string>());
+  const commentsReqRef = useRef(0);
+  const moreReqRef = useRef(0);
+  const watchingIdRef = useRef("");
+  watchingIdRef.current = watching?.id ?? "";
+
   const stopTvPoll = useCallback(() => {
+    tvPollGenRef.current += 1;
     if (tvPollTimerRef.current) {
       window.clearTimeout(tvPollTimerRef.current);
       tvPollTimerRef.current = null;
@@ -495,14 +503,18 @@ export const YouTubeView = memo(function YouTubeView({
       return;
     }
     try {
+      const gen = tvPollGenRef.current;
       const code = await backend.ytTvStartLogin();
+      if (tvPollGenRef.current !== gen) return;
       setTvLoginCode(code);
       setTvPolling(true);
       window.open(code.verificationUrl, "_blank", "noopener,noreferrer");
       const intervalMs = Math.max(3, code.interval || 5) * 1000;
       const pollOnce = async () => {
+        if (tvPollGenRef.current !== gen) return;
         try {
           const res = await backend.ytTvPollLogin(code.deviceCode);
+          if (tvPollGenRef.current !== gen) return;
           if (res.status === "approved") {
             stopTvPoll();
             setTvLoginCode(null);
@@ -541,6 +553,7 @@ export const YouTubeView = memo(function YouTubeView({
             res.status === "slow_down" ? intervalMs + 3000 : intervalMs,
           );
         } catch {
+          if (tvPollGenRef.current !== gen) return;
           tvPollTimerRef.current = window.setTimeout(
             () => void pollOnce(),
             intervalMs + 2000,
@@ -1270,8 +1283,9 @@ export const YouTubeView = memo(function YouTubeView({
     const ids = displayedVideos
       .slice(0, 36)
       .map((v) => v.id)
-      .filter((id) => !(id in deArrowMap));
+      .filter((id) => !(id in deArrowMap) && !deArrowRequestedRef.current.has(id));
     if (!ids.length) return;
+    for (const id of ids) deArrowRequestedRef.current.add(id);
     let cancelled = false;
     void backend
       .ytDeArrowBatch(ids)
@@ -1280,19 +1294,23 @@ export const YouTubeView = memo(function YouTubeView({
           setDeArrowMap((prev) => ({ ...prev, ...batch }));
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        for (const id of ids) deArrowRequestedRef.current.delete(id);
+      });
     return () => {
       cancelled = true;
     };
-  }, [deArrowEnabled, displayedVideos]);
+  }, [deArrowEnabled, displayedVideos, deArrowMap]);
 
   const loadMoreFeed = useCallback(async () => {
     const cont = activeFeed?.continuation;
     if (!native || searchQuery || !cont || loadingMore) return;
     const kind = tab === "home" ? "home" : tab === "music" ? "music" : "subscriptions";
+    const req = ++moreReqRef.current;
     setLoadingMore(true);
     try {
       const more = await backend.ytFeedContinue(kind, cont);
+      if (moreReqRef.current !== req) return;
       const merge = (prev?: YtFeedResult): YtFeedResult => {
         const existing = prev?.videos ?? [];
         const seen = new Set(existing.map((v) => v.id));
@@ -1313,9 +1331,9 @@ export const YouTubeView = memo(function YouTubeView({
         }));
       }
     } catch (e) {
-      onNotify(backendMessage(e));
+      if (moreReqRef.current === req) onNotify(backendMessage(e));
     } finally {
-      setLoadingMore(false);
+      if (moreReqRef.current === req) setLoadingMore(false);
     }
   }, [activeFeed?.continuation, searchQuery, loadingMore, tab, onNotify]);
 
@@ -1328,12 +1346,14 @@ export const YouTubeView = memo(function YouTubeView({
     if (watchDetail?.recommended && watchDetail.recommended.length > 0) {
       return watchDetail.recommended;
     }
-    return (
-      (tab === "home" ? trending?.videos : subsFeed?.videos)?.filter(
-        (v) => v.id !== watching.id,
-      ) ?? []
-    );
-  }, [watching, watchDetail, tab, trending, subsFeed]);
+    const pool =
+      tab === "home"
+        ? trending?.videos
+        : tab === "music"
+          ? musicFeed?.videos
+          : subsFeed?.videos;
+    return pool?.filter((v) => v.id !== watching.id) ?? [];
+  }, [watching, watchDetail, tab, trending, musicFeed, subsFeed]);
   useEffect(() => {
     if (!suggestOpen || !native) return;
     const q = searchInput.trim();
@@ -1341,13 +1361,19 @@ export const YouTubeView = memo(function YouTubeView({
       setSuggestions([]);
       return;
     }
+    let cancelled = false;
     const t = window.setTimeout(() => {
       void backend
         .ytSearchSuggestions(q)
-        .then((items) => setSuggestions(items))
+        .then((items) => {
+          if (!cancelled) setSuggestions(items);
+        })
         .catch(() => {});
     }, q ? 180 : 0);
-    return () => window.clearTimeout(t);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
   }, [suggestOpen, searchInput, tvStatus?.connected]);
 
   const loadComments = useCallback(
@@ -1371,22 +1397,24 @@ export const YouTubeView = memo(function YouTubeView({
         });
         return;
       }
+      const req = ++commentsReqRef.current;
       setCommentsLoading(true);
       try {
         const res = await backend.ytComments(videoId, continuation, sort);
-        setCommentsPage((prev) =>
-          continuation && prev
-            ? {
-                ...res,
-                comments: [...prev.comments, ...res.comments],
-                totalText: res.totalText || prev.totalText,
-              }
-            : res,
-        );
+        if (commentsReqRef.current !== req) return;
+        setCommentsPage((prev) => {
+          if (!continuation || !prev) return res;
+          const seen = new Set(prev.comments.map((c) => c.id));
+          return {
+            ...res,
+            comments: [...prev.comments, ...res.comments.filter((c) => !seen.has(c.id))],
+            totalText: res.totalText || prev.totalText,
+          };
+        });
       } catch (e) {
-        onNotify(backendMessage(e));
+        if (commentsReqRef.current === req) onNotify(backendMessage(e));
       } finally {
-        setCommentsLoading(false);
+        if (commentsReqRef.current === req) setCommentsLoading(false);
       }
     },
     [onNotify],
@@ -1399,12 +1427,14 @@ export const YouTubeView = memo(function YouTubeView({
         onNotify("Kết nối YouTube TV để đồng bộ lượt thích lên tài khoản YouTube.");
         return;
       }
-      const next = likeState === kind ? "removelike" : kind;
+      const vid = watching.id;
+      const prevLike = likeState;
+      const next = prevLike === kind ? "removelike" : kind;
       setLikeState(next === "removelike" ? "none" : next);
       try {
-        await backend.ytTvLikeVideo(watching.id, next);
+        await backend.ytTvLikeVideo(vid, next);
       } catch (e) {
-        setLikeState(likeState);
+        if (watchingIdRef.current === vid) setLikeState(prevLike);
         onNotify(backendMessage(e));
       }
     },
@@ -3187,6 +3217,7 @@ function ShakaVideoPlayer({
     setAudioTracks([]);
     setSelectedAudioTrack(0);
     setSegments([]);
+    setSbAskSeg(null);
     setMenuOpen(false);
     setMoreOpen(false);
     setCurrentTime(0);
@@ -4472,19 +4503,29 @@ function ShakaVideoPlayer({
                     const inSheet = frameIdx % perSheet;
                     const col = inSheet % sb.cols;
                     const row = Math.floor(inSheet / sb.cols);
-                    const url = sb.urlTemplate.replace("$M", String(sheetIdx));
-                    sbStyle = {
-                      width: `${sb.width}px`,
-                      height: `${sb.height}px`,
-                      backgroundImage: `url("${url}")`,
-                      backgroundSize: `${sb.cols * sb.width}px ${sb.rows * sb.height}px`,
-                      backgroundPosition: `-${col * sb.width}px -${row * sb.height}px`,
-                    };
+                    const rawUrl = sb.urlTemplate.replace("$M", String(sheetIdx));
+                    const safeUrl =
+                      rawUrl.startsWith("https://") && !/[\s"'\\()]/.test(rawUrl)
+                        ? rawUrl
+                        : "";
+                    if (safeUrl) {
+                      sbStyle = {
+                        width: `${sb.width}px`,
+                        height: `${sb.height}px`,
+                        backgroundImage: `url("${safeUrl}")`,
+                        backgroundSize: `${sb.cols * sb.width}px ${sb.rows * sb.height}px`,
+                        backgroundPosition: `-${col * sb.width}px -${row * sb.height}px`,
+                      };
+                    }
                   }
+                  const scrubPct =
+                    totalDur > 0
+                      ? Math.max(0, Math.min(100, ((scrubTime - timelineStart) / totalDur) * 100))
+                      : playedPct;
                   return (
                     <div
                       className={`yt-scrub-tooltip-wrap ${sbStyle ? "has-storyboard" : ""}`}
-                      style={{ left: `${playedPct}%` }}
+                      style={{ left: `${scrubPct}%` }}
                     >
                       {sbStyle && <div className="yt-scrub-thumb-img" style={sbStyle} />}
                       <span className="yt-scrub-tooltip tabular-nums">

@@ -420,6 +420,7 @@ async fn run_ytdlp_json(vid: &str, extra_args: &[&str]) -> Option<Value> {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
+        cmd.kill_on_drop(true);
         let output = tokio::time::timeout(Duration::from_secs(22), cmd.output())
             .await
             .ok()?
@@ -1096,12 +1097,13 @@ async fn resolve_video_via_visionos(
             subtitles.push(register_subtitle(state, vid, url, lang, label, headers.clone()).await);
         }
 
+        let http = active_http(state).await;
         if let Some(hls_url) = json
             .pointer("/streamingData/hlsManifestUrl")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            if probe_ok(&state.http, hls_url, &headers, false).await {
+            if probe_ok(&http, hls_url, &headers, false).await {
                 return Some(CachedVideo {
                     source: VideoSource::Hls {
                         master_url: hls_url.to_owned(),
@@ -1126,7 +1128,7 @@ async fn resolve_video_via_visionos(
             if let Some((mpd_xml, tracks, probe_audio_url)) =
                 build_visionos_dash_mpd(state.port, vid, duration_s, adaptive, &headers)
             {
-                if probe_ok(&state.http, &probe_audio_url, &headers, true).await {
+                if probe_ok(&http, &probe_audio_url, &headers, true).await {
                     return Some(CachedVideo {
                         source: VideoSource::Dash { mpd_xml, tracks },
                         subtitles,
@@ -1707,9 +1709,10 @@ async fn resolve_video_via_rustypipe(state: &ProxyState, vid: &str) -> Option<Ca
         }
     }
 
+    let http = active_http(state).await;
     if let Some(hls_url) = player.hls_manifest_url {
         let headers = vec![("User-Agent".to_owned(), DEFAULT_UA.to_owned())];
-        if probe_ok(&state.http, &hls_url, &headers, false).await {
+        if probe_ok(&http, &hls_url, &headers, false).await {
             return Some(CachedVideo {
                 source: VideoSource::Hls {
                     master_url: hls_url,
@@ -1743,7 +1746,7 @@ async fn resolve_video_via_rustypipe(state: &ProxyState, vid: &str) -> Option<Ca
 
     if let Some(test_audio) = dash_audios.first() {
         let headers = vec![("User-Agent".to_owned(), DEFAULT_UA.to_owned())];
-        if !dash_videos.is_empty() && probe_ok(&state.http, &test_audio.url, &headers, true).await {
+        if !dash_videos.is_empty() && probe_ok(&http, &test_audio.url, &headers, true).await {
             let (mpd_xml, tracks) = build_dash_mpd(
                 state.port,
                 vid,
@@ -1770,7 +1773,7 @@ async fn resolve_video_via_rustypipe(state: &ProxyState, vid: &str) -> Option<Ca
         .max_by_key(|v| (v.height, v.bitrate))
     {
         let headers = vec![("User-Agent".to_owned(), DEFAULT_UA.to_owned())];
-        if probe_ok(&state.http, &muxed.url, &headers, true).await {
+        if probe_ok(&http, &muxed.url, &headers, true).await {
             return Some(CachedVideo {
                 source: VideoSource::Direct {
                     stream: CachedStream {
@@ -1829,6 +1832,7 @@ async fn resolve_video_via_ytdlp(state: &ProxyState, vid: &str) -> Option<Cached
         }
     }
 
+    let http = active_http(state).await;
     if let Some(hls_fmt) = formats.iter().find(|f| {
         f.get("manifest_url")
             .and_then(Value::as_str)
@@ -1841,7 +1845,7 @@ async fn resolve_video_via_ytdlp(state: &ProxyState, vid: &str) -> Option<Cached
                 .and_then(Value::as_object)
                 .or_else(|| json.get("http_headers").and_then(Value::as_object)),
         );
-        if probe_ok(&state.http, &master_url, &headers, false).await {
+        if probe_ok(&http, &master_url, &headers, false).await {
             return Some(CachedVideo {
                 source: VideoSource::Hls {
                     master_url,
@@ -1872,6 +1876,12 @@ async fn resolve_video_via_ytdlp(state: &ProxyState, vid: &str) -> Option<Cached
             ext_bonus + h
         })?;
 
+    // Avoid settling for low-res 360p muxed when InnerTube DASH/HLS can serve 720p/1080p.
+    let muxed_height = muxed.get("height").and_then(Value::as_u64).unwrap_or(0);
+    if muxed_height < 720 {
+        return None;
+    }
+
     let url = muxed.get("url")?.as_str()?.to_owned();
     let headers = parse_headers(
         muxed
@@ -1879,6 +1889,9 @@ async fn resolve_video_via_ytdlp(state: &ProxyState, vid: &str) -> Option<Cached
             .and_then(Value::as_object)
             .or_else(|| json.get("http_headers").and_then(Value::as_object)),
     );
+    if !probe_ok(&http, &url, &headers, true).await {
+        return None;
+    }
     let ext = muxed.get("ext").and_then(Value::as_str).unwrap_or("mp4");
     let mime_type = if ext == "webm" {
         "video/webm".to_owned()
@@ -1989,10 +2002,11 @@ async fn open_upstream(
 ) -> Result<(reqwest::Response, String)> {
     let entry = resolve_stream(state, vid, force_refresh).await?;
     let headers = build_header_map(&entry.headers, range_header);
+    let http = active_http(state).await;
     let builder = if is_head {
-        state.http.head(&entry.url)
+        http.head(&entry.url)
     } else {
-        state.http.get(&entry.url)
+        http.get(&entry.url)
     };
     let resp = builder
         .headers(headers)
@@ -2475,8 +2489,9 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
                 return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n")
                     .await;
             };
+            let http = active_http(&state).await;
             let hdrs = build_header_map(&headers, None);
-            let Ok(mut resp) = state.http.get(&master_url).headers(hdrs).send().await else {
+            let Ok(mut resp) = http.get(&master_url).headers(hdrs).send().await else {
                 return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
                     .await;
             };
@@ -2492,7 +2507,7 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
                     } = fresh.source
                     {
                         let retry_hdrs = build_header_map(&fresh_headers, None);
-                        if let Ok(retried) = state.http.get(&fresh_url).headers(retry_hdrs).send().await {
+                        if let Ok(retried) = http.get(&fresh_url).headers(retry_hdrs).send().await {
                             resp = retried;
                             active_url = fresh_url;
                             active_headers = fresh_headers;
@@ -2541,11 +2556,12 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
                 return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n")
                     .await;
             };
+            let http = active_http(&state).await;
             let hdrs = build_header_map(&headers, range_header.as_deref());
             let builder = if is_head {
-                state.http.head(&target_url)
+                http.head(&target_url)
             } else {
-                state.http.get(&target_url)
+                http.get(&target_url)
             };
             let Ok(resp) = builder.headers(hdrs).send().await else {
                 return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
@@ -2635,12 +2651,13 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
                 return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n")
                     .await;
             };
+            let http = active_http(&state).await;
             let send_dash_req = |u: CachedStream| {
                 let hdrs = build_header_map(&u.headers, range_header.as_deref());
                 let builder = if is_head {
-                    state.http.head(&u.url)
+                    http.head(&u.url)
                 } else {
-                    state.http.get(&u.url)
+                    http.get(&u.url)
                 };
                 builder.headers(hdrs).send()
             };
@@ -2681,12 +2698,13 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
         let VideoSource::Direct { mut stream } = video.source else {
             return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n").await;
         };
+        let http = active_http(&state).await;
         let send_direct_req = |u: CachedStream| {
             let hdrs = build_header_map(&u.headers, range_header.as_deref());
             let builder = if is_head {
-                state.http.head(&u.url)
+                http.head(&u.url)
             } else {
-                state.http.get(&u.url)
+                http.get(&u.url)
             };
             builder.headers(hdrs).send()
         };
@@ -2723,8 +2741,9 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
                 return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n")
                     .await;
             };
+            let http = active_http(&state).await;
             let hdrs = build_header_map(&headers, None);
-            let Ok(resp) = state.http.get(&url).headers(hdrs).send().await else {
+            let Ok(resp) = http.get(&url).headers(hdrs).send().await else {
                 return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
                     .await;
             };
@@ -2800,11 +2819,12 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
                 return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n")
                     .await;
             };
+            let http = active_http(&state).await;
             let hdrs = build_header_map(&headers, range_header.as_deref());
             let builder = if is_head {
-                state.http.head(&target_url)
+                http.head(&target_url)
             } else {
-                state.http.get(&target_url)
+                http.get(&target_url)
             };
             let Ok(resp) = builder.headers(hdrs).send().await else {
                 return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")

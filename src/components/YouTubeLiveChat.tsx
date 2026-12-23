@@ -112,6 +112,8 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
   const pollMsRef = useRef(2800);
   const seenIdsRef = useRef(new Set<string>());
   const consecutiveErrorsRef = useRef(0);
+  const videoIdRef = useRef(videoId);
+  videoIdRef.current = videoId;
 
   const scrollToBottom = useCallback(() => {
     const el = listRef.current;
@@ -444,14 +446,21 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
                   requestAnimationFrame(scrollToBottom);
                   return;
                 }
+                const sentVideoId = videoId;
                 setSending(true);
                 void backend
-                  .ytTvSendLiveChat(channelId, videoId, text)
+                  .ytTvSendLiveChat(channelId, sentVideoId, text)
                   .then(() => {
-                    setDraft("");
-                    onNotify?.("Đã gửi tin nhắn vào trò chuyện trực tiếp.");
+                    if (videoIdRef.current === sentVideoId) {
+                      setDraft("");
+                      onNotify?.("Đã gửi tin nhắn vào trò chuyện trực tiếp.");
+                    }
                   })
-                  .catch((err) => onNotify?.(backendMessage(err)))
+                  .catch((err) => {
+                    if (videoIdRef.current === sentVideoId) {
+                      onNotify?.(backendMessage(err));
+                    }
+                  })
                   .finally(() => setSending(false));
               }}
             >

@@ -108,22 +108,29 @@ pub fn parse_storyboard(spec: &str) -> Option<YtStoryboard> {
     if f.len() < 8 {
         return None;
     }
-    let url_template = format!(
-        "{}&sigh={}",
-        base.replace("$L", &li.to_string()).replace("$N", f[6]),
-        f[7]
-    );
+    let rendered = base.replace("$L", &li.to_string()).replace("$N", f[6]);
+    let sep = if rendered.contains('?') { '&' } else { '?' };
+    let url_template = format!("{rendered}{sep}sigh={}", f[7]);
     if !safe_artwork(&url_template.replace("$M", "0")) {
+        return None;
+    }
+    let width: u32 = f[0].parse().ok()?;
+    let height: u32 = f[1].parse().ok()?;
+    let count: u32 = f[2].parse().ok()?;
+    let cols: u32 = f[3].parse().ok()?;
+    let rows: u32 = f[4].parse().ok()?;
+    let interval_ms: u32 = f[5].parse().ok()?;
+    if width == 0 || height == 0 || count == 0 || cols == 0 || rows == 0 || interval_ms == 0 {
         return None;
     }
     Some(YtStoryboard {
         url_template,
-        width: f[0].parse().ok()?,
-        height: f[1].parse().ok()?,
-        count: f[2].parse().ok()?,
-        cols: f[3].parse().ok()?,
-        rows: f[4].parse().ok()?,
-        interval_ms: f[5].parse().ok()?,
+        width,
+        height,
+        count,
+        cols,
+        rows,
+        interval_ms,
     })
 }
 
@@ -187,7 +194,8 @@ pub async fn channel_web(http: &Client, channel_id: &str) -> Result<YtChannelPag
         .and_then(best_json_thumb)
         .unwrap_or_default();
     let banner = header
-        .and_then(|h| find_first(h, "image"))
+        .and_then(|h| find_first(h, "imageBannerViewModel"))
+        .and_then(|b| find_first(b, "image"))
         .and_then(best_json_thumb)
         .or_else(|| {
             header
@@ -337,6 +345,7 @@ pub fn parse_watch_next(vid: &str, next: &Value) -> Result<YtWatchDetail> {
     let channel_id = owner
         .and_then(|o| o.pointer("/navigationEndpoint/browseEndpoint/browseId"))
         .and_then(Value::as_str)
+        .filter(|id| valid_channel_id(id))
         .unwrap_or_default()
         .to_owned();
     let channel_avatar = owner
@@ -369,6 +378,7 @@ pub fn parse_watch_next(vid: &str, next: &Value) -> Result<YtWatchDetail> {
         .unwrap_or_default();
 
     let mut chapters = Vec::new();
+    let mut seen_ch = HashSet::new();
     let mut macro_items = Vec::new();
     find_all(next, "macroMarkersListItemRenderer", &mut macro_items);
     for item in macro_items {
@@ -378,10 +388,10 @@ pub fn parse_watch_next(vid: &str, next: &Value) -> Result<YtWatchDetail> {
             .map(extract_text)
             .unwrap_or_default();
         if !name.is_empty() && !time_str.is_empty() {
-            chapters.push(YtChapter {
-                name,
-                position: parse_duration(&time_str),
-            });
+            let position = parse_duration(&time_str);
+            if seen_ch.insert((position, name.clone())) {
+                chapters.push(YtChapter { name, position });
+            }
         }
     }
 
@@ -690,16 +700,29 @@ fn parse_channel_renderer(r: &Value) -> Option<YtChannel> {
         return None;
     }
     let avatar = r.get("thumbnail").and_then(best_json_thumb).unwrap_or_default();
-    let sub_text = r
-        .get("videoCountText")
-        .or_else(|| r.get("subscriberCountText"))
-        .map(extract_text)
-        .unwrap_or_default();
-    let subscriber_count = parse_compact_count(&sub_text);
-    let handle = r
+    let sub_raw = r
         .get("subscriberCountText")
         .map(extract_text)
-        .filter(|s| s.starts_with('@'));
+        .unwrap_or_default();
+    let video_raw = r
+        .get("videoCountText")
+        .map(extract_text)
+        .unwrap_or_default();
+    let handle = if sub_raw.starts_with('@') {
+        Some(sub_raw.clone())
+    } else if video_raw.starts_with('@') {
+        Some(video_raw.clone())
+    } else {
+        None
+    };
+    let sub_text = if !video_raw.is_empty() && !video_raw.starts_with('@') {
+        &video_raw
+    } else if !sub_raw.is_empty() && !sub_raw.starts_with('@') {
+        &sub_raw
+    } else {
+        ""
+    };
+    let subscriber_count = parse_compact_count(sub_text);
     let description = r
         .get("descriptionSnippet")
         .map(extract_text)
@@ -1178,5 +1201,22 @@ mod tests {
         assert_eq!(detail.chapters[1].position, 75);
         assert_eq!(detail.recommended.len(), 1);
         assert_eq!(detail.recommended[0].id, "dQw4w9WgXcQ");
+    }
+
+    #[test]
+    fn storyboard_uses_valid_separator_and_rejects_zero_or_unsafe_urls() {
+        let no_query = "https://i.ytimg.com/sb/abc/storyboard$L_L$M.jpg|160#90#10#5#5#5000#M$M#SIG";
+        let sb = parse_storyboard(no_query).expect("valid storyboard without query");
+        assert!(sb.url_template.contains("?sigh=SIG"));
+        assert!(!sb.url_template.contains("&sigh="));
+
+        let with_query = "https://i.ytimg.com/sb/abc/storyboard$L.jpg?sqp=1|160#90#10#5#5#5000#M$M#SIG2";
+        let sb2 = parse_storyboard(with_query).expect("valid storyboard with query");
+        assert!(sb2.url_template.contains("&sigh=SIG2"));
+
+        let zero_dim = "https://i.ytimg.com/sb/abc/storyboard$L.jpg|0#90#10#5#5#5000#M$M#SIG";
+        assert!(parse_storyboard(zero_dim).is_none());
+        let unsafe_url = "https://i.ytimg.com/sb/abc/storyboard$L.jpg|160#90#10#5#5#5000#M$M#SIG\")";
+        assert!(parse_storyboard(unsafe_url).is_none());
     }
 }

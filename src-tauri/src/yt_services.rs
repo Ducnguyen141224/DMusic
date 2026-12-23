@@ -1,10 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::{
-        atomic::{AtomicU8, Ordering},
-        Mutex, OnceLock,
-    },
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -43,32 +40,33 @@ impl IpFamily {
     }
 }
 
-static IP_FAMILY: AtomicU8 = AtomicU8::new(0);
-static IP_SWITCHED: AtomicU8 = AtomicU8::new(0);
+static IP_STATE: std::sync::Mutex<(u8, u8)> = std::sync::Mutex::new((0, 0));
 
 pub fn current_ip_family() -> IpFamily {
-    IpFamily::from_u8(IP_FAMILY.load(Ordering::Relaxed))
+    let guard = IP_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    IpFamily::from_u8(guard.0)
 }
 
 pub fn set_ip_family(family: IpFamily) {
-    IP_FAMILY.store(family.to_u8(), Ordering::Relaxed);
-    IP_SWITCHED.store(0, Ordering::Relaxed);
+    let mut guard = IP_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.0 = family.to_u8();
+    guard.1 = 0;
 }
 
 /// Switches IP family once per session when YouTube triggers a bot-check.
 /// Returns `Some(new_family)` if switched, or `None` if already tried both.
 pub fn switch_ip_family_for_bot_check() -> Option<IpFamily> {
-    if IP_SWITCHED.load(Ordering::Relaxed) >= 2 {
+    let mut guard = IP_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.1 >= 2 {
         return None;
     }
-    let current = current_ip_family();
-    let next = match current {
+    let next = match IpFamily::from_u8(guard.0) {
         IpFamily::Auto => IpFamily::Ipv4,
         IpFamily::Ipv4 => IpFamily::Ipv6,
         IpFamily::Ipv6 => IpFamily::Ipv4,
     };
-    IP_FAMILY.store(next.to_u8(), Ordering::Relaxed);
-    IP_SWITCHED.fetch_add(1, Ordering::Relaxed);
+    guard.0 = next.to_u8();
+    guard.1 += 1;
     Some(next)
 }
 
