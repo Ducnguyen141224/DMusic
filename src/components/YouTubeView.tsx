@@ -407,6 +407,16 @@ export const YouTubeView = memo(function YouTubeView({
   const tvPollTimerRef = useRef<number | null>(null);
 
   const feedReqRef = useRef(0);
+  const feedPageRequestRef = useRef<number | null>(null);
+  const commentsReqRef = useRef(0);
+  const voteReqRef = useRef(0);
+  const votePendingRef = useRef(false);
+  const [votePending, setVotePending] = useState(false);
+  const beginFeedLoad = useCallback(() => {
+    feedPageRequestRef.current = null;
+    setLoadingMore(false);
+    return ++feedReqRef.current;
+  }, []);
   const liveEvidenceRequest = useRef(0);
   const watchReqRef = useRef(0);
   const channelReqRef = useRef(0);
@@ -470,7 +480,7 @@ export const YouTubeView = memo(function YouTubeView({
   }, []);
 
   const loadMusicFeed = useCallback(async (refresh = false) => {
-    const req = ++feedReqRef.current;
+    const req = beginFeedLoad();
     setLoading(true);
     setError("");
     if (!native) {
@@ -486,7 +496,7 @@ export const YouTubeView = memo(function YouTubeView({
     } finally {
       if (feedReqRef.current === req) setLoading(false);
     }
-  }, []);
+  }, [beginFeedLoad]);
 
   const startTvLogin = useCallback(async () => {
     stopTvPoll();
@@ -583,7 +593,7 @@ export const YouTubeView = memo(function YouTubeView({
   }, [onNotify]);
 
   const loadTrending = useCallback(async (refresh = false) => {
-    const req = ++feedReqRef.current;
+    const req = beginFeedLoad();
     setLoading(true);
     setError("");
     if (!native) {
@@ -599,10 +609,10 @@ export const YouTubeView = memo(function YouTubeView({
     } finally {
       if (feedReqRef.current === req) setLoading(false);
     }
-  }, []);
+  }, [beginFeedLoad]);
 
   const loadSubsFeed = useCallback(async (refresh = false, shorts = includeShorts) => {
-    const req = ++feedReqRef.current;
+    const req = beginFeedLoad();
     const liveRequest = ++liveEvidenceRequest.current;
     setLoading(true);
     setError("");
@@ -633,7 +643,7 @@ export const YouTubeView = memo(function YouTubeView({
     } finally {
       if (feedReqRef.current === req) setLoading(false);
     }
-  }, [includeShorts]);
+  }, [includeShorts, beginFeedLoad]);
 
   const runSearch = useCallback(
     async (q: string, kind: YtSearchKind, refresh = false) => {
@@ -642,7 +652,7 @@ export const YouTubeView = memo(function YouTubeView({
         setSearchResult(undefined);
         return;
       }
-      const req = ++feedReqRef.current;
+      const req = beginFeedLoad();
       setLoading(true);
       setError("");
       if (!native) {
@@ -682,7 +692,7 @@ export const YouTubeView = memo(function YouTubeView({
         if (feedReqRef.current === req) setLoading(false);
       }
     },
-    [],
+    [beginFeedLoad],
   );
 
   const cacheChannelPill = useCallback((page: YtChannelPage, request: number) => {
@@ -908,7 +918,12 @@ export const YouTubeView = memo(function YouTubeView({
     setMinimized(false);
     setWatchDetail((prev) => (prev?.id === video.id ? prev : null));
     setRydVotes(null);
+    voteReqRef.current++;
+    votePendingRef.current = false;
+    setVotePending(false);
     setLikeState("none");
+    commentsReqRef.current++;
+    setCommentsLoading(false);
     setCommentsPage(null);
     setCommentsOpen(false);
     setCommentsSort("top");
@@ -959,7 +974,7 @@ export const YouTubeView = memo(function YouTubeView({
   }, [channelPage?.channel.id, onScrollToTop]);
 
   const refreshActiveView = useCallback(async () => {
-    if (watching) {
+    if (watching && !minimized) {
       if (!native) return;
       const req = ++watchReqRef.current;
       try {
@@ -1017,6 +1032,7 @@ export const YouTubeView = memo(function YouTubeView({
     }
   }, [
     watching,
+    minimized,
     channelPage,
     searchQuery,
     searchKind,
@@ -1050,6 +1066,11 @@ export const YouTubeView = memo(function YouTubeView({
     onPlaybackChange?.(null);
     youtubeTimeStore.setTime(0, 0);
     watchReqRef.current++;
+    commentsReqRef.current++;
+    voteReqRef.current++;
+    votePendingRef.current = false;
+    setVotePending(false);
+    setCommentsLoading(false);
     setWatching(null);
     setMinimized(false);
     setPlayerFullscreen(false);
@@ -1288,36 +1309,45 @@ export const YouTubeView = memo(function YouTubeView({
 
   const loadMoreFeed = useCallback(async () => {
     const cont = activeFeed?.continuation;
-    if (!native || searchQuery || !cont || loadingMore) return;
+    if (!native || searchQuery || !cont || loading || loadingMore || feedPageRequestRef.current !== null) return;
     const kind = tab === "home" ? "home" : tab === "music" ? "music" : "subscriptions";
+    const req = feedReqRef.current;
+    feedPageRequestRef.current = req;
     setLoadingMore(true);
+    const isCurrent = () => feedReqRef.current === req && feedPageRequestRef.current === req;
     try {
       const more = await backend.ytFeedContinue(kind, cont);
-      const merge = (prev?: YtFeedResult): YtFeedResult => {
-        const existing = prev?.videos ?? [];
-        const seen = new Set(existing.map((v) => v.id));
+      if (!isCurrent()) return;
+      const merge = (prev: YtFeedResult): YtFeedResult => {
+        if (prev.continuation !== cont) return prev;
+        const seen = new Set(prev.videos.map((v) => v.id));
+        const added = more.videos.filter((v) => {
+          if (seen.has(v.id)) return false;
+          seen.add(v.id);
+          return true;
+        });
         return {
-          videos: [...existing, ...more.videos.filter((v) => !seen.has(v.id))],
-          channels: prev?.channels ?? [],
+          ...prev,
+          videos: [...prev.videos, ...added],
           source: "live",
-          continuation: more.continuation ?? null,
-          feedOrigin: more.feedOrigin ?? prev?.feedOrigin ?? null,
+          continuation: more.continuation === cont ? null : more.continuation ?? null,
+          feedOrigin: more.feedOrigin ?? prev.feedOrigin ?? null,
         };
       };
-      if (kind === "home") setTrending(merge);
-      else if (kind === "music") setMusicFeed(merge);
+      if (kind === "home") setTrending((prev) => prev && merge(prev));
+      else if (kind === "music") setMusicFeed((prev) => prev && merge(prev));
       else {
-        setSubsFeedSnapshot((prev) => ({
-          feed: merge(prev?.feed),
-          liveOrder: prev?.liveOrder ?? 0,
-        }));
+        setSubsFeedSnapshot((prev) => prev && { ...prev, feed: merge(prev.feed) });
       }
     } catch (e) {
-      onNotify(backendMessage(e));
+      if (isCurrent()) onNotify(backendMessage(e));
     } finally {
-      setLoadingMore(false);
+      if (isCurrent()) {
+        feedPageRequestRef.current = null;
+        setLoadingMore(false);
+      }
     }
-  }, [activeFeed?.continuation, searchQuery, loadingMore, tab, onNotify]);
+  }, [activeFeed?.continuation, searchQuery, loading, loadingMore, tab, onNotify]);
 
   const watchChannelId = watchDetail?.channelId || watching?.channelId || "";
   const watchChannelName = watchDetail?.channelName || watching?.channelName || "";
@@ -1341,17 +1371,25 @@ export const YouTubeView = memo(function YouTubeView({
       setSuggestions([]);
       return;
     }
+    let cancelled = false;
     const t = window.setTimeout(() => {
       void backend
         .ytSearchSuggestions(q)
-        .then((items) => setSuggestions(items))
+        .then((items) => {
+          if (!cancelled) setSuggestions(items);
+        })
         .catch(() => {});
     }, q ? 180 : 0);
-    return () => window.clearTimeout(t);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
   }, [suggestOpen, searchInput, tvStatus?.connected]);
 
   const loadComments = useCallback(
     async (videoId: string, sort: "top" | "newest", continuation?: string | null) => {
+      const req = ++commentsReqRef.current;
+      if (!continuation) setCommentsPage(null);
       if (!native) {
         setCommentsPage({
           comments: [
@@ -1374,19 +1412,27 @@ export const YouTubeView = memo(function YouTubeView({
       setCommentsLoading(true);
       try {
         const res = await backend.ytComments(videoId, continuation, sort);
-        setCommentsPage((prev) =>
-          continuation && prev
-            ? {
-                ...res,
-                comments: [...prev.comments, ...res.comments],
-                totalText: res.totalText || prev.totalText,
-              }
-            : res,
-        );
+        if (commentsReqRef.current !== req) return;
+        setCommentsPage((prev) => {
+          if (!continuation) return res;
+          if (!prev || prev.continuation !== continuation) return prev;
+          const seen = new Set(prev.comments.map((c) => c.id));
+          const added = res.comments.filter((c) => {
+            if (seen.has(c.id)) return false;
+            seen.add(c.id);
+            return true;
+          });
+          return {
+            ...res,
+            comments: [...prev.comments, ...added],
+            continuation: res.continuation === continuation ? null : res.continuation,
+            totalText: res.totalText || prev.totalText,
+          };
+        });
       } catch (e) {
-        onNotify(backendMessage(e));
+        if (commentsReqRef.current === req) onNotify(backendMessage(e));
       } finally {
-        setCommentsLoading(false);
+        if (commentsReqRef.current === req) setCommentsLoading(false);
       }
     },
     [onNotify],
@@ -1394,18 +1440,28 @@ export const YouTubeView = memo(function YouTubeView({
 
   const handleTvVote = useCallback(
     async (kind: "like" | "dislike") => {
-      if (!watching) return;
+      if (!watching || votePendingRef.current) return;
       if (!tvStatus?.connected) {
         onNotify("Kết nối YouTube TV để đồng bộ lượt thích lên tài khoản YouTube.");
         return;
       }
       const next = likeState === kind ? "removelike" : kind;
+      const req = ++voteReqRef.current;
+      votePendingRef.current = true;
+      setVotePending(true);
       setLikeState(next === "removelike" ? "none" : next);
       try {
         await backend.ytTvLikeVideo(watching.id, next);
       } catch (e) {
-        setLikeState(likeState);
-        onNotify(backendMessage(e));
+        if (voteReqRef.current === req) {
+          setLikeState(likeState);
+          onNotify(backendMessage(e));
+        }
+      } finally {
+        if (voteReqRef.current === req) {
+          votePendingRef.current = false;
+          setVotePending(false);
+        }
       }
     },
     [watching, tvStatus?.connected, likeState, onNotify],
@@ -1528,6 +1584,7 @@ export const YouTubeView = memo(function YouTubeView({
                     className={`yt-vote-part ${likeState === "like" ? "is-active" : ""}`}
                     aria-label="Thích video"
                     aria-pressed={likeState === "like"}
+                    disabled={votePending}
                     onClick={() => void handleTvVote("like")}
                   >
                     <ThumbsUp size={15} /> {likeLabel || "Thích"}
@@ -1538,6 +1595,7 @@ export const YouTubeView = memo(function YouTubeView({
                     className={`yt-vote-part ${likeState === "dislike" ? "is-active" : ""}`}
                     aria-label="Không thích video"
                     aria-pressed={likeState === "dislike"}
+                    disabled={votePending}
                     title="Ước tính từ Return YouTube Dislike"
                     onClick={() => void handleTvVote("dislike")}
                   >
@@ -1700,6 +1758,7 @@ export const YouTubeView = memo(function YouTubeView({
           <aside className="yt-watch-sidebar" aria-label="Tiếp theo">
             {liveStreamNow && (
               <YouTubeLiveChat
+                key={watching.id}
                 videoId={watching.id}
                 channelId={channelId}
                 isLive={liveStreamNow}
@@ -2239,6 +2298,7 @@ export const YouTubeView = memo(function YouTubeView({
             onClick={() => {
               if (searchQuery) void runSearch(searchQuery, searchKind, true);
               else if (tab === "home") void loadTrending(true);
+              else if (tab === "music") void loadMusicFeed(true);
               else void loadSubsFeed(true);
             }}
           >
@@ -2328,7 +2388,7 @@ export const YouTubeView = memo(function YouTubeView({
               <GlassButton
                 size="md"
                 material="clear"
-                disabled={loadingMore}
+                disabled={loading || loadingMore}
                 onClick={() => void loadMoreFeed()}
               >
                 {loadingMore ? "Đang tải thêm…" : "Tải thêm video"}
