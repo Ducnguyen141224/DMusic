@@ -208,6 +208,7 @@ export type YtTvDeviceCode = {
 export type YtTvPollResult = {
   status: "pending" | "slow_down" | "approved" | "expired" | "denied" | "error";
   account?: YtTvAccount | null;
+  error?: string | null;
 };
 
 export type DeArrowBranding = {

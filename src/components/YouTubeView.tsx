@@ -552,7 +552,7 @@ export const YouTubeView = memo(function YouTubeView({
       void backend.openExternalUrl(code.verificationUrl).catch(() => {
         window.open(code.verificationUrl, "_blank", "noopener,noreferrer");
       });
-      const intervalMs = Math.max(3, code.interval || 5) * 1000;
+      let pollIntervalMs = Math.max(3, code.interval || 5) * 1000;
       const pollOnce = async () => {
         if (tvPollGenRef.current !== gen) return;
         try {
@@ -585,23 +585,28 @@ export const YouTubeView = memo(function YouTubeView({
             onNotify(
               res.status === "denied"
                 ? "Bạn đã hủy cấp quyền YouTube TV."
-                : "Mã kích hoạt YouTube TV đã hết hạn. Hãy thử lại.",
+                : res.status === "expired"
+                  ? "Mã kích hoạt YouTube TV đã hết hạn. Hãy thử lại."
+                  : `Không thể xác thực YouTube TV${res.error ? ` (${res.error})` : ""}. Hãy thử lại sau.`,
             );
             return;
           }
+          if (res.status === "slow_down") {
+            pollIntervalMs += 5000;
+          }
           tvPollTimerRef.current = window.setTimeout(
             () => void pollOnce(),
-            res.status === "slow_down" ? intervalMs + 3000 : intervalMs,
+            pollIntervalMs,
           );
         } catch {
           if (tvPollGenRef.current !== gen) return;
           tvPollTimerRef.current = window.setTimeout(
             () => void pollOnce(),
-            intervalMs + 2000,
+            pollIntervalMs + 2000,
           );
         }
       };
-      tvPollTimerRef.current = window.setTimeout(() => void pollOnce(), intervalMs);
+      tvPollTimerRef.current = window.setTimeout(() => void pollOnce(), pollIntervalMs);
     } catch (e) {
       stopTvPoll();
       onNotify(backendMessage(e));
@@ -2622,14 +2627,16 @@ export const YouTubeView = memo(function YouTubeView({
                       }
                     }
                     if (!st.dragging) return;
-                    const nextX = Math.max(
-                      8,
-                      Math.min(window.innerWidth - st.width - 8, st.originLeft + dx),
-                    );
-                    const nextY = Math.max(
-                      8,
-                      Math.min(window.innerHeight - st.height - 8, st.originTop + dy),
-                    );
+                    const rootStyle = getComputedStyle(document.documentElement);
+                    const safeTop = parseFloat(rootStyle.getPropertyValue("--app-safe-top") || "0") || 0;
+                    const safeBottom = parseFloat(rootStyle.getPropertyValue("--app-safe-bottom") || "0") || 0;
+                    const isNarrow = window.innerWidth <= 760;
+                    const minX = isNarrow ? 10 : 12;
+                    const maxX = Math.max(minX, window.innerWidth - st.width - (isNarrow ? 10 : 12));
+                    const minY = isNarrow ? safeTop + 58 : 12;
+                    const maxY = Math.max(minY, window.innerHeight - st.height - (isNarrow ? safeBottom + 144 : 98));
+                    const nextX = Math.max(minX, Math.min(maxX, st.originLeft + dx));
+                    const nextY = Math.max(minY, Math.min(maxY, st.originTop + dy));
                     setMiniDragPos({ x: nextX, y: nextY });
                   }
                 : undefined
@@ -2679,6 +2686,7 @@ export const YouTubeView = memo(function YouTubeView({
               isSubscribed={subIds.has(watchChannelId)}
               hasPreviousVideo={hasPrevVideo}
               minimized={minimized}
+              miniLayoutKey={miniDragPos ? `${miniDragPos.x.toFixed(1)},${miniDragPos.y.toFixed(1)}` : miniCorner}
               visible={activeTab && !minimized}
               pauseSignal={pauseSignal}
               controlRef={playerCtrlRef}
@@ -2834,6 +2842,7 @@ function ShakaVideoPlayer({
   isSubscribed,
   hasPreviousVideo,
   minimized,
+  miniLayoutKey,
   visible,
   pauseSignal,
   controlRef,
@@ -2860,6 +2869,7 @@ function ShakaVideoPlayer({
   isSubscribed: boolean;
   hasPreviousVideo: boolean;
   minimized: boolean;
+  miniLayoutKey?: string;
   visible: boolean;
   pauseSignal: number;
   controlRef: React.MutableRefObject<YouTubePlaybackControls | null>;
@@ -4030,7 +4040,7 @@ function ShakaVideoPlayer({
 
   useLayoutEffect(() => {
     syncNativeSurfaceNow();
-  }, [syncNativeSurfaceNow, swipeDragY, isSwipingDown, hasVideoFrame, loading, error]);
+  }, [syncNativeSurfaceNow, miniLayoutKey, swipeDragY, isSwipingDown, hasVideoFrame, loading, error]);
 
   useEffect(() => {
     if (!nativeMedia) return;
@@ -4057,11 +4067,14 @@ function ShakaVideoPlayer({
     if (mainEl) ro.observe(mainEl);
 
     let syncingObserver = false;
-    const mo = new MutationObserver(() => {
+    const mo = new MutationObserver((mutations) => {
       if (syncingObserver) return;
       syncingObserver = true;
       try {
         syncNativeSurfaceNow();
+        if (mutations.some((m) => m.target === hostEl && (m.attributeName === "class" || m.attributeName === "data-corner"))) {
+          scheduleAnimationSync(280);
+        }
       } finally {
         syncingObserver = false;
       }
