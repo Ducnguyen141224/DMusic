@@ -1,7 +1,10 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt::Write as _,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -22,9 +25,47 @@ use tokio::{
     sync::Mutex,
 };
 
-use crate::model::{soundcloud_id, valid_id, AppError, Result};
+use crate::jsc;
 use crate::live_hls::LiveHlsTokens;
+use crate::model::{soundcloud_id, valid_id, AppError, Result};
 use crate::soundcloud::SoundCloud;
+use crate::yt_innertube::{self, YtStoryboard};
+use crate::yt_services;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamBackendMode {
+    Auto,
+    YtdlpFirst,
+    InnertubeFirst,
+}
+
+impl StreamBackendMode {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::YtdlpFirst,
+            2 => Self::InnertubeFirst,
+            _ => Self::Auto,
+        }
+    }
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::YtdlpFirst => 1,
+            Self::InnertubeFirst => 2,
+        }
+    }
+}
+
+static STREAM_BACKEND_MODE: AtomicU8 = AtomicU8::new(0);
+
+pub fn current_stream_backend_mode() -> StreamBackendMode {
+    StreamBackendMode::from_u8(STREAM_BACKEND_MODE.load(Ordering::Relaxed))
+}
+
+pub fn set_stream_backend_mode(mode: StreamBackendMode) {
+    STREAM_BACKEND_MODE.store(mode.to_u8(), Ordering::Relaxed);
+}
 
 const STREAM_TTL: Duration = Duration::from_secs(3 * 60 * 60);
 const SC_STREAM_TTL: Duration = Duration::from_secs(45 * 60);
@@ -33,6 +74,12 @@ const VISITOR_DATA_TTL: Duration = Duration::from_secs(30 * 60);
 const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
 const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const VISIONOS_CLIENT_VERSION: &str = "1.02";
+const ANDROID_VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+const ANDROID_VR_VERSION: &str = "1.65.10";
+const IOS_UA: &str = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+const IOS_VERSION: &str = "20.10.4";
+const TV_PLAYER_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)";
+const TV_PLAYER_VERSION: &str = "7.20251120.13.00";
 
 #[derive(Clone)]
 struct CachedStream {
@@ -58,6 +105,8 @@ pub struct VideoPlayback {
     pub subtitles: Vec<VideoSubtitle>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loudness_db: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storyboard: Option<YtStoryboard>,
 }
 
 #[derive(Clone)]
@@ -80,6 +129,7 @@ struct CachedVideo {
     source: VideoSource,
     subtitles: Vec<VideoSubtitle>,
     loudness_db: Option<f64>,
+    storyboard: Option<YtStoryboard>,
     expires_at: Instant,
 }
 
@@ -122,11 +172,13 @@ impl TokenVault {
 struct ProxyState {
     port: u16,
     http: Client,
+    family_http: Arc<Mutex<Option<(yt_services::IpFamily, Client)>>>,
     yt: RustyPipe,
     sc: Arc<SoundCloud>,
     cache: Arc<Mutex<HashMap<String, CachedStream>>>,
     sc_cache: Arc<Mutex<HashMap<String, CachedStream>>>,
     video_cache: Arc<Mutex<HashMap<String, CachedVideo>>>,
+    prefetch_inflight: Arc<Mutex<HashSet<String>>>,
     visitor_data: Arc<Mutex<Option<(String, Instant)>>>,
     tokens: Arc<Mutex<TokenVault>>,
 }
@@ -161,11 +213,13 @@ impl StreamProxy {
         let state = ProxyState {
             port,
             http,
+            family_http: Arc::new(Mutex::new(None)),
             yt,
             sc,
             cache: Arc::new(Mutex::new(HashMap::new())),
             sc_cache: Arc::new(Mutex::new(HashMap::new())),
             video_cache: Arc::new(Mutex::new(HashMap::new())),
+            prefetch_inflight: Arc::new(Mutex::new(HashSet::new())),
             visitor_data: Arc::new(Mutex::new(None)),
             tokens: Arc::new(Mutex::new(TokenVault::new())),
         };
@@ -239,8 +293,62 @@ impl StreamProxy {
             url,
             subtitles: resolved.subtitles,
             loudness_db: resolved.loudness_db,
+            storyboard: resolved.storyboard,
         })
     }
+
+    pub async fn prefetch_video(&self, vid: &str, live: bool) {
+        if vid.len() != 11 || !valid_id(vid, 11) {
+            return;
+        }
+        {
+            let guard = self.state.video_cache.lock().await;
+            if guard.get(vid).is_some_and(|e| e.expires_at > Instant::now()) {
+                return;
+            }
+        }
+        {
+            let mut inflight = self.state.prefetch_inflight.lock().await;
+            if !inflight.insert(vid.to_owned()) {
+                return;
+            }
+        }
+        let state = self.state.clone();
+        let vid_owned = vid.to_owned();
+        if live {
+            state.tokens.lock().await.live.mark_live(&vid_owned);
+        }
+        tauri::async_runtime::spawn(async move {
+            let _ = resolve_video(&state, &vid_owned, false).await;
+            state.prefetch_inflight.lock().await.remove(&vid_owned);
+        });
+    }
+
+    pub async fn reset_family_http(&self) {
+        *self.state.family_http.lock().await = None;
+    }
+}
+
+async fn active_http(state: &ProxyState) -> Client {
+    let family = yt_services::current_ip_family();
+    if family == yt_services::IpFamily::Auto {
+        return state.http.clone();
+    }
+    let mut guard = state.family_http.lock().await;
+    if let Some((f, ref c)) = *guard {
+        if f == family {
+            return c.clone();
+        }
+    }
+    if let Ok(client) = yt_services::build_http_client(
+        Duration::from_secs(12),
+        Duration::from_secs(25),
+        family,
+    ) {
+        *guard = Some((family, client.clone()));
+        return client;
+    }
+    state.http.clone()
 }
 
 fn guess_mime(ext: &str) -> &'static str {
@@ -288,24 +396,48 @@ fn build_header_map(list: &[(String, String)], range_header: Option<&str>) -> He
 
 async fn run_ytdlp_json(vid: &str, extra_args: &[&str]) -> Option<Value> {
     let watch_url = format!("https://www.youtube.com/watch?v={vid}");
-    let mut cmd = Command::new("yt-dlp");
-    cmd.args(["--no-warnings", "--no-playlist", "--skip-download", "--no-cache-dir"]);
-    cmd.args(extra_args);
-    cmd.args(["--dump-single-json", &watch_url]);
-    #[cfg(target_os = "windows")]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    let js_args = jsc::ytdlp_runtime_args();
+    let mut attempt_family = yt_services::current_ip_family();
 
-    let output = tokio::time::timeout(Duration::from_secs(20), cmd.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
+    for attempt in 0..2 {
+        let mut cmd = Command::new("yt-dlp");
+        cmd.args(["--no-warnings", "--no-playlist", "--skip-download", "--no-cache-dir"]);
+        match attempt_family {
+            yt_services::IpFamily::Ipv4 => {
+                cmd.arg("--force-ipv4");
+            }
+            yt_services::IpFamily::Ipv6 => {
+                cmd.arg("--force-ipv6");
+            }
+            yt_services::IpFamily::Auto => {}
+        }
+        cmd.args(&js_args);
+        cmd.args(extra_args);
+        cmd.args(["--dump-single-json", &watch_url]);
+        #[cfg(target_os = "windows")]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        cmd.kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(22), cmd.output())
+            .await
+            .ok()?
+            .ok()?;
+        if output.status.success() {
+            return serde_json::from_slice(&output.stdout).ok();
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if attempt == 0 && yt_services::is_bot_check_error(&stderr) {
+            if let Some(next_family) = yt_services::switch_ip_family_for_bot_check() {
+                attempt_family = next_family;
+                continue;
+            }
+        }
         return None;
     }
-    serde_json::from_slice(&output.stdout).ok()
+    None
 }
 
 async fn resolve_via_ytdlp(vid: &str) -> Option<CachedStream> {
@@ -959,17 +1091,19 @@ async fn resolve_video_via_visionos(
         };
 
         let loudness_db = extract_loudness_db(&json);
+        let storyboard = yt_innertube::extract_storyboard(&json);
         let mut subtitles = Vec::new();
         for (url, lang, label) in parse_visionos_captions(&json) {
             subtitles.push(register_subtitle(state, vid, url, lang, label, headers.clone()).await);
         }
 
+        let http = active_http(state).await;
         if let Some(hls_url) = json
             .pointer("/streamingData/hlsManifestUrl")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            if probe_ok(&state.http, hls_url, &headers, false).await {
+            if probe_ok(&http, hls_url, &headers, false).await {
                 return Some(CachedVideo {
                     source: VideoSource::Hls {
                         master_url: hls_url.to_owned(),
@@ -977,6 +1111,7 @@ async fn resolve_video_via_visionos(
                     },
                     subtitles,
                     loudness_db,
+                    storyboard,
                     expires_at: Instant::now() + VIDEO_TTL,
                 });
             }
@@ -993,11 +1128,12 @@ async fn resolve_video_via_visionos(
             if let Some((mpd_xml, tracks, probe_audio_url)) =
                 build_visionos_dash_mpd(state.port, vid, duration_s, adaptive, &headers)
             {
-                if probe_ok(&state.http, &probe_audio_url, &headers, true).await {
+                if probe_ok(&http, &probe_audio_url, &headers, true).await {
                     return Some(CachedVideo {
                         source: VideoSource::Dash { mpd_xml, tracks },
                         subtitles,
                         loudness_db,
+                        storyboard,
                         expires_at: Instant::now() + VIDEO_TTL,
                     });
                 }
@@ -1009,6 +1145,307 @@ async fn resolve_video_via_visionos(
         }
     }
     None
+}
+
+async fn fetch_innertube_player_client(
+    state: &ProxyState,
+    vid: &str,
+    client_kind: &str,
+    force_refresh_visitor: bool,
+    sts: Option<u64>,
+) -> Option<(Value, Vec<(String, String)>)> {
+    let visitor_data = get_visitor_data(state, vid, force_refresh_visitor).await;
+    let (body_client, ua, x_client_name, x_client_ver, headers) = match client_kind {
+        "ANDROID_VR" => (
+            serde_json::json!({
+                "clientName": "ANDROID_VR",
+                "clientVersion": ANDROID_VR_VERSION,
+                "deviceMake": "Oculus",
+                "deviceModel": "Quest 3",
+                "osName": "Android",
+                "osVersion": "12L",
+                "hl": "vi",
+                "gl": "VN"
+            }),
+            ANDROID_VR_UA,
+            "28",
+            ANDROID_VR_VERSION,
+            vec![("User-Agent".to_owned(), ANDROID_VR_UA.to_owned())],
+        ),
+        "IOS" => (
+            serde_json::json!({
+                "clientName": "IOS",
+                "clientVersion": IOS_VERSION,
+                "deviceMake": "Apple",
+                "deviceModel": "iPhone16,2",
+                "osName": "iPhone",
+                "osVersion": "18.3.2.22D82",
+                "hl": "vi",
+                "gl": "VN"
+            }),
+            IOS_UA,
+            "5",
+            IOS_VERSION,
+            vec![("User-Agent".to_owned(), IOS_UA.to_owned())],
+        ),
+        "TVHTML5" => (
+            serde_json::json!({
+                "clientName": "TVHTML5",
+                "clientVersion": TV_PLAYER_VERSION,
+                "hl": "vi",
+                "gl": "VN"
+            }),
+            TV_PLAYER_UA,
+            "7",
+            TV_PLAYER_VERSION,
+            vec![
+                ("User-Agent".to_owned(), TV_PLAYER_UA.to_owned()),
+                ("Origin".to_owned(), "https://www.youtube.com".to_owned()),
+                ("Referer".to_owned(), "https://www.youtube.com/".to_owned()),
+            ],
+        ),
+        _ => return None,
+    };
+
+    let mut body = serde_json::json!({
+        "context": { "client": body_client },
+        "videoId": vid,
+        "contentCheckOk": true,
+        "racyCheckOk": true
+    });
+    if let Some(sig_ts) = sts {
+        body["playbackContext"] = serde_json::json!({
+            "contentPlaybackContext": { "signatureTimestamp": sig_ts }
+        });
+    }
+
+    for attempt in 0..2 {
+        let http = active_http(state).await;
+        let mut req = http
+            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("Content-Type", "application/json")
+            .header("User-Agent", ua)
+            .header("Origin", "https://www.youtube.com")
+            .header("Referer", "https://www.youtube.com/")
+            .header("X-YouTube-Client-Name", x_client_name)
+            .header("X-YouTube-Client-Version", x_client_ver);
+        if let Some(ref vd) = visitor_data {
+            req = req.header("X-Goog-Visitor-Id", vd);
+        }
+        let Ok(Ok(resp)) =
+            tokio::time::timeout(Duration::from_secs(10), req.json(&body).send()).await
+        else {
+            return None;
+        };
+        if !resp.status().is_success() {
+            return None;
+        }
+        let Ok(Ok(json)) = tokio::time::timeout(Duration::from_secs(10), resp.json::<Value>()).await
+        else {
+            return None;
+        };
+        let status = json
+            .pointer("/playabilityStatus/status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if status == "OK" {
+            return Some((json, headers));
+        }
+        let reason = json
+            .pointer("/playabilityStatus/reason")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if attempt == 0 && yt_services::is_bot_check_error(reason) {
+            if yt_services::switch_ip_family_for_bot_check().is_some() {
+                continue;
+            }
+        }
+        return None;
+    }
+    None
+}
+
+async fn resolve_cached_stream_from_player(
+    state: &ProxyState,
+    json: &Value,
+    headers: &[(String, String)],
+) -> Option<CachedStream> {
+    let formats = json
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(Value::as_array)?;
+    let http = active_http(state).await;
+    let best = formats
+        .iter()
+        .filter_map(|fmt| {
+            let url = fmt.get("url").and_then(Value::as_str)?;
+            if url.is_empty() {
+                return None;
+            }
+            let mime_raw = fmt.get("mimeType").and_then(Value::as_str)?;
+            let lower = mime_raw.to_ascii_lowercase();
+            if !lower.starts_with("audio/") {
+                return None;
+            }
+            let itag = fmt.get("itag").and_then(Value::as_u64).unwrap_or(0);
+            let bitrate = fmt.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
+            let score = score_audio_format(itag, &lower, bitrate, audio_track_priority(fmt));
+            let mime = mime_raw
+                .split(';')
+                .next()
+                .unwrap_or("audio/mp4")
+                .trim()
+                .to_owned();
+            Some((score, url.to_owned(), mime))
+        })
+        .max_by_key(|(score, _, _)| *score)?;
+    let (_, url, mime_type) = best;
+    if probe_audio_range(&http, &url, headers).await {
+        return Some(CachedStream {
+            url,
+            headers: headers.to_vec(),
+            mime_type,
+            expires_at: Instant::now() + STREAM_TTL,
+        });
+    }
+    None
+}
+
+async fn resolve_cached_video_from_player(
+    state: &ProxyState,
+    vid: &str,
+    json: &Value,
+    headers: &[(String, String)],
+) -> Option<CachedVideo> {
+    let http = active_http(state).await;
+    let loudness_db = extract_loudness_db(json);
+    let storyboard = yt_innertube::extract_storyboard(json);
+    let mut subtitles = Vec::new();
+    for (url, lang, label) in parse_visionos_captions(json) {
+        subtitles.push(register_subtitle(state, vid, url, lang, label, headers.to_vec()).await);
+    }
+
+    if let Some(hls_url) = json
+        .pointer("/streamingData/hlsManifestUrl")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if probe_ok(&http, hls_url, headers, false).await {
+            return Some(CachedVideo {
+                source: VideoSource::Hls {
+                    master_url: hls_url.to_owned(),
+                    headers: headers.to_vec(),
+                },
+                subtitles,
+                loudness_db,
+                storyboard,
+                expires_at: Instant::now() + VIDEO_TTL,
+            });
+        }
+    }
+
+    if let Some(adaptive) = json
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(Value::as_array)
+    {
+        let duration_s = json
+            .pointer("/videoDetails/lengthSeconds")
+            .and_then(json_u64)
+            .unwrap_or(0) as u32;
+        if let Some((mpd_xml, tracks, probe_audio_url)) =
+            build_visionos_dash_mpd(state.port, vid, duration_s, adaptive, headers)
+        {
+            if probe_ok(&http, &probe_audio_url, headers, true).await {
+                return Some(CachedVideo {
+                    source: VideoSource::Dash { mpd_xml, tracks },
+                    subtitles,
+                    loudness_db,
+                    storyboard,
+                    expires_at: Instant::now() + VIDEO_TTL,
+                });
+            }
+        }
+    }
+    None
+}
+
+async fn resolve_video_via_tv_jsc(state: &ProxyState, vid: &str) -> Option<CachedVideo> {
+    let http = active_http(state).await;
+    let player = jsc::fetch_player(&http).await?;
+    let (json, headers) =
+        fetch_innertube_player_client(state, vid, "TVHTML5", false, player.sts).await?;
+    let formats = json
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(Value::as_array)?;
+
+    let mut n_list = Vec::new();
+    let mut sig_list = Vec::new();
+    let mut parsed_entries: Vec<(Value, String, Option<(String, String)>)> = Vec::new();
+
+    for fmt in formats {
+        let (base_url, cipher_meta) = if let Some(raw) = fmt.get("url").and_then(Value::as_str) {
+            (raw.to_owned(), None)
+        } else if let Some(cipher) = fmt
+            .get("signatureCipher")
+            .or_else(|| fmt.get("cipher"))
+            .and_then(Value::as_str)
+        {
+            let Some((u, sp, s)) = jsc::parse_signature_cipher(cipher) else {
+                continue;
+            };
+            if !sig_list.contains(&s) {
+                sig_list.push(s.clone());
+            }
+            (u, Some((sp, s)))
+        } else {
+            continue;
+        };
+        if let Ok(u) = url::Url::parse(&base_url) {
+            if let Some((_, n_val)) = u.query_pairs().find(|(k, _)| k == "n") {
+                let n_str = n_val.into_owned();
+                if !n_list.contains(&n_str) {
+                    n_list.push(n_str);
+                }
+            }
+        }
+        parsed_entries.push((fmt.clone(), base_url, cipher_meta));
+    }
+
+    if parsed_entries.is_empty() {
+        return None;
+    }
+    let solved = jsc::solve_challenges(&http, &player, &n_list, &sig_list).await?;
+
+    let mut solved_formats = Vec::new();
+    for (mut fmt, base_url, cipher_meta) in parsed_entries {
+        let sig_pair = match cipher_meta.as_ref() {
+            Some((sp, s)) => {
+                let Some(val) = solved.sig.get(s) else {
+                    continue;
+                };
+                Some((sp.as_str(), val.as_str()))
+            }
+            None => None,
+        };
+        let Some(final_url) = jsc::apply_solved_url(&base_url, sig_pair, &solved.n) else {
+            continue;
+        };
+        if let Some(obj) = fmt.as_object_mut() {
+            obj.insert("url".to_owned(), Value::String(final_url));
+        }
+        solved_formats.push(fmt);
+    }
+    if solved_formats.is_empty() {
+        return None;
+    }
+
+    let mut patched = json.clone();
+    if let Some(sd) = patched
+        .get_mut("streamingData")
+        .and_then(Value::as_object_mut)
+    {
+        sd.insert("adaptiveFormats".to_owned(), Value::Array(solved_formats));
+    }
+    resolve_cached_video_from_player(state, vid, &patched, &headers).await
 }
 
 async fn resolve_stream(
@@ -1026,6 +1463,20 @@ async fn resolve_stream(
     }
 
     let mut resolved = resolve_via_visionos(state, vid, force_refresh).await;
+    if resolved.is_none() {
+        if let Some((json, headers)) =
+            fetch_innertube_player_client(state, vid, "ANDROID_VR", force_refresh, None).await
+        {
+            resolved = resolve_cached_stream_from_player(state, &json, &headers).await;
+        }
+    }
+    if resolved.is_none() {
+        if let Some((json, headers)) =
+            fetch_innertube_player_client(state, vid, "IOS", force_refresh, None).await
+        {
+            resolved = resolve_cached_stream_from_player(state, &json, &headers).await;
+        }
+    }
     #[cfg(not(target_os = "android"))]
     if resolved.is_none() {
         resolved = resolve_via_ytdlp(vid).await;
@@ -1268,9 +1719,10 @@ async fn resolve_video_via_rustypipe(state: &ProxyState, vid: &str) -> Option<Ca
         }
     }
 
+    let http = active_http(state).await;
     if let Some(hls_url) = player.hls_manifest_url {
         let headers = vec![("User-Agent".to_owned(), DEFAULT_UA.to_owned())];
-        if probe_ok(&state.http, &hls_url, &headers, false).await {
+        if probe_ok(&http, &hls_url, &headers, false).await {
             return Some(CachedVideo {
                 source: VideoSource::Hls {
                     master_url: hls_url,
@@ -1278,6 +1730,7 @@ async fn resolve_video_via_rustypipe(state: &ProxyState, vid: &str) -> Option<Ca
                 },
                 subtitles,
                 loudness_db: None,
+                storyboard: None,
                 expires_at: Instant::now() + VIDEO_TTL,
             });
         }
@@ -1303,7 +1756,7 @@ async fn resolve_video_via_rustypipe(state: &ProxyState, vid: &str) -> Option<Ca
 
     if let Some(test_audio) = dash_audios.first() {
         let headers = vec![("User-Agent".to_owned(), DEFAULT_UA.to_owned())];
-        if !dash_videos.is_empty() && probe_ok(&state.http, &test_audio.url, &headers, true).await {
+        if !dash_videos.is_empty() && probe_ok(&http, &test_audio.url, &headers, true).await {
             let (mpd_xml, tracks) = build_dash_mpd(
                 state.port,
                 vid,
@@ -1316,6 +1769,7 @@ async fn resolve_video_via_rustypipe(state: &ProxyState, vid: &str) -> Option<Ca
                     source: VideoSource::Dash { mpd_xml, tracks },
                     subtitles,
                     loudness_db: None,
+                    storyboard: None,
                     expires_at: Instant::now() + VIDEO_TTL,
                 });
             }
@@ -1329,7 +1783,7 @@ async fn resolve_video_via_rustypipe(state: &ProxyState, vid: &str) -> Option<Ca
         .max_by_key(|v| (v.height, v.bitrate))
     {
         let headers = vec![("User-Agent".to_owned(), DEFAULT_UA.to_owned())];
-        if probe_ok(&state.http, &muxed.url, &headers, true).await {
+        if probe_ok(&http, &muxed.url, &headers, true).await {
             return Some(CachedVideo {
                 source: VideoSource::Direct {
                     stream: CachedStream {
@@ -1341,6 +1795,7 @@ async fn resolve_video_via_rustypipe(state: &ProxyState, vid: &str) -> Option<Ca
                 },
                 subtitles,
                 loudness_db: None,
+                storyboard: None,
                 expires_at: Instant::now() + VIDEO_TTL,
             });
         }
@@ -1387,6 +1842,7 @@ async fn resolve_video_via_ytdlp(state: &ProxyState, vid: &str) -> Option<Cached
         }
     }
 
+    let http = active_http(state).await;
     if let Some(hls_fmt) = formats.iter().find(|f| {
         f.get("manifest_url")
             .and_then(Value::as_str)
@@ -1399,7 +1855,7 @@ async fn resolve_video_via_ytdlp(state: &ProxyState, vid: &str) -> Option<Cached
                 .and_then(Value::as_object)
                 .or_else(|| json.get("http_headers").and_then(Value::as_object)),
         );
-        if probe_ok(&state.http, &master_url, &headers, false).await {
+        if probe_ok(&http, &master_url, &headers, false).await {
             return Some(CachedVideo {
                 source: VideoSource::Hls {
                     master_url,
@@ -1407,6 +1863,7 @@ async fn resolve_video_via_ytdlp(state: &ProxyState, vid: &str) -> Option<Cached
                 },
                 subtitles,
                 loudness_db: None,
+                storyboard: None,
                 expires_at: Instant::now() + VIDEO_TTL,
             });
         }
@@ -1429,6 +1886,12 @@ async fn resolve_video_via_ytdlp(state: &ProxyState, vid: &str) -> Option<Cached
             ext_bonus + h
         })?;
 
+    // Avoid settling for low-res 360p muxed when InnerTube DASH/HLS can serve 720p/1080p.
+    let muxed_height = muxed.get("height").and_then(Value::as_u64).unwrap_or(0);
+    if muxed_height < 720 {
+        return None;
+    }
+
     let url = muxed.get("url")?.as_str()?.to_owned();
     let headers = parse_headers(
         muxed
@@ -1436,6 +1899,9 @@ async fn resolve_video_via_ytdlp(state: &ProxyState, vid: &str) -> Option<Cached
             .and_then(Value::as_object)
             .or_else(|| json.get("http_headers").and_then(Value::as_object)),
     );
+    if !probe_ok(&http, &url, &headers, true).await {
+        return None;
+    }
     let ext = muxed.get("ext").and_then(Value::as_str).unwrap_or("mp4");
     let mime_type = if ext == "webm" {
         "video/webm".to_owned()
@@ -1454,6 +1920,7 @@ async fn resolve_video_via_ytdlp(state: &ProxyState, vid: &str) -> Option<Cached
         },
         subtitles,
         loudness_db: None,
+        storyboard: None,
         expires_at: Instant::now() + VIDEO_TTL,
     })
 }
@@ -1472,9 +1939,54 @@ async fn resolve_video(
         }
     }
 
-    let mut resolved = resolve_video_via_visionos(state, vid, force_refresh).await;
-    #[cfg(not(target_os = "android"))]
+    let mode = current_stream_backend_mode();
+    let prefer_ytdlp = !cfg!(target_os = "android")
+        && matches!(mode, StreamBackendMode::Auto | StreamBackendMode::YtdlpFirst);
+
+    let mut resolved: Option<CachedVideo> = None;
+    if prefer_ytdlp {
+        #[cfg(not(target_os = "android"))]
+        {
+            resolved = resolve_video_via_ytdlp(state, vid).await;
+            if let Some(ref mut v) = resolved {
+                if v.storyboard.is_none() || v.loudness_db.is_none() {
+                    if let Some((json, _)) =
+                        fetch_innertube_player_client(state, vid, "ANDROID_VR", false, None).await
+                    {
+                        if v.storyboard.is_none() {
+                            v.storyboard = yt_innertube::extract_storyboard(&json);
+                        }
+                        if v.loudness_db.is_none() {
+                            v.loudness_db = extract_loudness_db(&json);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if resolved.is_none() {
+        resolved = resolve_video_via_visionos(state, vid, force_refresh).await;
+    }
+    if resolved.is_none() {
+        if let Some((json, headers)) =
+            fetch_innertube_player_client(state, vid, "ANDROID_VR", force_refresh, None).await
+        {
+            resolved = resolve_cached_video_from_player(state, vid, &json, &headers).await;
+        }
+    }
+    if resolved.is_none() {
+        if let Some((json, headers)) =
+            fetch_innertube_player_client(state, vid, "IOS", force_refresh, None).await
+        {
+            resolved = resolve_cached_video_from_player(state, vid, &json, &headers).await;
+        }
+    }
+    if resolved.is_none() {
+        resolved = resolve_video_via_tv_jsc(state, vid).await;
+    }
+    #[cfg(not(target_os = "android"))]
+    if resolved.is_none() && !prefer_ytdlp {
         resolved = resolve_video_via_ytdlp(state, vid).await;
     }
     if resolved.is_none() {
@@ -1500,10 +2012,11 @@ async fn open_upstream(
 ) -> Result<(reqwest::Response, String)> {
     let entry = resolve_stream(state, vid, force_refresh).await?;
     let headers = build_header_map(&entry.headers, range_header);
+    let http = active_http(state).await;
     let builder = if is_head {
-        state.http.head(&entry.url)
+        http.head(&entry.url)
     } else {
-        state.http.get(&entry.url)
+        http.get(&entry.url)
     };
     let resp = builder
         .headers(headers)
@@ -1986,8 +2499,9 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
                 return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n")
                     .await;
             };
+            let http = active_http(&state).await;
             let hdrs = build_header_map(&headers, None);
-            let Ok(mut resp) = state.http.get(&master_url).headers(hdrs).send().await else {
+            let Ok(mut resp) = http.get(&master_url).headers(hdrs).send().await else {
                 return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
                     .await;
             };
@@ -2003,7 +2517,7 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
                     } = fresh.source
                     {
                         let retry_hdrs = build_header_map(&fresh_headers, None);
-                        if let Ok(retried) = state.http.get(&fresh_url).headers(retry_hdrs).send().await {
+                        if let Ok(retried) = http.get(&fresh_url).headers(retry_hdrs).send().await {
                             resp = retried;
                             active_url = fresh_url;
                             active_headers = fresh_headers;
@@ -2052,11 +2566,12 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
                 return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n")
                     .await;
             };
+            let http = active_http(&state).await;
             let hdrs = build_header_map(&headers, range_header.as_deref());
             let builder = if is_head {
-                state.http.head(&target_url)
+                http.head(&target_url)
             } else {
-                state.http.get(&target_url)
+                http.get(&target_url)
             };
             let Ok(resp) = builder.headers(hdrs).send().await else {
                 return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
@@ -2146,12 +2661,13 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
                 return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n")
                     .await;
             };
+            let http = active_http(&state).await;
             let send_dash_req = |u: CachedStream| {
                 let hdrs = build_header_map(&u.headers, range_header.as_deref());
                 let builder = if is_head {
-                    state.http.head(&u.url)
+                    http.head(&u.url)
                 } else {
-                    state.http.get(&u.url)
+                    http.get(&u.url)
                 };
                 builder.headers(hdrs).send()
             };
@@ -2192,12 +2708,13 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
         let VideoSource::Direct { mut stream } = video.source else {
             return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n").await;
         };
+        let http = active_http(&state).await;
         let send_direct_req = |u: CachedStream| {
             let hdrs = build_header_map(&u.headers, range_header.as_deref());
             let builder = if is_head {
-                state.http.head(&u.url)
+                http.head(&u.url)
             } else {
-                state.http.get(&u.url)
+                http.get(&u.url)
             };
             builder.headers(hdrs).send()
         };
@@ -2234,8 +2751,9 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
                 return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n")
                     .await;
             };
+            let http = active_http(&state).await;
             let hdrs = build_header_map(&headers, None);
-            let Ok(resp) = state.http.get(&url).headers(hdrs).send().await else {
+            let Ok(resp) = http.get(&url).headers(hdrs).send().await else {
                 return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")
                     .await;
             };
@@ -2311,11 +2829,12 @@ async fn handle_connection(mut socket: TcpStream, state: ProxyState) -> std::io:
                 return write_simple_response(socket, "404 Not Found", "Content-Length: 0\r\n")
                     .await;
             };
+            let http = active_http(&state).await;
             let hdrs = build_header_map(&headers, range_header.as_deref());
             let builder = if is_head {
-                state.http.head(&target_url)
+                http.head(&target_url)
             } else {
-                state.http.get(&target_url)
+                http.get(&target_url)
             };
             let Ok(resp) = builder.headers(hdrs).send().await else {
                 return write_simple_response(socket, "502 Bad Gateway", "Content-Length: 0\r\n")

@@ -107,6 +107,9 @@ pub fn valid_channel_id(id: &str) -> bool {
 }
 
 pub fn safe_artwork(raw: &str) -> bool {
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '(' | ')')) {
+        return false;
+    }
     url::Url::parse(raw).is_ok_and(|url| {
         url.scheme() == "https"
             && url.username().is_empty()
@@ -125,6 +128,7 @@ pub fn safe_artwork(raw: &str) -> bool {
                         "theblueprint.xyz",
                         "figment.io",
                         "sndcdn.com",
+                        "dearrow-thumb.ajay.app",
                     ]
                     .iter()
                     .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))

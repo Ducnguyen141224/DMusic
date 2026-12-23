@@ -698,7 +698,7 @@ pub async fn home_recommendations(
 
     if let Ok(subs) = store.list_subscriptions() {
         if !subs.is_empty() {
-            if let Ok(feed) = yt.subscriptions_feed(store, false).await {
+            if let Ok(feed) = yt.subscriptions_feed(store, false, false).await {
                 let mut music_vids = Vec::new();
                 for v in feed.videos {
                     if v.is_live || v.duration < 60 || v.duration > 600 {

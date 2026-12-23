@@ -3,11 +3,12 @@ import {
   ChevronUp,
   Crown,
   MessageSquare,
+  Send,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import { memo, useCallback, useEffect, useRef, useState } from "react";
-import { backend, native, type YtLiveChatMessage } from "../backend";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { backend, backendMessage, native, type YtLiveChatMessage } from "../backend";
 
 const DEMO_CHAT_MESSAGES: YtLiveChatMessage[] = [
   {
@@ -80,11 +81,17 @@ function formatChatTimestamp(text: string, usec?: string | null): string {
 
 export const YouTubeLiveChat = memo(function YouTubeLiveChat({
   videoId,
+  channelId,
   isLive,
+  canSend = false,
+  onNotify,
   defaultOpen = true,
 }: {
   videoId: string;
+  channelId?: string;
   isLive: boolean;
+  canSend?: boolean;
+  onNotify?: (msg: string) => void;
   defaultOpen?: boolean;
 }) {
   const [open, setOpen] = useState(defaultOpen);
@@ -95,6 +102,17 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
   const [available, setAvailable] = useState(!native || isLive);
   const [loading, setLoading] = useState(native);
   const [hasUnread, setHasUnread] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
+  const sendSessionRef = useRef(0);
+  const draftVersionRef = useRef(0);
+
+  useLayoutEffect(() => {
+    return () => {
+      sendSessionRef.current++;
+    };
+  }, []);
 
   const listRef = useRef<HTMLDivElement>(null);
   const pinnedToBottomRef = useRef(true);
@@ -409,6 +427,74 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
             >
               Tin nhắn mới ↓
             </button>
+          )}
+
+          {canSend && channelId && isLive && (
+            <form
+              className="yt-chat-composer"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const text = draft.trim();
+                if (!text || sendingRef.current) return;
+                if (!native) {
+                  setMessages((prev) => [
+                    ...prev,
+                    {
+                      id: `local-${Date.now()}`,
+                      kind: "text",
+                      authorName: "Bạn",
+                      authorAvatar: "",
+                      badges: [],
+                      runs: [{ kind: "text", text }],
+                      timestampText: "",
+                    },
+                  ]);
+                  setDraft("");
+                  requestAnimationFrame(scrollToBottom);
+                  return;
+                }
+                const session = sendSessionRef.current;
+                const draftVersion = draftVersionRef.current;
+                sendingRef.current = true;
+                setSending(true);
+                void backend
+                  .ytTvSendLiveChat(channelId, videoId, text)
+                  .then(() => {
+                    if (sendSessionRef.current !== session) return;
+                    if (draftVersionRef.current === draftVersion) setDraft("");
+                    onNotify?.("Đã gửi tin nhắn vào trò chuyện trực tiếp.");
+                  })
+                  .catch((err) => {
+                    if (sendSessionRef.current === session) {
+                      onNotify?.(backendMessage(err));
+                    }
+                  })
+                  .finally(() => {
+                    if (sendSessionRef.current !== session) return;
+                    sendingRef.current = false;
+                    setSending(false);
+                  });
+              }}
+            >
+              <input
+                type="text"
+                maxLength={200}
+                placeholder="Gửi tin nhắn trực tiếp…"
+                aria-label="Gửi tin nhắn trực tiếp"
+                value={draft}
+                onChange={(e) => {
+                  draftVersionRef.current++;
+                  setDraft(e.target.value);
+                }}
+              />
+              <button
+                type="submit"
+                disabled={sending || !draft.trim()}
+                aria-label="Gửi tin nhắn"
+              >
+                <Send size={15} />
+              </button>
+            </form>
           )}
         </div>
       )}

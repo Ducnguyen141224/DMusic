@@ -53,6 +53,11 @@ try {
           if (command === "google_oauth_status") return { configured: false, connected: false, platform: "desktop" };
           if (command === "request_video_playback") throw "media_unavailable";
           if (command === "get_history" || command === "list_subscriptions") return [];
+          if (command === "youtube_sponsor_segments") return [];
+          if (command === "youtube_dearrow_batch") return {};
+          if (command === "youtube_ryd_votes") return null;
+          if (command === "youtube_comments") return { comments: [], continuation: null };
+          if (command === "youtube_search_suggestions") return [];
           if (command.startsWith("youtube_")) return { videos: [video], channels: [], source: "live" };
           return null;
         },

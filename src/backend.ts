@@ -178,7 +178,49 @@ export type YtFeedResult = {
   videos: YtVideo[];
   channels: YtChannel[];
   source: CatalogSource;
+  continuation?: string | null;
+  feedOrigin?: string | null;
 };
+
+export type YtTvAccount = {
+  name: string;
+  handle: string;
+  avatar: string;
+};
+
+export type YtTvStatus = {
+  connected: boolean;
+  account?: YtTvAccount | null;
+  lastSyncedAt?: number | null;
+};
+
+export type YtTvDeviceCode = {
+  deviceCode: string;
+  userCode: string;
+  verificationUrl: string;
+  interval: number;
+  expiresIn: number;
+};
+
+export type YtTvPollResult = {
+  status: "pending" | "slow_down" | "approved" | "expired" | "denied" | "error";
+  account?: YtTvAccount | null;
+};
+
+export type DeArrowBranding = {
+  title?: string;
+  thumbnailTime?: number;
+  thumbnailUrl?: string;
+};
+
+export type RydVotes = {
+  likes: number;
+  dislikes: number;
+  views: number;
+  rating: number;
+};
+
+export type IpFamily = "auto" | "ipv4" | "ipv6";
 
 export type YtChapter = {
   name: string;
@@ -222,6 +264,8 @@ export type SponsorSegment = {
   start: number;
   end: number;
   category: string;
+  action?: string;
+  uuid?: string;
 };
 
 export type VideoSubtitle = {
@@ -230,11 +274,43 @@ export type VideoSubtitle = {
   url: string;
 };
 
+export type YtStoryboard = {
+  urlTemplate: string;
+  width: number;
+  height: number;
+  count: number;
+  cols: number;
+  rows: number;
+  intervalMs: number;
+};
+
+export type YtComment = {
+  id: string;
+  author: string;
+  authorAvatar: string;
+  text: string;
+  publishedText: string;
+  likeText: string;
+  replyCount: number;
+  isOwner: boolean;
+};
+
+export type YtCommentPage = {
+  comments: YtComment[];
+  continuation?: string | null;
+  totalText: string;
+  topToken?: string | null;
+  newestToken?: string | null;
+};
+
+export type StreamBackendMode = "auto" | "ytdlp_first" | "innertube_first";
+
 export type VideoPlayback = {
   kind: "hls" | "dash" | "direct";
   url: string;
   subtitles: VideoSubtitle[];
   loudnessDb?: number | null;
+  storyboard?: YtStoryboard | null;
 };
 
 export type YtChatRun =
@@ -361,6 +437,7 @@ export const backend = {
     earlySkip: boolean;
     hourBucket: number;
   }) => invoke<void>("record_play_event", payload),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   appVersion: () => invoke<string>("get_app_version"),
   checkUpdate: () => invoke<AppUpdateInfo>("check_app_update"),
   installUpdate: () => invoke<AppUpdateInstallResult>("install_app_update"),
@@ -394,6 +471,44 @@ export const backend = {
   ytTrending: (refresh = false) =>
     invoke<YtFeedResult>("youtube_trending", { refresh }),
   ytHome: (refresh = false) => invoke<YtFeedResult>("youtube_home", { refresh }),
+  ytMusicFeed: (refresh = false) =>
+    invoke<YtFeedResult>("youtube_music_feed", { refresh }),
+  ytFeedContinue: (kind: "home" | "subscriptions" | "music", token: string) =>
+    invoke<YtFeedResult>("youtube_feed_continue", { kind, token }),
+  ytTvStatus: () => invoke<YtTvStatus>("yt_tv_status"),
+  ytTvStartLogin: () => invoke<YtTvDeviceCode>("yt_tv_start_login"),
+  ytTvPollLogin: (deviceCode: string) =>
+    invoke<YtTvPollResult>("yt_tv_poll_login", { deviceCode }),
+  ytTvDisconnect: () => invoke<void>("yt_tv_disconnect"),
+  ytTvSyncChannels: () => invoke<Subscription[]>("yt_tv_sync_channels"),
+  ytComments: (id: string, continuation?: string | null, sort: "top" | "newest" = "top") =>
+    invoke<YtCommentPage>("youtube_comments", {
+      id,
+      continuation: continuation ?? null,
+      sort,
+    }),
+  ytSearchSuggestions: (query: string) =>
+    invoke<string[]>("youtube_search_suggestions", { query }),
+  ytTvLikeVideo: (id: string, kind: "like" | "dislike" | "removelike") =>
+    invoke<void>("yt_tv_like_video", { id, kind }),
+  ytTvSubscribeChannel: (channelId: string, on: boolean) =>
+    invoke<void>("yt_tv_subscribe_channel", { channelId, on }),
+  ytTvSendLiveChat: (channelId: string, videoId: string, message: string) =>
+    invoke<void>("yt_tv_send_live_chat", { channelId, videoId, message }),
+  ytStreamBackendMode: () =>
+    invoke<StreamBackendMode>("youtube_stream_backend_mode"),
+  ytSetStreamBackendMode: (mode: StreamBackendMode) =>
+    invoke<StreamBackendMode>("youtube_set_stream_backend_mode", { mode }),
+  ytDeArrowBatch: (ids: string[]) =>
+    invoke<Record<string, DeArrowBranding>>("youtube_dearrow_batch", { ids }),
+  ytRydVotes: (id: string) => invoke<RydVotes | null>("youtube_ryd_votes", { id }),
+  ytSponsorViewed: (uuid: string) =>
+    invoke<void>("youtube_sponsor_viewed", { uuid }),
+  ytPrefetchStream: (id: string, live = false) =>
+    invoke<void>("youtube_prefetch_stream", { id, live }),
+  ytIpFamilyStatus: () => invoke<IpFamily>("youtube_ip_family_status"),
+  ytSetIpFamily: (family: IpFamily) =>
+    invoke<IpFamily>("youtube_set_ip_family", { family }),
   googleStatus: () => invoke<GoogleOAuthStatus>("google_oauth_status"),
   disconnectGoogle: () => invoke<void>("disconnect_google"),
   pinWidget: (kind: WidgetKind = "player") =>
@@ -421,8 +536,8 @@ export const backend = {
   startVideo: (track: Track, playback: VideoPlayback, live: boolean, show = true) =>
     invoke<void>("start_native_video", { track, url: playback.url, kind: playback.kind, live, show }),
   saveBackup: () => invoke<boolean>("save_library_backup"),
-  ytSubscriptionsFeed: (refresh = false) =>
-    invoke<YtFeedResult>("youtube_subscriptions_feed", { refresh }),
+  ytSubscriptionsFeed: (refresh = false, includeShorts = false) =>
+    invoke<YtFeedResult>("youtube_subscriptions_feed", { refresh, includeShorts }),
   ytSearch: (query: string, kind: YtSearchKind, refresh = false) =>
     invoke<YtFeedResult>("youtube_search", { query, kind, refresh }),
   ytChannel: (idOrUrl: string, refresh = false) =>
