@@ -383,15 +383,19 @@ class MainActivity : TauriActivity() {
       val slotParams = (slot.layoutParams as? FrameLayout.LayoutParams)
         ?: FrameLayout.LayoutParams(visWPx, visHPx, Gravity.TOP or Gravity.START)
       if (slotParams.width != visWPx || slotParams.height != visHPx ||
-        slotParams.leftMargin != visLeftPx || slotParams.topMargin != visTopPx
+        slotParams.leftMargin != 0 || slotParams.topMargin != 0
       ) {
         slotParams.width = visWPx
         slotParams.height = visHPx
-        slotParams.leftMargin = visLeftPx
-        slotParams.topMargin = visTopPx
+        slotParams.leftMargin = 0
+        slotParams.topMargin = 0
         slotParams.gravity = Gravity.TOP or Gravity.START
         slot.layoutParams = slotParams
       }
+      // Translate instead of mutating layout margins so dragging the mini-player
+      // doesn't trigger a full-activity layout pass on every pointermove frame.
+      slot.translationX = visLeftPx.toFloat()
+      slot.translationY = visTopPx.toFloat()
 
       val nextRadius = (spec.cornerRadius.coerceAtLeast(0f) * scaleX)
       if (kotlin.math.abs(nextRadius - inlineCornerRadiusPx) > 0.5f) {

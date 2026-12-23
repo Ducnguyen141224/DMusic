@@ -69,6 +69,8 @@ pub struct TvPollResult {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<TvAccount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -273,18 +275,32 @@ pub async fn start_login() -> Result<TvDeviceCode> {
     })
 }
 
+fn build_device_poll_body(code: &str) -> Value {
+    json!({
+        "client_id": TV_CLIENT_ID,
+        "client_secret": TV_CLIENT_SECRET,
+        "device_code": code,
+        "grant_type": "urn:ietf:params:oauth:grant-type:device_code"
+    })
+}
+
+fn classify_poll_error(err: &str) -> &'static str {
+    match err {
+        "authorization_pending" => "pending",
+        "slow_down" => "slow_down",
+        "expired_token" => "expired",
+        "access_denied" => "denied",
+        _ => "error",
+    }
+}
+
 pub async fn poll_login(store: &Store, device_code: &str) -> Result<TvPollResult> {
     let code = device_code.trim();
     if code.is_empty() || code.len() > 512 {
         return Err(AppError::InvalidInput);
     }
     let http = build_client()?;
-    let body = json!({
-        "client_id": TV_CLIENT_ID,
-        "client_secret": TV_CLIENT_SECRET,
-        "code": code,
-        "grant_type": "http://oauth2.googleapis.com/grant-type/device/1.0"
-    });
+    let body = build_device_poll_body(code);
     let resp = http
         .post(TOKEN_URL)
         .json(&body)
@@ -294,18 +310,22 @@ pub async fn poll_login(store: &Store, device_code: &str) -> Result<TvPollResult
     let status = resp.status();
     let v: Value = resp.json().await.unwrap_or_default();
 
-    if !status.is_success() {
-        let err = v.get("error").and_then(Value::as_str).unwrap_or("");
+    let err_opt = v
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    if !status.is_success() || err_opt.is_some() {
+        let err = err_opt.unwrap_or("");
+        let mapped = classify_poll_error(err);
+        let detail = if mapped == "error" && !err.is_empty() {
+            Some(err.chars().take(120).collect())
+        } else {
+            None
+        };
         return Ok(TvPollResult {
-            status: match err {
-                "authorization_pending" => "pending",
-                "slow_down" => "slow_down",
-                "expired_token" => "expired",
-                "access_denied" => "denied",
-                _ => "error",
-            }
-            .to_owned(),
+            status: mapped.to_owned(),
             account: None,
+            error: detail,
         });
     }
 
@@ -335,6 +355,7 @@ pub async fn poll_login(store: &Store, device_code: &str) -> Result<TvPollResult
     Ok(TvPollResult {
         status: "approved".to_owned(),
         account,
+        error: None,
     })
 }
 
@@ -1428,5 +1449,22 @@ mod tests {
             channel_id_from_params(&encoded).as_deref(),
             Some("UC_x5XG1OV2P6uZZ5FSM9Ttw")
         );
+    }
+
+    #[test]
+    fn device_poll_uses_rfc8628_grant_and_classifies_errors() {
+        let body = build_device_poll_body("dev_code_123");
+        assert_eq!(body.get("device_code").and_then(Value::as_str), Some("dev_code_123"));
+        assert!(body.get("code").is_none());
+        assert_eq!(
+            body.get("grant_type").and_then(Value::as_str),
+            Some("urn:ietf:params:oauth:grant-type:device_code")
+        );
+        assert_eq!(classify_poll_error("authorization_pending"), "pending");
+        assert_eq!(classify_poll_error("slow_down"), "slow_down");
+        assert_eq!(classify_poll_error("expired_token"), "expired");
+        assert_eq!(classify_poll_error("access_denied"), "denied");
+        assert_eq!(classify_poll_error("unsupported_grant_type"), "error");
+        assert_eq!(classify_poll_error("invalid_client"), "error");
     }
 }
