@@ -1,6 +1,5 @@
 import { useMemo, useState, type RefObject } from "react";
 import {
-  BookmarkPlus,
   ChevronDown,
   Disc3,
   Heart,
@@ -18,7 +17,6 @@ import {
   SkipBack,
   SkipForward,
   SlidersHorizontal,
-  Sparkles,
   X,
 } from "lucide-react";
 import type { LyricsResult } from "../backend";
@@ -53,7 +51,6 @@ interface FullPlayerModalProps {
   shuffle: boolean;
   repeatMode: RepeatMode;
   autoRadio: boolean;
-  discoveryMode: boolean;
   analyser: AnalyserNode | null;
   reduced: boolean;
   auraTheme: AuraThemeId;
@@ -77,9 +74,6 @@ interface FullPlayerModalProps {
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
   onToggleAutoRadio: () => void;
-  onToggleDiscovery: () => void;
-  onSaveDiscovery: (track: QueueEntry) => void;
-  onDismissDiscovery: (index: number) => void;
   onChooseTrack: (track: Track) => void;
   onRemoveQueuedTrack: (id: string, index: number) => void;
   onSelectEqPreset: (preset: EqPresetId) => void;
@@ -198,7 +192,6 @@ export function FullPlayerModal(props: FullPlayerModalProps) {
     shuffle,
     repeatMode,
     autoRadio,
-    discoveryMode,
     analyser,
     reduced,
     auraTheme,
@@ -221,9 +214,6 @@ export function FullPlayerModal(props: FullPlayerModalProps) {
     onToggleShuffle,
     onCycleRepeat,
     onToggleAutoRadio,
-    onToggleDiscovery,
-    onSaveDiscovery,
-    onDismissDiscovery,
     onChooseTrack,
     onRemoveQueuedTrack,
     onSelectEqPreset,
@@ -308,15 +298,6 @@ export function FullPlayerModal(props: FullPlayerModalProps) {
       <div className="queue-mode-bar" role="group" aria-label="Chế độ hàng đợi">
         <button
           type="button"
-          className={`queue-mode-pill ${discoveryMode ? "is-active" : ""}`}
-          aria-pressed={discoveryMode}
-          onClick={onToggleDiscovery}
-        >
-          <Sparkles size={13} />
-          <span>Khám phá</span>
-        </button>
-        <button
-          type="button"
           className={`queue-mode-pill ${autoRadio ? "is-active" : ""}`}
           aria-pressed={autoRadio}
           onClick={onToggleAutoRadio}
@@ -325,63 +306,36 @@ export function FullPlayerModal(props: FullPlayerModalProps) {
           <span>Auto Radio</span>
         </button>
       </div>
-      {queue.map((t, i) => {
-        const isSuggested = Boolean(t.discovery?.suggested);
-        return (
-          <div
-            key={`${t.id}-${i}`}
-            className={`fp-queue-row ${t.id === current.id ? "is-current" : ""} ${isSuggested ? "is-suggested" : ""}`}
+      {queue.map((t, i) => (
+        <div
+          key={`${t.id}-${i}`}
+          className={`fp-queue-row ${t.id === current.id ? "is-current" : ""}`}
+        >
+          <button
+            type="button"
+            className="fp-queue-pick"
+            onClick={() => onChooseTrack(t)}
           >
+            <Artwork src={t.image} loading="lazy" />
+            <span>
+              <span className="queue-title-row">
+                <strong>{t.title}</strong>
+              </span>
+              <small>{t.artist}</small>
+            </span>
+          </button>
+          {t.id !== current.id && (
             <button
               type="button"
-              className="fp-queue-pick"
-              onClick={() => onChooseTrack(t)}
+              className="fp-queue-remove"
+              aria-label={`Xóa ${t.title} khỏi hàng đợi`}
+              onClick={() => onRemoveQueuedTrack(t.id, i)}
             >
-              <Artwork src={t.image} loading="lazy" />
-              <span>
-                <span className="queue-title-row">
-                  <strong>{t.title}</strong>
-                  {isSuggested && <em className="queue-discovery-badge">Gợi ý</em>}
-                </span>
-                <small>{t.artist}</small>
-              </span>
+              <X size={15} />
             </button>
-            {isSuggested ? (
-              <div className="queue-discovery-actions">
-                <button
-                  type="button"
-                  className="fp-queue-save"
-                  aria-label={`Lưu bài gợi ý ${t.title}`}
-                  title="Lưu vào thư viện"
-                  onClick={() => onSaveDiscovery(t)}
-                >
-                  <BookmarkPlus size={14} />
-                </button>
-                <button
-                  type="button"
-                  className="fp-queue-remove"
-                  aria-label={`Bỏ qua bài gợi ý ${t.title}`}
-                  title="Bỏ qua gợi ý"
-                  onClick={() => onDismissDiscovery(i)}
-                >
-                  <X size={15} />
-                </button>
-              </div>
-            ) : (
-              t.id !== current.id && (
-                <button
-                  type="button"
-                  className="fp-queue-remove"
-                  aria-label={`Xóa ${t.title} khỏi hàng đợi`}
-                  onClick={() => onRemoveQueuedTrack(t.id, i)}
-                >
-                  <X size={15} />
-                </button>
-              )
-            )}
-          </div>
-        );
-      })}
+          )}
+        </div>
+      ))}
       {!queue.length && (
         <p className="muted p-4 text-center">Chưa có bài hát trong hàng đợi.</p>
       )}

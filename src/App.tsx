@@ -17,7 +17,6 @@ import {
   ArrowRight,
   AudioLines,
   Bell,
-  BookmarkPlus,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -101,15 +100,11 @@ import {
   advanceNext,
   appendManualTrack,
   appendRadioTracks,
-  dismissDiscoveryAt,
   initQueue,
-  injectDiscoverySuggestions,
   jumpToTrack,
   peekNextTrack,
-  promoteSavedDiscovery,
   removeAt,
   stepPrevious,
-  stripUnplayedDiscovery,
   toggleShuffle as toggleQueueShuffle,
   type PlaybackQueueState,
   type QueueEntry,
@@ -179,49 +174,6 @@ import {
 } from "./data";
 
 const CROSSFADE_DURATION_SEC = 3;
-
-const DISCOVERY_DEMO_POOL: Track[] = [
-  {
-    id: "disc-demo-1",
-    title: "Giữa Đại Lộ Đông Tây",
-    artist: "Uyên Linh",
-    image: art.night,
-    duration: 245,
-    album: "Tuyển chọn Khám phá",
-    accent: "#a855f7",
-    mood: "Gợi ý hợp gu",
-  },
-  {
-    id: "disc-demo-2",
-    title: "Chuyện Đôi Ta",
-    artist: "Emcee L, Muộii",
-    image: art.sunset,
-    duration: 208,
-    album: "Tuyển chọn Khám phá",
-    accent: "#ff5ea8",
-    mood: "Gợi ý hợp gu",
-  },
-  {
-    id: "disc-demo-3",
-    title: "Đoạn Kết Mới",
-    artist: "Hoàng Dũng",
-    image: art.mountain,
-    duration: 262,
-    album: "Tuyển chọn Khám phá",
-    accent: "#3cc8ff",
-    mood: "Gợi ý hợp gu",
-  },
-  {
-    id: "disc-demo-4",
-    title: "Lần Cuối",
-    artist: "Ngọt",
-    image: art.forest,
-    duration: 229,
-    album: "Tuyển chọn Khám phá",
-    accent: "#22d39b",
-    mood: "Gợi ý hợp gu",
-  },
-];
 
 type Page =
   | "home"
@@ -429,14 +381,13 @@ export default function App() {
       shuffle: false,
       repeatMode,
       autoRadio: saved("dmusic-auto-radio", true),
-      discoveryMode: saved("dmusic-discovery-mode", false),
+      discoveryMode: false,
     });
   });
   const queue = queueState.playQueue;
   const shuffle = queueState.shuffle;
   const repeatMode = queueState.repeatMode;
   const autoRadio = queueState.autoRadio;
-  const discoveryMode = queueState.discoveryMode;
   const [crossfadeEnabled, setCrossfadeEnabled] = useState(() =>
     saved("dmusic-crossfade-enabled", false),
   );
@@ -538,7 +489,7 @@ export default function App() {
   const acceptDiscoverRecommendations = useCallback((rec: HomeRecommendations) => {
     if (historyRevision.current === homeRecResetKey) setHomeRec(rec);
   }, [homeRecResetKey]);
-  const [appVersion, setAppVersion] = useState("0.6.0");
+  const [appVersion, setAppVersion] = useState("0.6.1");
   const [ytMiniActive, setYtMiniActive] = useState(false);
   const [ytWatchOpen, setYtWatchOpen] = useState(false);
   const showRightPanel = rightOpen && (page !== "youtube" || Boolean(query.trim()));
@@ -625,7 +576,6 @@ export default function App() {
   const nativeSleepState = useRef<{ epoch: number; armed: boolean } | null>(null);
   const lastAndroidCycleEndId = useRef<string | null>(null);
   const lastPrevPressAt = useRef(0);
-  const discoveryFetchingRef = useRef<string | null>(null);
   const queueStateRef = useRef<PlaybackQueueState>(queueState);
   queueStateRef.current = queueState;
   const nativeActions = useRef({
@@ -915,20 +865,15 @@ export default function App() {
           typeof prefs?.autoRadio === "boolean"
             ? prefs.autoRadio
             : queueStateRef.current.autoRadio;
-        const resolvedDiscovery =
-          typeof prefs?.discoveryMode === "boolean"
-            ? prefs.discoveryMode
-            : queueStateRef.current.discoveryMode;
         if (
           resolvedRepeat !== queueStateRef.current.repeatMode ||
-          resolvedAutoRadio !== queueStateRef.current.autoRadio ||
-          resolvedDiscovery !== queueStateRef.current.discoveryMode
+          resolvedAutoRadio !== queueStateRef.current.autoRadio
         ) {
           commitQueueState({
             ...queueStateRef.current,
             repeatMode: resolvedRepeat,
             autoRadio: resolvedAutoRadio,
-            discoveryMode: resolvedDiscovery,
+            discoveryMode: false,
           });
         }
         if (typeof prefs?.crossfadeEnabled === "boolean") {
@@ -1066,7 +1011,7 @@ export default function App() {
           eqBands,
           repeatMode,
           autoRadio,
-          discoveryMode,
+          discoveryMode: false,
           crossfadeEnabled,
         })
         .catch((error) => showNotice(backendMessage(error)));
@@ -1084,7 +1029,6 @@ export default function App() {
     eqBands,
     repeatMode,
     autoRadio,
-    discoveryMode,
     crossfadeEnabled,
   ]);
 
@@ -1169,8 +1113,7 @@ export default function App() {
           shuffle: cur.shuffle,
           repeatMode: cur.repeatMode,
           autoRadio: cur.autoRadio,
-          discoveryMode: cur.discoveryMode,
-          dismissedDiscoveryIds: cur.dismissedDiscoveryIds,
+          discoveryMode: false,
         }),
       );
     }
@@ -1342,8 +1285,8 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("dmusic-repeat-mode", JSON.stringify(repeatMode));
     localStorage.setItem("dmusic-auto-radio", JSON.stringify(autoRadio));
-    localStorage.setItem("dmusic-discovery-mode", JSON.stringify(discoveryMode));
-  }, [repeatMode, autoRadio, discoveryMode]);
+    localStorage.removeItem("dmusic-discovery-mode");
+  }, [repeatMode, autoRadio]);
   useEffect(() => {
     localStorage.setItem("dmusic-crossfade-enabled", JSON.stringify(crossfadeEnabled));
     if (!crossfadeEnabled && crossfadingRef.current) cancelCrossfade();
@@ -1709,8 +1652,7 @@ export default function App() {
                 shuffle: cur.shuffle,
                 repeatMode: cur.repeatMode,
                 autoRadio: cur.autoRadio,
-                discoveryMode: cur.discoveryMode,
-                dismissedDiscoveryIds: cur.dismissedDiscoveryIds,
+                discoveryMode: false,
               }),
               additions,
             )
@@ -1731,67 +1673,10 @@ export default function App() {
       });
   }
 
-  async function scheduleDiscoveryInjection(seedTrack: Track, snapshot = queueStateRef.current) {
-    if (!snapshot.discoveryMode || snapshot.baseQueue.length < 4) return;
-    const activeSeed = snapshot.baseQueue.find((track) => track.id === seedTrack.id);
-    const seed = (activeSeed && resolvedTrack(activeSeed) ? activeSeed : undefined)
-      ?? snapshot.baseQueue.find(resolvedTrack)
-      ?? activeSeed
-      ?? snapshot.baseQueue[0];
-    const key = `${seed.id}:${snapshot.baseQueue.length}`;
-    if (discoveryFetchingRef.current === key) return;
-    discoveryFetchingRef.current = key;
-    const requestGeneration = pendingPlayback.current;
-    try {
-      let candidates: Track[] = [];
-      if (native && resolvedTrack(seed)) {
-        candidates = (
-          await backend.radio(seed.id, {
-            title: seed.title,
-            artist: seed.artist,
-            excludeIds: [
-              ...snapshot.playQueue.map((x) => x.id),
-              ...history,
-              ...snapshot.dismissedDiscoveryIds,
-            ],
-          })
-        ).map(decorate);
-      } else if (native) {
-        candidates = [
-          ...(homeRec?.discover ?? []),
-          ...(homeRec?.newReleases ?? []),
-          ...allTracks,
-        ].map(decorate);
-      } else {
-        candidates = [...tracks, ...DISCOVERY_DEMO_POOL];
-      }
-      const latest = queueStateRef.current;
-      if (
-        !latest.discoveryMode ||
-        requestGeneration !== pendingPlayback.current ||
-        playbackSourceRef.current === "youtube" ||
-        !latest.baseQueue.some((t) => t.id === seed.id)
-      ) {
-        return;
-      }
-      const injected = injectDiscoverySuggestions(latest, candidates, history, 4);
-      if (injected !== latest) {
-        commitQueueState(injected, true);
-      }
-    } catch {
-      // Ignore transient discovery errors without disrupting active playback
-    } finally {
-      if (discoveryFetchingRef.current === key) discoveryFetchingRef.current = null;
-    }
-  }
-
   function toggleShuffleMode() {
     const prevShuffle = queueStateRef.current.shuffle;
     const nextQ = toggleQueueShuffle(queueStateRef.current);
     commitQueueState(nextQ, true);
-    if (nextQ.discoveryMode && nextQ.baseQueue.length >= 4) {
-      void scheduleDiscoveryInjection(current, nextQ);
-    }
     showNotice(!prevShuffle ? "Đã bật phát ngẫu nhiên." : "Đã tắt phát ngẫu nhiên.");
   }
 
@@ -1813,50 +1698,6 @@ export default function App() {
     if (!next) autoRadioGenRef.current++;
     commitQueueState({ ...queueStateRef.current, autoRadio: next }, false);
     showNotice(next ? "Đã bật Auto Radio cuối danh sách." : "Đã tắt Auto Radio.");
-  }
-
-  function toggleDiscoveryMode(forced?: boolean) {
-    const next = forced ?? !queueStateRef.current.discoveryMode;
-    if (next === queueStateRef.current.discoveryMode) return;
-    if (!next) {
-      const stripped = stripUnplayedDiscovery({
-        ...queueStateRef.current,
-        discoveryMode: false,
-      });
-      commitQueueState(stripped, true);
-      showNotice("Đã tắt Khám phá và gỡ gợi ý chưa phát.");
-      return;
-    }
-    const enabledState: PlaybackQueueState = {
-      ...queueStateRef.current,
-      discoveryMode: true,
-    };
-    commitQueueState(enabledState, false);
-    void scheduleDiscoveryInjection(current, enabledState);
-    showNotice("Đã bật Khám phá: xen 1 bài hợp gu sau mỗi 4 bài.");
-  }
-
-  function saveDiscoveryTrack(track: QueueEntry) {
-    if (selectedPlaylist && activePlaylist) {
-      addToPlaylist(activePlaylist.id, track);
-    } else if (!favorites.includes(track.id)) {
-      toggleFavorite(track.id);
-    }
-    const promoted = promoteSavedDiscovery(queueStateRef.current, track.id);
-    commitQueueState(promoted, true);
-    showNotice(`Đã lưu "${track.title}".`);
-  }
-
-  function dismissDiscoveryTrack(index: number) {
-    const cur = queueStateRef.current;
-    const target = cur.playQueue[index];
-    if (!target) return;
-    const nextQ = dismissDiscoveryAt(cur, index);
-    commitQueueState(nextQ, true);
-    if (target.id === current.id && nextQ.playQueue.length > 0 && nextQ.currentIndex >= 0) {
-      choose(nextQ.playQueue[nextQ.currentIndex]);
-    }
-    showNotice(`Đã bỏ qua "${target.title}".`);
   }
 
   const refreshHomeRecommendations = useCallback((): Promise<void> => {
@@ -2349,8 +2190,7 @@ export default function App() {
         shuffle: cur.shuffle,
         repeatMode: cur.repeatMode,
         autoRadio: cur.autoRadio,
-        discoveryMode: cur.discoveryMode,
-        dismissedDiscoveryIds: cur.dismissedDiscoveryIds,
+        discoveryMode: false,
       });
       commitQueueState(nextQueueState, false);
       populateRelatedRadio(track, [track.id], true);
@@ -2360,13 +2200,9 @@ export default function App() {
         shuffle: cur.shuffle,
         repeatMode: cur.repeatMode,
         autoRadio: cur.autoRadio,
-        discoveryMode: cur.discoveryMode,
-        dismissedDiscoveryIds: cur.dismissedDiscoveryIds,
+        discoveryMode: false,
       });
       commitQueueState(nextQueueState, false);
-      if (nextQueueState.discoveryMode && nextQueueState.baseQueue.length >= 4) {
-        void scheduleDiscoveryInjection(track, nextQueueState);
-      }
     } else if (!options?.preserveQueueOrder) {
       const idxInPlay = cur.playQueue.findIndex((t) => t.id === track.id);
       if (idxInPlay >= 0) {
@@ -2376,8 +2212,7 @@ export default function App() {
           shuffle: cur.shuffle,
           repeatMode: cur.repeatMode,
           autoRadio: cur.autoRadio,
-          discoveryMode: cur.discoveryMode,
-          dismissedDiscoveryIds: cur.dismissedDiscoveryIds,
+          discoveryMode: false,
         });
       }
       commitQueueState(nextQueueState, false);
@@ -3920,22 +3755,6 @@ export default function App() {
 
           <div className="settings-group">
             <h2>Phát nhạc & Âm thanh</h2>
-            <div className="setting-row">
-              <span>
-                <strong>Chế độ Khám phá</strong>
-                <small>
-                  Xen 1 bài hợp gu có nhãn Gợi ý sau mỗi 4 bài gốc trong hàng đợi (tắt đi sẽ gỡ gợi ý chưa phát).
-                </small>
-              </span>
-              <GlassSwitch
-                label="Chế độ Khám phá"
-                checked={discoveryMode}
-                onChange={(v) => toggleDiscoveryMode(v)}
-                color={activeTheme.accent}
-                size="md"
-                theme="dark"
-              />
-            </div>
             <div className="setting-row">
               <span>
                 <strong>Auto Radio cuối danh sách</strong>
@@ -5487,16 +5306,6 @@ export default function App() {
                   <div className="queue-mode-bar" role="group" aria-label="Chế độ hàng đợi">
                     <button
                       type="button"
-                      className={`queue-mode-pill ${discoveryMode ? "is-active" : ""}`}
-                      aria-pressed={discoveryMode}
-                      title="Xen 1 bài hợp gu sau mỗi 4 bài gốc"
-                      onClick={() => toggleDiscoveryMode()}
-                    >
-                      <Sparkles size={13} />
-                      <span>Khám phá</span>
-                    </button>
-                    <button
-                      type="button"
                       className={`queue-mode-pill ${autoRadio ? "is-active" : ""}`}
                       aria-pressed={autoRadio}
                       title="Tự nối Radio khi hết vòng danh sách"
@@ -5506,55 +5315,34 @@ export default function App() {
                       <span>Auto Radio</span>
                     </button>
                   </div>
-                  {queue.map((t, i) => {
-                    const isSuggested = Boolean(t.discovery?.suggested);
-                    return (
-                      <div
-                        className={`queue-item ${t.id === current.id ? "queue-current" : ""} ${isSuggested ? "is-suggested" : ""}`}
-                        key={`${t.id}-${i}`}
+                  {queue.map((t, i) => (
+                    <div
+                      className={`queue-item ${t.id === current.id ? "queue-current" : ""}`}
+                      key={`${t.id}-${i}`}
+                    >
+                      <button
+                        type="button"
+                        className="next-track"
+                        onClick={() => choose(t)}
                       >
-                        <button
-                          type="button"
-                          className="next-track"
-                          onClick={() => choose(t)}
-                        >
-                          <Artwork src={t.image} loading="lazy" />
-                          <span>
-                            <span className="queue-title-row">
-                              <strong>{t.title}</strong>
-                              {isSuggested && <em className="queue-discovery-badge">Gợi ý</em>}
-                            </span>
-                            <small>{t.artist}</small>
+                        <Artwork src={t.image} loading="lazy" />
+                        <span>
+                          <span className="queue-title-row">
+                            <strong>{t.title}</strong>
                           </span>
-                        </button>
-                        {isSuggested ? (
-                          <div className="queue-discovery-actions">
-                            <IconButton
-                              label={`Lưu bài gợi ý ${t.title}`}
-                              onClick={() => saveDiscoveryTrack(t)}
-                            >
-                              <BookmarkPlus size={14} />
-                            </IconButton>
-                            <IconButton
-                              label={`Bỏ qua bài gợi ý ${t.title}`}
-                              onClick={() => dismissDiscoveryTrack(i)}
-                            >
-                              <X size={15} />
-                            </IconButton>
-                          </div>
-                        ) : (
-                          <IconButton
-                            label={`Xóa ${t.title} khỏi hàng đợi`}
-                            onClick={() =>
-                              commitQueueState(removeAt(queueStateRef.current, i), true)
-                            }
-                          >
-                            <X size={15} />
-                          </IconButton>
-                        )}
-                      </div>
-                    );
-                  })}
+                          <small>{t.artist}</small>
+                        </span>
+                      </button>
+                      <IconButton
+                        label={`Xóa ${t.title} khỏi hàng đợi`}
+                        onClick={() =>
+                          commitQueueState(removeAt(queueStateRef.current, i), true)
+                        }
+                      >
+                        <X size={15} />
+                      </IconButton>
+                    </div>
+                  ))}
                   {!queue.length && (
                     <p className="muted">Chưa có bài hát trong hàng đợi.</p>
                   )}
@@ -5902,7 +5690,6 @@ export default function App() {
             shuffle={shuffle}
             repeatMode={repeatMode}
             autoRadio={autoRadio}
-            discoveryMode={discoveryMode}
             analyser={analyser}
             reduced={reduced}
             auraTheme={auraTheme}
@@ -5938,9 +5725,6 @@ export default function App() {
             onToggleShuffle={toggleShuffleMode}
             onCycleRepeat={cycleRepeatMode}
             onToggleAutoRadio={toggleAutoRadioMode}
-            onToggleDiscovery={() => toggleDiscoveryMode()}
-            onSaveDiscovery={saveDiscoveryTrack}
-            onDismissDiscovery={dismissDiscoveryTrack}
             onChooseTrack={(t) => choose(t)}
             onRemoveQueuedTrack={(id, index) =>
               nativeActions.current.removeQueuedTrack(id, index)

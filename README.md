@@ -17,11 +17,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ducnguyen141224/DMusic/releases/download/v0.5.5/DMusic_0.5.5_x64-setup.exe"><img src="docs/assets/badges/download-windows.svg" alt="Tải DMusic 0.5.5 cho Windows x64"></a>
-  <a href="https://github.com/Ducnguyen141224/DMusic/releases/download/v0.5.5/DMusic_0.5.5_universal.apk"><img src="docs/assets/badges/download-android.svg" alt="Tải APK DMusic 0.5.5 cho Android"></a>
+  <a href="https://github.com/Ducnguyen141224/DMusic/releases/download/v0.6.1/DMusic_0.6.1_x64-setup.exe"><img src="docs/assets/badges/download-windows.svg" alt="Tải DMusic 0.6.1 cho Windows x64"></a>
+  <a href="https://github.com/Ducnguyen141224/DMusic/releases/download/v0.6.1/DMusic_0.6.1_universal.apk"><img src="docs/assets/badges/download-android.svg" alt="Tải APK DMusic 0.6.1 cho Android"></a>
 </p>
 
-<p align="center">Windows x64 · Android 7.0 trở lên · APK universal ARM64 / x86_64</p>
+<p align="center">Windows x64 · Android 7.0 trở lên · APK split ARM64 / x86_64 &amp; universal</p>
 
 <p align="center">
   <a href="https://github.com/Ducnguyen141224/DMusic/releases/latest">Trang phát hành</a> ·
@@ -49,17 +49,17 @@
 
 | | Bạn có thể làm gì? |
 | --- | --- |
-| **Nghe nhạc trong DMusic** | Mở tệp âm thanh trên thiết bị; tìm và phát nguồn trực tuyến được hỗ trợ từ Audius, YouTube Music. DMusic không chèn quảng cáo của ứng dụng. |
-| **Trang chủ dành cho bạn** | Chọn nhanh bài hát, bật Mix, nghe lại gần đây và khám phá đề xuất theo lịch sử nghe. Radio bổ sung các bài liên quan vào hàng đợi. |
-| **YouTube & livestream** | Tìm video, xem trong app, chọn chất lượng, phụ đề khi có, xem toàn màn hình; tua trong phạm vi livestream cho phép và quay về thời điểm trực tiếp. |
+| **Nghe nhạc trong DMusic** | Mở tệp âm thanh trên thiết bị; tìm và phát nguồn trực tuyến được hỗ trợ từ YouTube Music, Audius và SoundCloud (hỗ trợ dán link bài hát/playlist). DMusic không chèn quảng cáo của ứng dụng. |
+| **Trang chủ & Khám phá** | Chọn nhanh bài hát, Mix động từ lịch sử/cache SQLite, Album/Playlist thịnh hành và Radio liên quan (Auto Radio cuối danh sách). |
+| **YouTube & livestream** | Đăng nhập Google hoặc kết nối YouTube TV (device code) để xem feed cá nhân, kênh đăng ký, tab Nhạc, bình luận, storyboard, Live Chat, Return YouTube Dislike, DeArrow và SponsorBlock (11 danh mục). Bản desktop có ô tìm kiếm ngay cạnh nút **Quay lại** trên màn xem video; bản Android phát inline qua Media3 giữ chạy nền. |
 | **Thư viện cá nhân** | Lưu yêu thích, tạo và sắp xếp playlist, quản lý hàng đợi, phát ngẫu nhiên hoặc lặp lại. Dữ liệu thư viện được lưu bằng SQLite trên từng thiết bị. |
 | **Widget Windows & Android** | Ghim widget ra desktop hoặc màn hình chính, xem bài đang chọn, phát/tạm dừng, chuyển bài và chọn nhanh bài hát. Trang Widget Studio cho phép xem trước và tùy chỉnh giao diện. |
 | **Âm thanh & hẹn giờ** | Điều chỉnh bass, mid, treble bằng EQ và preset; hẹn giờ dừng nhạc. Android dùng Media3 cho phát nhạc native, thông báo điều khiển và phát nền với nguồn hỗ trợ. |
 | **Lời bài hát & giao diện** | Hiển thị lời bài hát khi tìm được nguồn; đổi màu không gian nghe nhạc, hiệu ứng kính và chế độ giảm hiệu ứng. |
-| **Google & sao lưu** | Đăng nhập Google để nhập kênh đăng ký YouTube. Xuất/nhập thư viện JSON để chuyển dữ liệu; các tệp nhạc cục bộ được chuyển riêng. |
+| **Google & sao lưu** | Đăng nhập Google / kết nối YouTube TV để đồng bộ kênh đăng ký và feed. Xuất/nhập thư viện JSON nguyên tử (tối đa 16 MiB, không chứa token hay đường dẫn nhạc cục bộ). |
 | **Cập nhật trong ứng dụng** | Kiểm tra phiên bản từ GitHub Releases; tải APK trên Android hoặc cập nhật và khởi động lại trên Windows. |
 
-**Điều hướng Android trong mã nguồn mới:** vuốt Back từ mép trái hoặc phải để đóng menu, màn hình phát hoặc quay lại trang trước. Ở Trang chủ, Back giữ ứng dụng mở. Thay đổi này chưa được đóng gói vào APK 0.4.8 đang phát hành.
+**Điều hướng Android:** vuốt Back từ mép trái hoặc phải để đóng menu, màn hình phát hoặc quay lại trang trước. Ở Trang chủ, Back giữ ứng dụng mở. Từ bản `0.6.1`, Android phát hành đồng thời APK split (`arm64-v8a`, `x86_64`) cho bộ cập nhật mới và APK `universal` cho các thiết bị/bộ cập nhật cũ.
 
 Nội dung trực tuyến phụ thuộc nhà cung cấp, kết nối mạng, vùng và yêu cầu đăng nhập. Không phải mọi bài hát hoặc video đều có nguồn phát khả dụng. Thư viện lưu cục bộ không đồng nghĩa với việc tự tải nhạc/video để nghe offline.
 
@@ -78,21 +78,21 @@ Nội dung trực tuyến phụ thuộc nhà cung cấp, kết nối mạng, vù
   <tr>
     <td width="33%" align="center"><img src="docs/assets/icons/speed.svg" width="36" height="36" alt="Tốc độ"><br><strong>Xử lý native</strong><br><sub>Lõi Rust biên dịch thành mã máy. Tác vụ mạng chạy bất đồng bộ; cache tái sử dụng kết quả thay vì tải lại mỗi lần.</sub></td>
     <td width="33%" align="center"><img src="docs/assets/icons/memory.svg" width="36" height="36" alt="Bộ nhớ"><br><strong>Chủ động bộ nhớ</strong><br><sub>Ownership quản lý vòng đời dữ liệu trong mã Rust, giải phóng khi hết phạm vi sử dụng và hỗ trợ ngăn lỗi truy cập bộ nhớ ngay khi biên dịch.</sub></td>
-    <td width="33%" align="center"><img src="docs/assets/icons/package.svg" width="36" height="36" alt="Dung lượng"><br><strong>Bộ cài Windows ~9,4 MB</strong><br><sub>Tauri dùng WebView của hệ điều hành. Bản Windows x64 0.4.8 có bộ cài nhỏ gọn; APK universal Android ~78,4 MB gồm ARM64 và x86_64.</sub></td>
+    <td width="33%" align="center"><img src="docs/assets/icons/package.svg" width="36" height="36" alt="Dung lượng"><br><strong>Bộ cài Windows ~9,9 MB</strong><br><sub>Tauri dùng WebView của hệ điều hành. Bản Windows x64 0.6.1 khoảng 9,9 MB; APK Android split ~42,1 MB mỗi kiến trúc (universal ~78,9 MB gồm ARM64 và x86_64).</sub></td>
   </tr>
 </table>
 
 Rust đảm nhiệm xử lý dữ liệu, cache và thư viện SQLite; React hiển thị giao diện, Android dùng thêm Kotlin và Media3 để phát nhạc native. Tìm hiểu [kiến trúc Tauri](https://v2.tauri.app/concept/architecture/), [ownership của Rust](https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html) hoặc xem [phần cache trong DMusic](src-tauri/src/catalog.rs).
 
-<sub>Dung lượng tính theo bộ cài phát hành 0.4.8 (MB thập phân), không phải lượng RAM sử dụng. RAM và tốc độ thực tế còn phụ thuộc WebView, hiệu ứng kính, nội dung phát và thiết bị; dự án chưa công bố benchmark so sánh RAM/CPU.</sub>
+<sub>Dung lượng tính theo bộ cài phát hành 0.6.1 (MB thập phân), không phải lượng RAM sử dụng. RAM và tốc độ thực tế còn phụ thuộc WebView, hiệu ứng kính, nội dung phát và thiết bị; dự án chưa công bố benchmark so sánh RAM/CPU.</sub>
 
 ## Khởi động nhanh
 
 ### Cài ứng dụng
 
 1. Mở [DMusic Releases](https://github.com/Ducnguyen141224/DMusic/releases/latest).
-2. **Windows:** tải `DMusic_0.5.5_x64-setup.exe`, chạy bộ cài rồi mở DMusic.
-3. **Android:** tải `DMusic_0.5.5_universal.apk`, mở trên điện thoại và xác nhận cài đặt. Hệ thống có thể yêu cầu cho phép ứng dụng đang mở APK cài từ nguồn này.
+2. **Windows:** tải `DMusic_0.6.1_x64-setup.exe`, chạy bộ cài rồi mở DMusic.
+3. **Android:** tải `DMusic_0.6.1_universal.apk` (hoặc bản split `arm64-v8a` / `x86_64` phù hợp thiết bị), mở trên điện thoại và xác nhận cài đặt. Hệ thống có thể yêu cầu cho phép ứng dụng đang mở APK cài từ nguồn này.
 
 Từ **0.4.8**, nguồn tự cập nhật nằm ngay trong repo này. Nếu đang dùng bản cũ còn trỏ tới kho `dmusic-releases` đã không còn truy cập được, hãy cài bản mới từ trang Releases một lần. Bộ cài tiếp tục dùng khóa ký hiện có; không cần gỡ ứng dụng để cập nhật.
 

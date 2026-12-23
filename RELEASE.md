@@ -1,17 +1,25 @@
-# DMusic 0.4.8 — cài đặt và phát hành
+# DMusic 0.6.1 — cài đặt và phát hành
 
-Tải EXE Windows hoặc APK Android tại [DMusic Releases](https://github.com/Ducnguyen141224/DMusic/releases/latest). Bản 0.4.8 chuyển nguồn cập nhật về chính repo DMusic; không đổi giao diện và các sửa lỗi phát nhạc/widget của 0.4.7.
+Tải EXE Windows hoặc APK Android tại [DMusic Releases](https://github.com/Ducnguyen141224/DMusic/releases/latest). Bản **0.6.1** tổng hợp các nâng cấp YouTube TV / InnerTube, phát video YouTube inline trên Android qua Media3, tích hợp sửa lỗi SoundCloud/Khám phá, sửa lỗi mất ảnh bìa `429`, thêm ô tìm kiếm YouTube trên màn xem desktop và vá toàn bộ lỗi hồi quy sau PR #10–#14.
 
-## Thay đổi hiện tại
+## Thay đổi nổi bật trong 0.6.1
+
+- **Ảnh bìa & màn xem YouTube desktop:** bổ sung `referrerPolicy="no-referrer"` (chống `HTTP 429` từ `yt3.googleusercontent.com`) và tự retry ngầm tối đa 2 lần trong `Artwork.tsx`; đồng bộ `no-referrer` cho Liquid Glass `dom-snapshot.ts` và các thẻ `<img>` còn thiếu. Rút gọn nút quay lại màn xem desktop thành `← Quay lại` (giữ lại khi thu hẹp cửa sổ `<= 760px`) và đặt ô tìm kiếm YouTube ngay kế bên trên desktop (giữ nguyên mobile).
+- **YouTube TV, InnerTube & stream:** tích hợp feed YouTube TV thật, tab Nhạc, gợi ý tìm kiếm, bình luận, storyboard, DeArrow, Return YouTube Dislike, SponsorBlock 11 danh mục (đồng bộ cả Android), fallback stream `yt-dlp`/TV+JSC, sửa race khi đổi video/tài khoản, đóng `channelPage` khi tìm kiếm từ Watch và ngăn `subscriptions` xóa kết quả tìm kiếm khi bấm đăng ký/hủy đăng ký.
+- **Android inline Media3 & hẹn giờ:** dùng chung `PlaybackService` cho video/nhạc/widget, khóa `sleepEpoch` cho `startVideo`/`video_control` (`play`/`live_edge`), khôi phục `.catch(() => null)` khi đọc `backend.player("state")` trong `launchNativeVideo`, gỡ field thừa ở `installApk` và đặt lại tốc độ phát `1.0x` khi quay về nhạc.
+- **Hàng đợi & chuyển bài:** gỡ bỏ **Chế độ Khám phá** khỏi phần chuyển bài, hàng đợi (`FullPlayerModal` + thanh bên phải) và Cài đặt (ép `discoveryMode: false` để ghi đè cấu hình cũ), tránh tự xen các bài gợi ý lạc gu khi đang nghe playlist; giữ nguyên **Auto Radio cuối danh sách** và tab duyệt **Khám phá**.
+- **Sao lưu, lịch sử & crossfade:** ghi sao lưu JSON nguyên tử (`fsync` + `rename`) tối đa **16 MiB**, lọc metadata chỉ-lịch-sử khi xuất, siết giới hạn `subscriptions.len() <= 2000` / `handle` / `avatar.len() <= 2048`, dùng `GLOB 'home_rec:*'` khi xóa lịch sử, ngăn `DiscoverView` gọi `loadHomeRec(false)` ghi đè `loadHomeRec(true)` và bảo vệ `desktopPlayIntent` trong `swapToPreloadedDeck`.
+- **Phát hành & kiểm tra APK:** kiểm tra chính xác `libdmusic_core.so` theo từng ABI (chặn file 0 byte/trùng/thiếu/lẫn ABI), so khớp chính xác URL release bằng `-cne` (chặn `../`/thư mục con/`?query`), và kiểm tra `Get-Command gh` trước khi tạo release mới (create-only, không ghi đè bản đã phát hành).
+
+## Nguồn cập nhật tự động
 
 - Nguồn cập nhật Windows: `https://github.com/Ducnguyen141224/DMusic/releases/latest/download/latest.json`.
 - Nguồn cập nhật Android: `https://github.com/Ducnguyen141224/DMusic/releases/latest/download/android-latest.json`.
-- Script build tạo manifest với đường tải trong repo DMusic; script phát hành mặc định cũng dùng repo này.
+- Android xuất đồng thời APK split (`arm64-v8a`, `x86_64`) cho trường `artifacts` và APK `universal` cho trường `url`/`sha256` tương thích ngược với bản cũ.
+- Script build tạo manifest với đường tải trong repo DMusic; script phát hành mặc định cũng dùng repo này (chỉ tạo release mới, không sửa release cũ).
 - Giữ khóa ký Android và khóa ký updater hiện có để cập nhật đè lên ứng dụng đã cài.
 
 Các bản cũ còn trỏ tới kho `dmusic-releases` hiện không truy cập được sẽ không tự tìm thấy bản mới. Cài APK/EXE mới từ Releases một lần, không cần gỡ ứng dụng. Những lần sau dùng **Cài đặt → Kiểm tra cập nhật**; Android vẫn yêu cầu xác nhận cài APK.
-
-Bản 0.4.7 trước đó đã thu gọn trang chủ mobile, sửa thẻ Điều khiển nhanh bị cắt, xử lý lệnh chọn bài liên tiếp trên widget Android, đồng bộ widget Windows và ưu tiên H.264/AAC-LC cho livestream Android. Đã kiểm tra widget trên Windows cài thực tế, thao tác widget trên máy ảo Android 17/16 KB và livestream 480p; chưa xác nhận trên điện thoại thật.
 
 ## Cài đặt và sử dụng
 
@@ -59,13 +67,13 @@ Các file này đã được thêm vào `.gitignore`. Không đưa refresh/acces
 
 ## Kiểm tra và giới hạn
 
-`test-results` lưu log kiểm tra. Bản mã nguồn 0.4.8 đã qua 26 kiểm thử Rust và build Windows/Android. Các lượt kiểm tra giao diện và bản cài trước đó đã kiểm tra widget Windows, đóng xuống khay và bố cục mobile. Bài kiểm tra release trên máy ảo Android 17/API 37 dùng trang nhớ 16 KB đã kiểm tra chọn/nhập tệp WAV, phát/tua/chuyển bài, phát nền, đăng ký widget và phát/tạm dừng từ receiver widget, cùng hẹn giờ native. Bài này không đăng nhập tài khoản Google thật và không kiểm chứng thao tác xác nhận ghim trên launcher điện thoại thật.
+`test-results` lưu log kiểm tra. Bản mã nguồn **0.6.1** (sau PR #14) đã qua `npm run build` (`tsc -b && vite build`), `cargo test --lib` (**91 passed, 0 failed, 1 ignored**), `scripts/test-apk-release.ps1` (**16/16 offline packaging checks**), toàn bộ bài unit JS (37/37 + `test-artwork-retry.mjs`), và toàn bộ **13/13** bài Playwright E2E (`test-home-history-epoch`, `test-back-navigation`, `test-backup-regressions`, `test-android-sleep-surface-widget`, `test-youtube-account-search`, `test-youtube-tv-upgrades`, `test-youtube-watch-refresh-ui`, `test-review-regressions`, `test-youtube-session`, `test-soundcloud-regressions`, `test-discover`, `test-widget-studio`, `test-ui`).
 
 Script `test-native-features.mjs` cần bản debug dùng thư mục dữ liệu thử riêng, một tệp WAV đã đăng ký với tên `DMusic native test 2`, và CDP nội bộ; không dùng trên thư viện thật. Không bật cổng debug khi phân phối. `./scripts/test-android.ps1` chạy bài tích hợp trên máy ảo riêng sau khi đã build APK; không chạy bài này trên thiết bị cá nhân.
 
 Nguồn nhạc và video trực tuyến phụ thuộc nhà cung cấp. Một số nội dung có thể không phát được do vùng, yêu cầu tài khoản hoặc thay đổi phía dịch vụ. Feed kênh hiện lấy tối đa 90 video từ 120 kênh trong mỗi lần tải. Widget Windows là cửa sổ luôn nổi và cần DMusic đang chạy; chưa tích hợp bảng Widgets của Windows hay gắn phía sau icon desktop.
 
-Trong nhánh sửa Android chưa phát hành, video ở tab YouTube dùng chung Media3 `PlaybackService` với widget và thông báo điều khiển. `NativeVideoActivity` chỉ giữ bề mặt hình ảnh; Back, khóa màn hình hoặc xóa tác vụ khỏi danh sách gần đây không giải phóng bộ phát đang chạy. Vòng lặp Tauri được giữ lại và xử lý `ActivityRequested` để mở lại giao diện mà không mất phiên phát. Trình phát YouTube chính thức dự phòng trong WebView vẫn dừng khi rời màn hình đó; hỗ trợ phát nền cần nguồn có thể phát bằng Media3.
+Trên Android, video ở tab YouTube dùng chung Media3 `PlaybackService` với widget và thông báo điều khiển. `MainActivity` giữ bề mặt hình ảnh inline; Back, khóa màn hình hoặc rời màn hình không giải phóng bộ phát đang chạy. Trình phát YouTube chính thức dự phòng trong WebView vẫn dừng khi rời màn hình đó; hỗ trợ phát nền cần nguồn có thể phát bằng Media3.
 
 Kiểm thử bổ sung: `node scripts/test-youtube-session.mjs` kiểm tra desktop và hợp đồng điều khiển Android; `YouTubeBackgroundIntegrationTest` kiểm tra video mạng thật, widget RemoteViews, Home, khóa màn hình, xóa tác vụ và mở lại trên AVD Pixel 7. Có thể truyền instrumentation argument `videoId` để chọn video kiểm tra. Các bài này chỉ chạy trên máy ảo dành cho thử nghiệm, không dùng thiết bị cá nhân.
 

@@ -35,12 +35,34 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
 npm run build
 ```
 
-Giữ dev server ở cổng 1420 khi chạy các bài kiểm tra giao diện:
+Giữ dev server hoặc bản preview (`npm run preview -- --port 1420 --strictPort`, hoặc truyền `DMUSIC_BASE_URL`) khi chạy các bài kiểm tra giao diện:
 
 ```powershell
 npm run test:ui
 node scripts/test-home-mobile.mjs
 node scripts/test-back-navigation.mjs
+node scripts/test-backup-regressions.mjs
+node scripts/test-home-history-epoch.mjs
+node scripts/test-android-sleep-surface-widget.mjs
+node scripts/test-youtube-account-search.mjs
+node scripts/test-youtube-tv-upgrades.mjs
+node scripts/test-youtube-watch-refresh-ui.mjs
+node scripts/test-youtube-session.mjs
+node scripts/test-review-regressions.mjs
+node scripts/test-soundcloud-regressions.mjs
+node scripts/test-discover.mjs
+node scripts/test-widget-studio.mjs
+```
+
+Các bài unit/offline không cần dev server:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/test-apk-release.ps1
+node scripts/test-youtube-tv-ui-races.mjs
+node scripts/test-android-playback-lifecycle.mjs
+node scripts/test-youtube-watch-requests.mjs
+node scripts/test-desktop-crossfade-ownership.mjs
+node scripts/test-artwork-retry.mjs
 ```
 
 `test-home-mobile.mjs` kiểm tra khung chào và độ rộng thẻ Điều khiển nhanh ở 320, 360, 393 và 430 px. Kiểm tra native, khả năng kéo/chạm và chất lượng giải mã vẫn cần ứng dụng thật hoặc máy ảo.

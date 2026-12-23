@@ -278,15 +278,8 @@ try {
     .click();
   await expect(page.locator(".queue-item")).toHaveCount(5);
 
-  const discoveryPill = page.locator(".queue-mode-bar").getByRole("button", { name: "Khám phá" });
-  await discoveryPill.click();
-  await expect(discoveryPill).toHaveAttribute("aria-pressed", "true");
-  await expect(page.locator(".queue-discovery-badge").first()).toBeVisible();
-  await expect(page.getByRole("button", { name: /^Lưu bài gợi ý / }).first()).toBeVisible();
-  await expect(page.getByRole("button", { name: /^Bỏ qua bài gợi ý / }).first()).toBeVisible();
-  await page.screenshot({ path: ".impeccable/review/queue-discovery.png", animations: "disabled" });
-  await discoveryPill.click();
-  await expect(discoveryPill).toHaveAttribute("aria-pressed", "false");
+  await expect(page.locator(".queue-mode-bar").getByRole("button", { name: "Khám phá" })).toHaveCount(0);
+  await expect(page.locator(".queue-mode-bar").getByRole("button", { name: "Auto Radio" })).toBeVisible();
   await expect(page.locator(".queue-discovery-badge")).toHaveCount(0);
 
   // Select a track currently present in queue, then verify Repeat cycles off -> all -> one -> off and Repeat One never blocks manual Next
