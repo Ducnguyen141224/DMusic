@@ -740,7 +740,12 @@ impl Store {
     }
 
     pub fn clear_history(&self) -> Result<()> {
-        self.db()?.execute("DELETE FROM history", [])?;
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM history", [])?;
+        tx.execute("DELETE FROM play_events", [])?;
+        tx.execute("DELETE FROM search_cache WHERE key LIKE 'home_rec:%'", [])?;
+        tx.commit()?;
         Ok(())
     }
 

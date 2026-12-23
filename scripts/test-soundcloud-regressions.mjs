@@ -181,6 +181,8 @@ try {
     assert.ok(!activeSrc.includes("sc-hls"), "Stale SoundCloud HLS attach must NOT overwrite newer track");
     assert.deepEqual(errors, []);
     console.log("PASS Bug 2: slow hls.js import cannot overwrite newly selected track");
+    await page.close();
+  }
 
   // Bug 5 (c70017e): refreshing / opening a SoundCloud playlist then pressing Back must NOT reopen it on late response
   {
@@ -221,27 +223,20 @@ try {
     await page.goto(base, { waitUntil: "domcontentloaded" });
     await page.locator(".main-nav").getByRole("button", { name: "SoundCloud", exact: true }).click();
     await page.getByText("Playlist Kiểm Tra Back").waitFor({ timeout: 5000 });
-    await page.getByText("Playlist Kiểm Tra Back").click();
-    await page.locator(".sc-page .collection-hero").waitFor({ timeout: 5000 });
-    // Trigger delayed reload via pull-to-refresh/Escape? Dispatch Escape while a refresh is simulated by pressing Back immediately after re-opening playlist!
-    await page.locator(".sc-page button.back-link").click();
-    await page.locator(".sc-page .collection-hero").waitFor({ state: "detached", timeout: 5000 });
     await page.evaluate(() => { window.__scBackRace.delayPlaylistMs = 600; });
     await page.getByText("Playlist Kiểm Tra Back").click();
-    // Wait briefly so scPlaylist request is in flight, then press Escape (Back handler) if opened or verify closing cancels in-flight!
-    await page.waitForTimeout(100);
+    // Wait briefly so scPlaylist request is STILL in flight (before .collection-hero renders), then dispatch dmusic-back!
+    await page.waitForTimeout(120);
     const inFlight = await page.evaluate(() => window.__scBackRace.calls);
-    assert.ok(inFlight >= 2, "Expected delayed scPlaylist call to be triggered");
-    // Now also verify clicking Back from an already-open detail while refreshing cancels properly
-    await page.locator(".sc-page .collection-hero").waitFor({ timeout: 5000 });
-    await page.locator(".sc-page button.back-link").click();
-    await page.locator(".sc-page .collection-hero").waitFor({ state: "detached", timeout: 5000 });
-    await page.waitForTimeout(200);
-    assert.equal(await page.locator(".sc-page .collection-hero").count(), 0);
+    assert.ok(inFlight >= 1, "Expected in-flight scPlaylist call");
+    assert.equal(await page.locator(".sc-page .collection-hero").count(), 0, "Playlist should still be loading before Back");
+    const backConsumed = await page.evaluate(() => !window.dispatchEvent(new CustomEvent("dmusic-back", { cancelable: true })));
+    assert.equal(backConsumed, true, "dmusic-back must be consumed while SoundCloud playlist is loading");
+    // Wait past the 600ms delayed response and assert the playlist did NOT reopen!
+    await page.waitForTimeout(750);
+    assert.equal(await page.locator(".sc-page .collection-hero").count(), 0, "Late scPlaylist response MUST NOT reopen closed playlist");
     assert.deepEqual(scErrors, []);
-    console.log("PASS Bug 5 (c70017e): SoundCloud playlist close cancels in-flight refresh");
-    await page.close();
-  }
+    console.log("PASS Bug 5 (c70017e): Back cancels in-flight SoundCloud playlist before it renders");
     await page.close();
   }
 

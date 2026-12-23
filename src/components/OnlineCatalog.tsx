@@ -178,7 +178,7 @@ export const OnlineCatalog = memo(function OnlineCatalog({
         if (generation.current === epoch)
           setError({
             message: backendMessage(failure),
-            retry: () => void showDetail(entry, refresh),
+            retry: () => void showDetail(entry, true),
           });
       } finally {
         if (generation.current === epoch) setDetailLoading(false);
@@ -211,7 +211,6 @@ export const OnlineCatalog = memo(function OnlineCatalog({
         <button
           type="button"
           className="back-link"
-          disabled={detailLoading}
           onClick={closeDetail}
         >
           <ArrowLeft size={16} /> Kết quả tìm kiếm

@@ -113,19 +113,31 @@ export const SoundCloudCatalog = memo(function SoundCloudCatalog({
     [cleanQuery],
   );
 
+  const timerRef = useRef<number | null>(null);
+
   useEffect(() => {
     setResults(undefined);
     setError("");
     setLoading(Boolean(cleanQuery));
-    const timer = window.setTimeout(() => void load(false), cleanQuery ? 380 : 0);
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      void load(false);
+    }, cleanQuery ? 380 : 0);
     return () => {
-      clearTimeout(timer);
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
       reqRef.current++;
     };
   }, [load, cleanQuery]);
 
   const refreshCatalog = useCallback(async () => {
     if (!cleanQuery) return;
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
     await load(true);
   }, [cleanQuery, load]);
 
@@ -340,13 +352,18 @@ export const SoundCloudView = memo(function SoundCloudView({
   const [error, setError] = useState("");
   const reqRef = useRef(0);
   const activeInitialIdRef = useRef<string | null>(null);
+  const pendingPlaylistRef = useRef(false);
+  const lastFailedPlaylistRef = useRef<SoundCloudPlaylist | null>(null);
 
   const openPlaylist = useCallback(async (pl: SoundCloudPlaylist, refresh = false) => {
     const id = ++reqRef.current;
+    pendingPlaylistRef.current = true;
+    lastFailedPlaylistRef.current = null;
     setLoading(true);
     setError("");
     setResolvedTrack(null);
     if (!native) {
+      pendingPlaylistRef.current = false;
       setPlaylistDetail({
         playlist: pl,
         tracks: DEMO_SC_TRACKS,
@@ -359,9 +376,13 @@ export const SoundCloudView = memo(function SoundCloudView({
       const detail = await backend.scPlaylist(pl.id, refresh);
       if (reqRef.current === id) setPlaylistDetail(detail);
     } catch (err) {
-      if (reqRef.current === id) setError(backendMessage(err));
+      if (reqRef.current === id) {
+        lastFailedPlaylistRef.current = pl;
+        setError(backendMessage(err));
+      }
     } finally {
       if (reqRef.current === id) {
+        pendingPlaylistRef.current = false;
         activeInitialIdRef.current = null;
         setLoading(false);
       }
@@ -370,6 +391,9 @@ export const SoundCloudView = memo(function SoundCloudView({
 
   const loadHome = useCallback(async (refresh = false) => {
     const id = ++reqRef.current;
+    pendingPlaylistRef.current = false;
+    activeInitialIdRef.current = null;
+    lastFailedPlaylistRef.current = null;
     setLoading(true);
     setError("");
     setSearchResults(null);
@@ -408,6 +432,9 @@ export const SoundCloudView = memo(function SoundCloudView({
       return;
     }
     const id = ++reqRef.current;
+    pendingPlaylistRef.current = false;
+    activeInitialIdRef.current = null;
+    lastFailedPlaylistRef.current = null;
     setLoading(true);
     setError("");
     setPlaylistDetail(null);
@@ -434,6 +461,9 @@ export const SoundCloudView = memo(function SoundCloudView({
 
   const resolveLink = useCallback(async (rawUrl: string) => {
     const id = ++reqRef.current;
+    pendingPlaylistRef.current = false;
+    activeInitialIdRef.current = null;
+    lastFailedPlaylistRef.current = null;
     setLoading(true);
     setError("");
     setSearchResults(null);
@@ -463,7 +493,9 @@ export const SoundCloudView = memo(function SoundCloudView({
 
   const closePlaylistDetail = useCallback(() => {
     reqRef.current++;
+    pendingPlaylistRef.current = false;
     activeInitialIdRef.current = null;
+    lastFailedPlaylistRef.current = null;
     setPlaylistDetail(null);
     setLoading(false);
     setError("");
@@ -496,12 +528,15 @@ export const SoundCloudView = memo(function SoundCloudView({
       await openPlaylist(playlistDetail.playlist, true);
       return;
     }
+    if (resolvedTrack) {
+      return;
+    }
     if (activeQuery) {
       await runSearch(activeQuery, true);
       return;
     }
     await loadHome(true);
-  }, [playlistDetail, activeQuery, openPlaylist, runSearch, loadHome]);
+  }, [playlistDetail, resolvedTrack, activeQuery, openPlaylist, runSearch, loadHome]);
 
   useEffect(() => {
     if (!onRegisterRefresh) return;
@@ -510,7 +545,7 @@ export const SoundCloudView = memo(function SoundCloudView({
   }, [onRegisterRefresh, refreshActiveView]);
 
   useBackHandler(() => {
-    if (playlistDetail) {
+    if (playlistDetail || pendingPlaylistRef.current) {
       closePlaylistDetail();
       return true;
     }
@@ -518,6 +553,9 @@ export const SoundCloudView = memo(function SoundCloudView({
       reqRef.current++;
       setResolvedTrack(null);
       setLoading(false);
+      if (!home && !searchResults && !activeQuery) {
+        void loadHome(false);
+      }
       return true;
     }
     return false;
@@ -633,7 +671,11 @@ export const SoundCloudView = memo(function SoundCloudView({
             type="button"
             className="secondary-action"
             onClick={() =>
-              activeQuery ? void runSearch(activeQuery, true) : void loadHome(true)
+              lastFailedPlaylistRef.current
+                ? void openPlaylist(lastFailedPlaylistRef.current, true)
+                : activeQuery
+                  ? void runSearch(activeQuery, true)
+                  : void loadHome(true)
             }
           >
             Thử lại

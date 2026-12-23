@@ -201,8 +201,10 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
             player.prepare()
             player.play()
             DMusicWidget.updateAll(activity, player)
-            activity.startActivity(Intent(activity, NativeVideoActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+            if (args.optBoolean("show", true)) {
+                activity.startActivity(Intent(activity, NativeVideoActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+            }
             invoke.resolve()
         }
     }
