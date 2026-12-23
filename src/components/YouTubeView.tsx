@@ -1530,6 +1530,89 @@ export const YouTubeView = memo(function YouTubeView({
     rydVotes && rydVotes.dislikes > 0 ? rydVotes.dislikes : null,
   );
 
+  const renderSearchForm = (fromWatch: boolean) => (
+    <form
+      className={`yt-search-form ${fromWatch ? "yt-watch-search" : ""}`}
+      onSubmit={(e) => {
+        e.preventDefault();
+        const trimmed = searchInput.trim();
+        setSuggestOpen(false);
+        if (fromWatch) {
+          if (!trimmed) return;
+          setSearchQuery(trimmed);
+          setMinimized(true);
+          return;
+        }
+        setSearchQuery(trimmed);
+      }}
+    >
+      <Search size={fromWatch ? 15 : 16} />
+      <input
+        type="search"
+        aria-label="Tìm video hoặc kênh YouTube"
+        placeholder={fromWatch ? "Tìm trên YouTube…" : "Tìm kiếm"}
+        value={searchInput}
+        onFocus={() => {
+          if (suggestBlurTimerRef.current) {
+            window.clearTimeout(suggestBlurTimerRef.current);
+            suggestBlurTimerRef.current = null;
+          }
+          setSuggestOpen(true);
+        }}
+        onBlur={() => {
+          if (suggestBlurTimerRef.current) {
+            window.clearTimeout(suggestBlurTimerRef.current);
+          }
+          suggestBlurTimerRef.current = window.setTimeout(() => {
+            suggestBlurTimerRef.current = null;
+            setSuggestOpen(false);
+          }, 160);
+        }}
+        onChange={(e) => {
+          setSearchInput(e.target.value);
+          setSuggestOpen(true);
+          if (!fromWatch && !e.target.value.trim()) setSearchQuery("");
+        }}
+      />
+      {suggestOpen && suggestions.length > 0 && (
+        <div className="yt-suggest-menu" role="listbox" aria-label="Gợi ý tìm kiếm">
+          {suggestions.map((s) => (
+            <button
+              key={s}
+              type="button"
+              role="option"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                setSearchInput(s);
+                setSearchQuery(s);
+                setSuggestOpen(false);
+                if (fromWatch) setMinimized(true);
+              }}
+            >
+              <Search size={13} /> <span>{s}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {searchInput && (
+        <button
+          type="button"
+          className="yt-search-clear"
+          aria-label="Xóa tìm kiếm YouTube"
+          onClick={() => {
+            setSearchInput("");
+            if (!fromWatch) setSearchQuery("");
+          }}
+        >
+          <X size={14} />
+        </button>
+      )}
+      <button type="submit" className="yt-search-submit">
+        Tìm
+      </button>
+    </form>
+  );
+
   let pageContent: React.ReactNode;
 
   // 1. Watch View (YouTube 2-column layout + Live Chat + Slot Player)
@@ -1552,8 +1635,9 @@ export const YouTubeView = memo(function YouTubeView({
             onClick={() => setMinimized(true)}
             title="Quay lại và tiếp tục phát video thu nhỏ"
           >
-            <ArrowLeft size={16} /><ChevronDown size={14} /> Quay lại / Thu nhỏ
+            <ArrowLeft size={16} /> Quay lại
           </button>
+          {!android && renderSearchForm(true)}
         </div>
 
         <div className="yt-watch-layout">
@@ -1961,78 +2045,7 @@ export const YouTubeView = memo(function YouTubeView({
           />
         </div>
 
-        <form
-          className="yt-search-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            setSuggestOpen(false);
-            setSearchQuery(searchInput.trim());
-          }}
-        >
-          <Search size={16} />
-          <input
-            type="search"
-            aria-label="Tìm video hoặc kênh YouTube"
-            placeholder="Tìm kiếm"
-            value={searchInput}
-            onFocus={() => {
-              if (suggestBlurTimerRef.current) {
-                window.clearTimeout(suggestBlurTimerRef.current);
-                suggestBlurTimerRef.current = null;
-              }
-              setSuggestOpen(true);
-            }}
-            onBlur={() => {
-              if (suggestBlurTimerRef.current) {
-                window.clearTimeout(suggestBlurTimerRef.current);
-              }
-              suggestBlurTimerRef.current = window.setTimeout(() => {
-                suggestBlurTimerRef.current = null;
-                setSuggestOpen(false);
-              }, 160);
-            }}
-            onChange={(e) => {
-              setSearchInput(e.target.value);
-              setSuggestOpen(true);
-              if (!e.target.value.trim()) setSearchQuery("");
-            }}
-          />
-          {suggestOpen && suggestions.length > 0 && (
-            <div className="yt-suggest-menu" role="listbox" aria-label="Gợi ý tìm kiếm">
-              {suggestions.map((s) => (
-                <button
-                  key={s}
-                  type="button"
-                  role="option"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    setSearchInput(s);
-                    setSearchQuery(s);
-                    setSuggestOpen(false);
-                  }}
-                >
-                  <Search size={13} /> <span>{s}</span>
-                </button>
-              ))}
-            </div>
-          )}
-          {searchInput && (
-            <button
-              type="button"
-              className="yt-search-clear"
-              aria-label="Xóa tìm kiếm YouTube"
-              onClick={() => {
-                setSearchInput("");
-                setSearchQuery("");
-              }}
-            >
-              <X size={14} />
-            </button>
-          )}
-          <button type="submit" className="yt-search-submit">
-            Tìm
-          </button>
-        </form>
+        {renderSearchForm(false)}
 
         <div className="yt-topbar-end">
           {googleStatus?.connected ? (
@@ -5036,6 +5049,7 @@ function ShakaVideoPlayer({
               alt={title}
               className={`yt-video-el ${isPinching ? "is-pinching" : ""}`}
               style={{ transform: `scale(${zoomScale})`, objectFit: "contain" }}
+              referrerPolicy="no-referrer"
             />
           </div>
         )}

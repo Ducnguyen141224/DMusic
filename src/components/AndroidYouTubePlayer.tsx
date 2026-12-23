@@ -199,7 +199,7 @@ export function AndroidYouTubePlayer(props: {
 
   return (
     <div className="yt-native-player" style={props.minimized ? { minHeight: 0, height: "100%" } : undefined}>
-      <img src={props.video.thumbnail} alt="" className="yt-native-poster" />
+      <img src={props.video.thumbnail} alt="" className="yt-native-poster" referrerPolicy="no-referrer" />
       <div className="yt-native-header">
         <button type="button" aria-label="Thu nhỏ và quay lại" onClick={props.onBack}><ArrowLeft size={20} /></button>
         <strong>{props.title}</strong>

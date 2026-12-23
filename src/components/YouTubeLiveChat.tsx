@@ -348,7 +348,7 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
                           r.kind === "text" ? (
                             <span key={i}>{r.text}</span>
                           ) : (
-                            <img key={i} src={r.url} alt={r.alt} className="yt-chat-emoji" />
+                            <img key={i} src={r.url} alt={r.alt} className="yt-chat-emoji" referrerPolicy="no-referrer" />
                           ),
                         )}
                       </div>

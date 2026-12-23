@@ -314,6 +314,7 @@ function Cover({
       <img
         src={collection.image}
         crossOrigin="anonymous"
+        referrerPolicy="no-referrer"
         alt=""
         loading="lazy"
       />
@@ -4379,6 +4380,7 @@ export default function App() {
             className="hero-image"
             src={heroArt}
             crossOrigin="anonymous"
+            referrerPolicy="no-referrer"
             alt=""
             aria-hidden="true"
           />

@@ -163,7 +163,10 @@ function imageCopy(src: string) {
   if (!image) {
     if (copies.size > MAX_IMAGE_COPIES) copies.clear()
     image = new Image()
-    if (!isSameOrigin(src)) image.crossOrigin = 'anonymous'
+    if (!isSameOrigin(src)) {
+      image.crossOrigin = 'anonymous'
+      image.referrerPolicy = 'no-referrer'
+    }
     image.decoding = 'async'
     image.src = src
     copies.set(src, image)
