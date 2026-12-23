@@ -110,7 +110,7 @@ try {
               playing: true,
               duration: args.track.duration || 120,
             };
-            return null;
+            return { started: true, sleepEpoch: 0 };
           }
           if (cmd === "start_native_playback") {
             state.inlineAttached = false;
@@ -259,7 +259,7 @@ try {
           if (cmd === "start_native_video") {
             state.started = true;
             await new Promise((r) => { state.releaseStart = r; });
-            return null;
+            return { started: true, sleepEpoch: 0 };
           }
           if (cmd === "start_native_playback") return null;
           if (cmd === "native_player") return { id: "audius:musicB02", source: "music", playing: true, position: 0, duration: 180, sleepRemaining: 0, error: "" };

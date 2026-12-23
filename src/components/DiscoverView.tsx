@@ -112,9 +112,9 @@ function readChartsShelf(refresh: boolean): Promise<ChartShelfData> {
   });
 }
 
-function readHomeRec(refresh: boolean): Promise<HomeRecommendations> {
+function readHomeRec(refresh: boolean, revision: number): Promise<HomeRecommendations> {
   const hour = new Date().getHours();
-  const key = JSON.stringify(["home_rec", hour, refresh]);
+  const key = JSON.stringify(["home_rec", hour, refresh, revision]);
   return coalesce(key, () => backend.homeRecommendations(hour, refresh));
 }
 
@@ -384,6 +384,7 @@ export function DiscoverView({
   const detailEpoch = useRef(0);
   const saveEpoch = useRef(0);
   const recEpoch = useRef(0);
+  const resetRefreshPending = useRef(false);
   const detailHeading = useRef<HTMLHeadingElement>(null);
   const returnFocus = useRef<string | null>(null);
   const browse = useRef<HTMLDivElement>(null);
@@ -397,25 +398,32 @@ export function DiscoverView({
     if (!canLoad) return;
     const request = ++recEpoch.current;
     try {
-      const rec = await readHomeRec(refresh);
+      const rec = await readHomeRec(refresh, homeRecResetKey);
       if (request === recEpoch.current) {
         setLocalHomeRec(rec);
         onHomeRec?.(rec);
       }
     } catch {
       // Charts and local history still power dynamic mixes offline.
+    } finally {
+      if (request === recEpoch.current) resetRefreshPending.current = false;
     }
-  }, [canLoad, onHomeRec]);
+  }, [canLoad, onHomeRec, homeRecResetKey]);
 
   useEffect(() => {
     if (lastResetKeyRef.current !== homeRecResetKey) {
       lastResetKeyRef.current = homeRecResetKey;
       recEpoch.current++;
+      resetRefreshPending.current = canLoad;
       setLocalHomeRec(null);
       if (canLoad) void loadHomeRec(true);
       return;
     }
-    if (canLoad && !homeRec && !localHomeRec) {
+    if (!canLoad) {
+      resetRefreshPending.current = false;
+      return;
+    }
+    if (!homeRec && !localHomeRec && !resetRefreshPending.current) {
       void loadHomeRec(false);
     }
   }, [canLoad, homeRec, localHomeRec, loadHomeRec, homeRecResetKey]);

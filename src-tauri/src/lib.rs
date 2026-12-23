@@ -1,4 +1,6 @@
 mod audius;
+#[cfg(not(target_os = "android"))]
+mod backup_file;
 mod device;
 mod catalog;
 mod jsc;
@@ -552,12 +554,14 @@ fn change_library(store: State<'_, Store>, action: LibraryAction) -> Result<Libr
 
 #[tauri::command]
 fn export_library(store: State<'_, Store>) -> Result<Backup> {
-    store.export()
+    let backup = store.export()?;
+    backup.document()?; // Enforce the same byte budget for the legacy object-returning IPC.
+    Ok(backup)
 }
 
 #[tauri::command]
 async fn save_library_backup(app: AppHandle, store: State<'_, Store>) -> Result<bool> {
-    let document = serde_json::to_vec_pretty(&store.export()?).map_err(|_| AppError::Storage)?;
+    let document = store.export()?.document()?;
     let (send, recv) = tokio::sync::oneshot::channel();
     app.dialog().file().set_file_name("dmusic-backup.json").add_filter("JSON", &["json"]).save_file(move |file| { let _ = send.send(file); });
     let Some(file) = recv.await.map_err(|_| AppError::Storage)? else { return Ok(false); };
@@ -569,7 +573,11 @@ async fn save_library_backup(app: AppHandle, store: State<'_, Store>) -> Result<
         app.fs().open(file, options).map_err(|_| AppError::Storage)?.write_all(&document).map_err(|_| AppError::Storage)?;
     }
     #[cfg(not(target_os = "android"))]
-    { std::fs::write(file.into_path().map_err(|_| AppError::Storage)?, document).map_err(|_| AppError::Storage)?; }
+    {
+        let path = file.into_path().map_err(|_| AppError::Storage)?;
+        backup_file::save(&path, &uuid::Uuid::new_v4().to_string(), &document)
+            .map_err(|_| AppError::Storage)?;
+    }
     Ok(true)
 }
 

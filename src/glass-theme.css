@@ -3423,7 +3423,7 @@ html.yt-is-fullscreen.yt-native-hole .yt-player-stage.is-fullscreen {
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .yt-watch-topbar {
+  .yt-watch-topbar:not(.is-desktop) {
     display: none;
   }
   .yt-watch-search {

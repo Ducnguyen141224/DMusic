@@ -164,3 +164,89 @@ fn play_events_rank_affinity_and_suppress_early_skips() {
     assert!(db.cache_get("home_rec:v2:20").unwrap().is_none());
     assert!(db.cache_get("charts:vn").unwrap().is_some());
 }
+
+#[test]
+fn backup_byte_limits_match_ui_and_include_whitespace() {
+    let limits: serde_json::Value = serde_json::from_str(include_str!("../../../src/backup-limits.json")).unwrap();
+    assert_eq!(limits["maxBytes"].as_u64().unwrap(), MAX_BACKUP_BYTES as u64);
+    let db = Store::open(Path::new(":memory:")).unwrap();
+    let mut raw = String::from("\u{feff}{\"version\":1,\"favorites\":[\"demo-1\"]}");
+    raw.push_str(&" ".repeat(MAX_BACKUP_BYTES - raw.len()));
+    assert_eq!(db.import(&raw).unwrap().favorites, vec!["demo-1"]);
+    raw.push(' ');
+    assert!(matches!(db.import(&raw), Err(AppError::BackupTooLarge)));
+    assert_eq!(db.library().unwrap().favorites, vec!["demo-1"]);
+}
+
+#[test]
+fn backup_over_two_mb_roundtrips_in_new_database_without_reversing_favorites() {
+    let source = Store::open(Path::new(":memory:")).unwrap();
+    {
+        let mut db = source.db().unwrap();
+        let tx = db.transaction().unwrap();
+        for i in 0..6500 {
+            let track = Track {
+                id: format!("ytm:{i:011}"), title: format!("Nhạc lưu trữ số {i} — {}", "ấ".repeat(32)),
+                artist: "Nghệ sĩ".repeat(7), album: "Bộ sưu tập".repeat(4),
+                image: format!("https://i.ytimg.com/vi/{i:011}/hqdefault.jpg"), duration: 180,
+            };
+            save_track(&tx, &track).unwrap();
+            tx.execute("INSERT INTO favorites(track_id) VALUES(?1)", [&track.id]).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let expected = source.library().unwrap().favorites;
+    let bytes = source.export().unwrap().document().unwrap();
+    assert!(bytes.len() > 2_100_000 && bytes.len() < MAX_BACKUP_BYTES);
+    let restored = Store::open(Path::new(":memory:")).unwrap();
+    let data = restored.import(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    assert_eq!(data.tracks.len(), 6500);
+    assert_eq!(data.favorites, expected);
+}
+
+#[test]
+fn backup_oversized_or_nonportable_export_fails_before_opening_picker() {
+    let source = Store::open(Path::new(":memory:")).unwrap();
+    let mut backup = source.export().unwrap();
+    let title = "a".repeat(512);
+    for i in 0..10_000 {
+        backup.library.tracks.push(Track {
+            id: format!("ytm:{i:011}"), title: title.clone(), artist: title.clone(), album: title.clone(),
+            image: format!("https://i.ytimg.com/{}", "a".repeat(256)), duration: 1,
+        });
+    }
+    backup.validate().unwrap();
+    assert!(matches!(backup.document(), Err(AppError::BackupTooLarge)));
+    source.db().unwrap().execute("INSERT INTO favorites(track_id) VALUES('ytm:missing0001')", []).unwrap();
+    assert!(matches!(source.export(), Err(AppError::InvalidInput)));
+}
+
+#[test]
+fn export_filters_history_only_metadata_before_counting_saved_tracks() {
+    let source = Store::open(Path::new(":memory:")).unwrap();
+    source.db().unwrap().execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
+         INSERT INTO tracks (id,title,artist,image,duration,album)
+           SELECT printf('ytm:%011d', i), 'Saved', 'Artist', '', 12, '' FROM n;
+         INSERT INTO favorites(track_id) SELECT id FROM tracks;
+         INSERT INTO tracks(id,title,artist,image,duration,album)
+           VALUES('ytm:historyonly','Private listening history','Artist','',10,'');
+         INSERT INTO history(track_id) VALUES('ytm:historyonly');"
+    ).unwrap();
+    assert_eq!(source.library().unwrap().tracks.len(), 10001);
+    let backup = source.export().unwrap();
+    assert_eq!(backup.library.favorites.len(), 10000);
+    assert_eq!(backup.library.tracks.len(), 10000);
+    assert!(!String::from_utf8(backup.document().unwrap()).unwrap().contains("Private listening history"));
+
+    // Moving a favorite into a playlist keeps its metadata; demo IDs need none.
+    source.db().unwrap().execute_batch(
+        "DELETE FROM favorites WHERE track_id = 'ytm:00000000001';
+         INSERT INTO playlists VALUES ('mix','Mix');
+         INSERT INTO playlist_tracks VALUES ('mix','ytm:00000000001',0), ('mix','demo-1',1);"
+    ).unwrap();
+    let backup = source.export().unwrap();
+    assert_eq!(backup.library.favorites.len(), 9999);
+    assert_eq!(backup.library.tracks.len(), 10000);
+    assert_eq!(backup.library.playlists[0].ids, ["ytm:00000000001", "demo-1"]);
+}

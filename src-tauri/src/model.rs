@@ -43,6 +43,7 @@ pub struct Subscription {
 #[serde(rename_all = "snake_case")]
 pub enum AppError {
     InvalidInput,
+    BackupTooLarge,
     Storage,
     NotFound,
     ProviderDisabled,

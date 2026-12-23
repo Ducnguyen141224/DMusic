@@ -10,26 +10,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
 
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-function Get-ApkAbis([string]$ApkPath) {
-    $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $ApkPath).Path)
-    try {
-        return @($zip.Entries | Where-Object { $_.FullName -match '^lib/([^/]+)/.*\.so$' } | ForEach-Object { $Matches[1] } | Sort-Object -Unique)
-    } finally {
-        $zip.Dispose()
-    }
-}
-function Assert-ApkAbis([string]$ApkPath, [string[]]$ExpectedAbis, [switch]$Exact) {
-    $actual = Get-ApkAbis $ApkPath
-    foreach ($abi in $ExpectedAbis) {
-        if ($actual -notcontains $abi) {
-            throw "APK ABI check failed for '${ApkPath}': missing '$abi' (found: $($actual -join ', '))."
-        }
-    }
-    if ($Exact -and $actual.Count -ne $ExpectedAbis.Count) {
-        throw "APK ABI check failed for '${ApkPath}': expected only '$($ExpectedAbis -join ', ')', found '$($actual -join ', ')'."
-    }
-}
+. (Join-Path $PSScriptRoot 'apk-abi.ps1')
 
 $version = (Get-Content 'src-tauri\tauri.conf.json' -Raw | ConvertFrom-Json).version
 $tag = "v${version}"
@@ -75,9 +56,6 @@ function Register-ApkEntry([string]$FileName, [string]$Sha256, [string[]]$Requir
 if (-not $androidManifest.url) {
     throw "Android manifest is missing top-level 'url' required by legacy updaters."
 }
-if (-not $androidManifest.url.StartsWith($expectedUrlPrefix)) {
-    throw "Android manifest URL does not match release tag ${tag}: $($androidManifest.url)"
-}
 $primaryPath = ([Uri]$androidManifest.url).AbsolutePath
 $isUniversalPrimary = $primaryPath.EndsWith('_universal.apk')
 if (-not $AllowSingleAbiPrimary -and -not $isUniversalPrimary) {
@@ -88,10 +66,17 @@ if ($primaryHash -notmatch '^[0-9a-f]{64}$') {
     throw "Invalid primary SHA-256 in Android manifest: '$($androidManifest.sha256)'."
 }
 $primaryFileName = [System.IO.Path]::GetFileName($primaryPath)
-if ($isUniversalPrimary -and -not $AllowSingleAbiPrimary) {
+if ($androidManifest.url -cne "${expectedUrlPrefix}${primaryFileName}") {
+    throw "Android manifest URL does not match release tag ${tag}: $($androidManifest.url)"
+}
+if ($isUniversalPrimary) {
+    if ($primaryFileName -cne "DMusic_${version}_universal.apk") { throw "Unexpected universal APK name '$primaryFileName'." }
     Register-ApkEntry $primaryFileName $primaryHash @('arm64-v8a', 'x86_64')
 } else {
-    Register-ApkEntry $primaryFileName $primaryHash @()
+    # Explicit single-ABI opt-in never waives content validation.
+    $namePattern = '^DMusic_' + [regex]::Escape($version) + '_(arm64-v8a|x86_64|armeabi-v7a|x86)\.apk$'
+    if ($primaryFileName -cnotmatch $namePattern) { throw "Unrecognized split APK name '$primaryFileName'." }
+    Register-ApkEntry $primaryFileName $primaryHash @($Matches[1]) -ExactAbi
 }
 
 if ($androidManifest.PSObject.Properties['artifacts'] -and $androidManifest.artifacts) {
@@ -102,7 +87,7 @@ if ($androidManifest.PSObject.Properties['artifacts'] -and $androidManifest.arti
             throw "Duplicate artifact ABI entry '$abi' in Android manifest."
         }
         $seenArtifactAbis[$abi] = $true
-        if (-not $prop.Value.url -or -not $prop.Value.url.StartsWith($expectedUrlPrefix)) {
+        if (-not $prop.Value.url) {
             throw "Android artifact URL for '$abi' does not match release tag ${tag}: $($prop.Value.url)"
         }
         $artifactHash = ([string]$prop.Value.sha256).ToLowerInvariant()
@@ -110,6 +95,12 @@ if ($androidManifest.PSObject.Properties['artifacts'] -and $androidManifest.arti
             throw "Invalid SHA-256 for Android artifact '$abi': '$($prop.Value.sha256)'."
         }
         $name = [System.IO.Path]::GetFileName(([Uri]$prop.Value.url).AbsolutePath)
+        if (@('arm64-v8a', 'x86_64', 'armeabi-v7a', 'x86') -cnotcontains $abi -or $name -cne "DMusic_${version}_${abi}.apk") {
+            throw "Unexpected APK name or ABI for split '$abi': '$name'."
+        }
+        if ($prop.Value.url -cne "${expectedUrlPrefix}${name}") {
+            throw "Android artifact URL for '$abi' does not match release tag ${tag}: $($prop.Value.url)"
+        }
         Register-ApkEntry $name $artifactHash @($abi) -ExactAbi
     }
 }
@@ -146,32 +137,19 @@ if ($ValidateOnly) {
     return
 }
 
-$ErrorActionPreference = 'Continue'
-& gh repo view $Repo *> $null
-$repoExists = ($LASTEXITCODE -eq 0)
-$ErrorActionPreference = 'Stop'
-if (-not $repoExists) {
-    Write-Output "Creating release-only public repo $Repo..."
-    & gh repo create $Repo --public --description "Official compiled release artifacts for DMusic auto-updater" --confirm
-    if ($LASTEXITCODE -ne 0) {
-        & gh repo create $Repo --public --description "Official compiled release artifacts for DMusic auto-updater"
-        if ($LASTEXITCODE -ne 0) { throw "Failed to create repo $Repo" }
-    }
-    $readme = "# DMusic Releases`n`nPublic release artifacts for DMusic Windows & Android auto-updates.`n"
-    $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($readme))
-    & gh api --method PUT "repos/${Repo}/contents/README.md" -f message="init: add README for releases repository" -f content="$b64" *> $null
-}
-
+# Create only. Never edit release notes, replace old updater manifests, or
+# overwrite an existing version's binaries. A concurrent create must fail.
+Get-Command gh -ErrorAction Stop | Out-Null
+$global:LASTEXITCODE = 1
 $ErrorActionPreference = 'Continue'
 & gh release view $tag --repo $Repo *> $null
 $releaseExists = ($LASTEXITCODE -eq 0)
 $ErrorActionPreference = 'Stop'
-if (-not $releaseExists) {
-    & gh release create $tag --repo $Repo --title "DMusic $tag" --notes $Notes @assets
-    if ($LASTEXITCODE -ne 0) { throw "Failed to create release $tag" }
-} else {
-    & gh release edit $tag --repo $Repo --title "DMusic $tag" --notes $Notes
-    & gh release upload $tag --repo $Repo --clobber @assets
-    if ($LASTEXITCODE -ne 0) { throw "Failed to upload release assets for $tag" }
+if ($releaseExists) {
+    throw "Release $tag already exists. Bump the version and rebuild instead of replacing published assets."
+}
+& gh release create $tag --repo $Repo --title "DMusic $tag" --notes $Notes @assets
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not create release $tag. Existing releases are immutable; for an update, bump the version and rebuild. Check gh authentication and the target repo if the tag is new."
 }
 Write-Output "Published release $tag to https://github.com/$Repo/releases/tag/$tag"

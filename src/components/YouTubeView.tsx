@@ -51,6 +51,7 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
+import { androidSleepFence } from "../androidPlaybackLifecycle";
 import {
   backend,
   backendMessage,
@@ -339,6 +340,7 @@ export const YouTubeView = memo(function YouTubeView({
 
   const [channelPage, setChannelPage] = useState<YtChannelPage | null>(null);
   const [openingChannel, setOpeningChannel] = useState(false);
+  const openVideoEpoch = useRef(0);
   const [watching, setWatching] = useState<YtVideo | null>(null);
   const [watchDetail, setWatchDetail] = useState<YtWatchDetail | null>(null);
   const [descExpanded, setDescExpanded] = useState(false);
@@ -440,7 +442,28 @@ export const YouTubeView = memo(function YouTubeView({
     }
   }, []);
 
+  const tvAccountEpochRef = useRef(0);
+  const [tvAccountRevision, setTvAccountRevision] = useState(0);
+  const appliedFeedRevisionRef = useRef(0);
+  const [subscriptionSyncRevision, setSubscriptionSyncRevision] = useState(0);
+  const appliedSubSyncRevision = useRef(0);
+  const visibleSubSyncRevision = tab === "subscriptions" && !searchQuery ? subscriptionSyncRevision : 0;
+  const resetTvFeeds = useCallback(() => {
+    ++tvAccountEpochRef.current;
+    beginFeedLoad(); // Discard pending root and continuation responses for the old account.
+    setTrending(undefined);
+    setSubsFeedSnapshot(undefined);
+    setMusicFeed(undefined);
+    setSearchResult(undefined);
+    setSuggestions([]);
+    setSelectedChannelId(null);
+    setChannelPillCache({});
+    setChannelPillLoading(false);
+    setTvAccountRevision(tvAccountEpochRef.current);
+  }, [beginFeedLoad]);
+
   const loadSubscriptions = useCallback(async () => {
+    const accountEpoch = tvAccountEpochRef.current;
     if (!native) {
       setSubscriptions(loadDemoSubs());
       return;
@@ -451,20 +474,21 @@ export const YouTubeView = memo(function YouTubeView({
         backend.googleStatus(),
         backend.ytTvStatus().catch(() => null),
       ]);
-      setSubscriptions(list);
       setGoogleStatus(status);
-      if (tv) setTvStatus(tv);
+      if (tvAccountEpochRef.current === accountEpoch) {
+        setSubscriptions(list);
+        if (tv) setTvStatus(tv);
+      }
     } catch (e) {
-      onNotify(backendMessage(e));
+      if (tvAccountEpochRef.current === accountEpoch) onNotify(backendMessage(e));
     }
   }, [onNotify]);
 
   const tvPollGenRef = useRef(0);
   const deArrowRequestedRef = useRef(new Set<string>());
   const rydReqRef = useRef(0);
-  const suggestBlurTimerRef = useRef<number | null>(null);
-  const loadTrendingRef = useRef<(refresh?: boolean) => Promise<void>>(async () => {});
-  const loadSubsFeedRef = useRef<(refresh?: boolean) => Promise<void>>(async () => {});
+  const [tvDisconnecting, setTvDisconnecting] = useState(false);
+  const tvDisconnectPendingRef = useRef(false);
   const watchingIdRef = useRef("");
   watchingIdRef.current = watching?.id ?? "";
 
@@ -481,9 +505,6 @@ export const YouTubeView = memo(function YouTubeView({
   useEffect(() => () => {
     if (hoverPrefetchTimerRef.current) {
       window.clearTimeout(hoverPrefetchTimerRef.current);
-    }
-    if (suggestBlurTimerRef.current) {
-      window.clearTimeout(suggestBlurTimerRef.current);
     }
   }, []);
 
@@ -540,23 +561,21 @@ export const YouTubeView = memo(function YouTubeView({
           if (res.status === "approved") {
             stopTvPoll();
             setTvLoginCode(null);
+            const loginGen = tvPollGenRef.current;
             const nextStatus = await backend.ytTvStatus();
+            if (tvPollGenRef.current !== loginGen) return;
             setTvStatus(nextStatus);
-            try {
-              const synced = await backend.ytTvSyncChannels();
-              setSubscriptions(synced);
-            } catch {
-              // ignore channel sync failure right after login
-            }
+            resetTvFeeds();
             onNotify(
               `Đã kết nối YouTube TV${res.account?.name ? ` (${res.account.name})` : ""}! Trang chủ & Kênh đăng ký sẽ lấy feed thật.`,
             );
-            setSubsFeedSnapshot(undefined);
-            setTrending(undefined);
-            if (tab === "subscriptions") {
-              void loadSubsFeedRef.current(true);
-            } else {
-              void loadTrendingRef.current(true);
+            try {
+              const synced = await backend.ytTvSyncChannels();
+              if (tvPollGenRef.current === loginGen) setSubscriptions(synced);
+            } catch {
+              if (tvPollGenRef.current === loginGen) {
+                onNotify("Đã kết nối nhưng chưa đồng bộ được danh sách kênh YouTube TV.");
+              }
             }
             return;
           }
@@ -587,33 +606,42 @@ export const YouTubeView = memo(function YouTubeView({
       stopTvPoll();
       onNotify(backendMessage(e));
     }
-  }, [stopTvPoll, tab, onNotify]);
+  }, [stopTvPoll, resetTvFeeds, onNotify]);
 
   const handleTvDisconnect = useCallback(async () => {
+    if (tvDisconnectPendingRef.current) return;
+    tvDisconnectPendingRef.current = true;
+    setTvDisconnecting(true);
     stopTvPoll();
     try {
       await backend.ytTvDisconnect();
       setTvStatus({ connected: false, account: null, lastSyncedAt: null });
-      setMusicFeed(undefined);
-      if (tab === "music") setTab("home");
+      resetTvFeeds();
+      setTab((current) => current === "music" ? "home" : current);
       onNotify("Đã ngắt YouTube TV. Đang dùng feed dự phòng.");
-      void loadTrendingRef.current(true);
-    } catch (e) {
-      onNotify(backendMessage(e));
-    }
-  }, [stopTvPoll, tab, onNotify]);
-
-  const handleTvSyncChannels = useCallback(async () => {
-    setOauthSyncing(true);
-    try {
-      const next = await backend.ytTvSyncChannels();
-      setSubscriptions(next);
-      onNotify(`Đã đồng bộ ${next.length} kênh từ YouTube TV.`);
-      void loadSubsFeedRef.current(true);
     } catch (e) {
       onNotify(backendMessage(e));
     } finally {
-      setOauthSyncing(false);
+      tvDisconnectPendingRef.current = false;
+      setTvDisconnecting(false);
+    }
+  }, [stopTvPoll, resetTvFeeds, onNotify]);
+
+  const handleTvSyncChannels = useCallback(async () => {
+    const accountEpoch = tvAccountEpochRef.current;
+    setOauthSyncing(true);
+    try {
+      const next = await backend.ytTvSyncChannels();
+      if (tvAccountEpochRef.current !== accountEpoch) return;
+      setSubscriptions(next);
+      // Even an unchanged channel list can have new videos. Only invalidate the
+      // subscriptions view: a delayed sync must not displace Home or a search.
+      setSubscriptionSyncRevision((revision) => revision + 1);
+      onNotify(`Đã đồng bộ YouTube TV. Hiện có ${next.length} kênh trên máy.`);
+    } catch (e) {
+      if (tvAccountEpochRef.current === accountEpoch) onNotify(backendMessage(e));
+    } finally {
+      if (tvAccountEpochRef.current === accountEpoch) setOauthSyncing(false);
     }
   }, [onNotify]);
 
@@ -669,8 +697,6 @@ export const YouTubeView = memo(function YouTubeView({
       if (feedReqRef.current === req) setLoading(false);
     }
   }, [includeShorts, beginFeedLoad]);
-  loadTrendingRef.current = loadTrending;
-  loadSubsFeedRef.current = loadSubsFeed;
 
   const runSearch = useCallback(
     async (q: string, kind: YtSearchKind, refresh = false) => {
@@ -680,6 +706,7 @@ export const YouTubeView = memo(function YouTubeView({
         return;
       }
       const req = beginFeedLoad();
+      setSearchResult(undefined);
       setLoading(true);
       setError("");
       if (!native) {
@@ -744,18 +771,22 @@ export const YouTubeView = memo(function YouTubeView({
   }, [loadSubscriptions]);
 
   useEffect(() => {
+    const refresh = appliedFeedRevisionRef.current !== tvAccountRevision;
+    appliedFeedRevisionRef.current = tvAccountRevision;
     if (searchQuery) {
-      void runSearch(searchQuery, searchKind, false);
+      void runSearch(searchQuery, searchKind, refresh);
       return;
     }
     if (tab === "home") {
-      void loadTrending(false);
+      void loadTrending(refresh);
     } else if (tab === "music") {
-      void loadMusicFeed(false);
+      void loadMusicFeed(refresh);
     } else {
-      void loadSubsFeed(false);
+      const synced = appliedSubSyncRevision.current !== visibleSubSyncRevision;
+      appliedSubSyncRevision.current = visibleSubSyncRevision;
+      void loadSubsFeed(refresh || synced);
     }
-  }, [tab, searchQuery, searchKind, loadTrending, loadSubsFeed, loadMusicFeed, runSearch, subscriptions.map(s => s.channelId).join(",")]);
+  }, [tab, searchQuery, searchKind, tvAccountRevision, visibleSubSyncRevision, loadTrending, loadSubsFeed, loadMusicFeed, runSearch]);
 
   useEffect(() => {
     if (
@@ -815,6 +846,7 @@ export const YouTubeView = memo(function YouTubeView({
       return;
     }
 
+    const accountEpoch = tvAccountEpochRef.current;
     try {
       const next = isSub
         ? await backend.unsubscribe(channel.channelId)
@@ -825,20 +857,28 @@ export const YouTubeView = memo(function YouTubeView({
             handle: channel.handle ?? "",
             subscribedAt: 0,
           });
+      if (tvAccountEpochRef.current !== accountEpoch) return;
       setSubscriptions(next);
-      if (tvStatus?.connected) {
-        void backend.ytTvSubscribeChannel(channel.channelId, !isSub).catch(() => {});
+      if (tab === "subscriptions" && !searchQuery) {
+        setSubscriptionSyncRevision((revision) => revision + 1);
       }
+      if (tvStatus?.connected) {
+        try {
+          await backend.ytTvSubscribeChannel(channel.channelId, !isSub);
+        } catch {
+          if (tvAccountEpochRef.current !== accountEpoch) return;
+          onNotify(`Đã ${isSub ? "hủy đăng ký" : "đăng ký"} ${channel.name} trên máy; chưa đồng bộ lên YouTube TV.`);
+          return;
+        }
+      }
+      if (tvAccountEpochRef.current !== accountEpoch) return;
       onNotify(
         isSub
           ? `Đã hủy đăng ký ${channel.name}`
           : `Đã đăng ký ${channel.name}`,
       );
-      if (tab === "subscriptions") {
-        void loadSubsFeed(true);
-      }
     } catch (e) {
-      onNotify(backendMessage(e));
+      if (tvAccountEpochRef.current === accountEpoch) onNotify(backendMessage(e));
     }
   }
 
@@ -927,6 +967,7 @@ export const YouTubeView = memo(function YouTubeView({
   }
 
   function openWatch(video: YtVideo, opts?: { fromHistory?: boolean }) {
+    openVideoEpoch.current = androidSleepFence.capture();
     onPauseAudio();
     onScrollToTop();
     if (!opts?.fromHistory && watching && watching.id !== video.id) {
@@ -943,6 +984,7 @@ export const YouTubeView = memo(function YouTubeView({
     }
     setWatching(video);
     setMinimized(false);
+    setSuggestOpen(false);
     setWatchDetail((prev) => (prev?.id === video.id ? prev : null));
     setRydVotes(null);
     voteReqRef.current++;
@@ -1533,12 +1575,16 @@ export const YouTubeView = memo(function YouTubeView({
   const renderSearchForm = (fromWatch: boolean) => (
     <form
       className={`yt-search-form ${fromWatch ? "yt-watch-search" : ""}`}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) setSuggestOpen(false);
+      }}
       onSubmit={(e) => {
         e.preventDefault();
         const trimmed = searchInput.trim();
         setSuggestOpen(false);
         if (fromWatch) {
           if (!trimmed) return;
+          closeChannel();
           setSearchQuery(trimmed);
           setMinimized(true);
           return;
@@ -1552,22 +1598,7 @@ export const YouTubeView = memo(function YouTubeView({
         aria-label="Tìm video hoặc kênh YouTube"
         placeholder={fromWatch ? "Tìm trên YouTube…" : "Tìm kiếm"}
         value={searchInput}
-        onFocus={() => {
-          if (suggestBlurTimerRef.current) {
-            window.clearTimeout(suggestBlurTimerRef.current);
-            suggestBlurTimerRef.current = null;
-          }
-          setSuggestOpen(true);
-        }}
-        onBlur={() => {
-          if (suggestBlurTimerRef.current) {
-            window.clearTimeout(suggestBlurTimerRef.current);
-          }
-          suggestBlurTimerRef.current = window.setTimeout(() => {
-            suggestBlurTimerRef.current = null;
-            setSuggestOpen(false);
-          }, 160);
-        }}
+        onFocus={() => setSuggestOpen(true)}
         onChange={(e) => {
           setSearchInput(e.target.value);
           setSuggestOpen(true);
@@ -1581,12 +1612,15 @@ export const YouTubeView = memo(function YouTubeView({
               key={s}
               type="button"
               role="option"
-              onMouseDown={(e) => {
-                e.preventDefault();
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
                 setSearchInput(s);
                 setSearchQuery(s);
                 setSuggestOpen(false);
-                if (fromWatch) setMinimized(true);
+                if (fromWatch) {
+                  closeChannel();
+                  setMinimized(true);
+                }
               }}
             >
               <Search size={13} /> <span>{s}</span>
@@ -1628,7 +1662,7 @@ export const YouTubeView = memo(function YouTubeView({
 
     pageContent = (
       <div className="yt-watch-page">
-        <div className="yt-watch-topbar">
+        <div className={`yt-watch-topbar${android ? "" : " is-desktop"}`}>
           <button
             type="button"
             className="back-link"
@@ -2114,28 +2148,6 @@ export const YouTubeView = memo(function YouTubeView({
                     <Users size={15} /> Đổi tài khoản
                   </GlassPopoverClose>
                   <GlassPopoverClose
-                    className="popover-action-btn"
-                    disabled={oauthSyncing || tvPolling}
-                    onClick={() =>
-                      void (tvStatus?.connected
-                        ? handleTvSyncChannels()
-                        : startTvLogin())
-                    }
-                  >
-                    <Tv size={15} />{" "}
-                    {tvStatus?.connected
-                      ? "Đồng bộ kênh YouTube TV"
-                      : "Kết nối YouTube TV (Feed thật)"}
-                  </GlassPopoverClose>
-                  {tvStatus?.connected && (
-                    <GlassPopoverClose
-                      className="popover-action-btn is-danger"
-                      onClick={() => void handleTvDisconnect()}
-                    >
-                      <LogOut size={15} /> Ngắt YouTube TV
-                    </GlassPopoverClose>
-                  )}
-                  <GlassPopoverClose
                     className="popover-action-btn is-danger"
                     disabled={oauthSyncing}
                     onClick={() => {
@@ -2168,25 +2180,46 @@ export const YouTubeView = memo(function YouTubeView({
               <GoogleLogoSvg />
             </button>
           )}
-          <button
-            type="button"
-            className={`yt-tv-btn ${tvStatus?.connected ? "is-connected" : ""}`}
-            aria-label={tvStatus?.connected ? "Đã kết nối YouTube TV" : "Kết nối YouTube TV"}
-            title={
-              tvStatus?.connected
-                ? `YouTube TV đang bật${tvStatus.account?.name ? ` (${tvStatus.account.name})` : ""}`
-                : "Kết nối YouTube TV (youtube.com/activate) để lấy feed thật"
-            }
-            onClick={() => {
-              if (tvStatus?.connected) {
-                void handleTvSyncChannels();
-              } else {
-                void startTvLogin();
-              }
-            }}
-          >
-            <Tv size={16} />
-          </button>
+          {tvStatus?.connected ? (
+            <GlassPopover from="bottom">
+              <GlassPopoverTrigger
+                className="yt-tv-btn is-connected"
+                aria-label="Đã kết nối YouTube TV"
+                title={tvStatus.account?.name || "Tài khoản YouTube TV"}
+              >
+                <Tv size={16} />
+              </GlassPopoverTrigger>
+              <GlassPopoverContent side="bottom" align="end" className="yt-account-popover">
+                <div className="popover-action-list">
+                  <GlassPopoverClose
+                    className="popover-action-btn"
+                    disabled={oauthSyncing || tvDisconnecting}
+                    onClick={() => void handleTvSyncChannels()}
+                  >
+                    <RefreshCw size={15} /> Đồng bộ kênh YouTube TV
+                  </GlassPopoverClose>
+                  <GlassPopoverClose
+                    className="popover-action-btn is-danger"
+                    disabled={tvDisconnecting}
+                    onClick={() => void handleTvDisconnect()}
+                  >
+                    <LogOut size={15} /> Ngắt YouTube TV
+                  </GlassPopoverClose>
+                </div>
+              </GlassPopoverContent>
+            </GlassPopover>
+          ) : (
+            <button
+              type="button"
+              className="yt-tv-btn"
+              aria-label="Kết nối YouTube TV"
+              title="Kết nối YouTube TV để xem feed cá nhân"
+              disabled={tvPolling || tvDisconnecting}
+              onClick={() => void startTvLogin()}
+            >
+              <Tv size={16} />
+            </button>
+          )}
         </div>
       </div>
 
@@ -2635,6 +2668,7 @@ export const YouTubeView = memo(function YouTubeView({
             }
           >
             <WatchVideoPlayer
+              openIntentEpoch={openVideoEpoch.current}
               video={watching}
               title={watchDetail?.title || watching.title}
               channelName={watchChannelName}
@@ -2789,6 +2823,7 @@ const WatchVideoPlayer = ShakaVideoPlayer;
 const inlineVideoSurface = createInlineVideoSurfaceWriter(backend.setVideoSurface);
 
 function ShakaVideoPlayer({
+  openIntentEpoch,
   video,
   title,
   channelName,
@@ -2814,6 +2849,7 @@ function ShakaVideoPlayer({
   onPauseAudio,
   onNotify,
 }: {
+  openIntentEpoch: number;
   video: YtVideo;
   title: string;
   channelName: string;
@@ -2846,6 +2882,9 @@ function ShakaVideoPlayer({
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
   const playAllowedRef = useRef(true);
+  const initialIntentRef = useRef(openIntentEpoch);
+  initialIntentRef.current = openIntentEpoch;
+  const retryIntentRef = useRef(0);
   const lastPauseSignalRef = useRef(pauseSignal);
   const pauseSignalRef = useRef(pauseSignal);
   pauseSignalRef.current = pauseSignal;
@@ -3512,8 +3551,9 @@ function ShakaVideoPlayer({
   }, [isFullscreen, menuOpen, moreOpen, applyFullscreen, duration]);
 
   const launchNativeVideo = useCallback(
-    async (opts?: { forceRefresh?: boolean; show?: boolean; allowReuse?: boolean }) => {
+    async (opts?: { forceRefresh?: boolean; show?: boolean; allowReuse?: boolean; intentEpoch?: number }) => {
       if (!nativeMedia) return;
+      const sleepEpoch = opts?.intentEpoch ?? androidSleepFence.capture();
       const targetId = `yt:${video.id}`;
       const req = ++nativeReqRef.current;
       const myLaunchSeq = ++nativeLaunchSeqRef.current;
@@ -3532,9 +3572,11 @@ function ShakaVideoPlayer({
         pauseSignalRef.current !== pauseAtStart;
 
       try {
+        // This response may belong to an epoch newer than the tap: use it only
+        // to inspect the player, never to upgrade this request's intent.
+        const existing = await backend.player("state").catch(() => null);
+        if (stale()) return;
         if (opts?.allowReuse) {
-          const existing = await backend.player("state").catch(() => null);
-          if (stale()) return;
           if (
             existing &&
             existing.source === "youtube-video" &&
@@ -3613,7 +3655,7 @@ function ShakaVideoPlayer({
         onPauseAudioRef.current();
         await enqueueNativePlaybackWrite(async () => {
           if (stale()) return;
-          await backend.startVideo(
+          const started = await backend.startVideo(
             {
               id: targetId,
               title: titleRef.current,
@@ -3625,7 +3667,20 @@ function ShakaVideoPlayer({
             res,
             video.isLive,
             opts?.show ?? true,
+            sleepEpoch,
           );
+          if (started === false) {
+            // Expiry won the race. Do not touch a newer selection or surface.
+            if (!stale()) {
+              nativeOwnedRef.current = nativeStartedRef.current = false;
+              loadingRef.current = false;
+              setPlaying(false);
+              setLoading(false);
+              setBuffering(false);
+              onNotifyRef.current("Hẹn giờ đã hết. Nhấn Phát để phát lại.");
+            }
+            return;
+          }
           if (stale()) {
             // Native may already have applied the stale write. Pause it before
             // releasing the queue, so this cannot pause the newer selection.
@@ -3732,6 +3787,7 @@ function ShakaVideoPlayer({
 
     if (nativeMedia) {
       void launchNativeVideo({
+        intentEpoch: nativeRetrySeq > 0 ? retryIntentRef.current : initialIntentRef.current,
         forceRefresh: nativeRetrySeq > 0,
         allowReuse: nativeRetrySeq === 0,
         show: true,
@@ -4586,8 +4642,16 @@ function ShakaVideoPlayer({
       }
       onPauseAudioRef.current();
       if (nativeMedia) {
+        const epochAtTap = androidSleepFence.capture();
+        const targetId = `yt:${video.id}`;
+        const tapPauseSignal = pauseSignalRef.current;
         setPlaying(true);
-        void backend.player("video_control", { id: `yt:${video.id}`, command: "play" }).catch(() => {});
+        void backend.player("video_control", { id: targetId, command: "play" }).then((st) => {
+          if (st && typeof st.sleepEpoch === "number" && st.sleepEpoch > epochAtTap && !st.playing && nativeMountedRef.current && video.id === videoIdRef.current && pauseSignalRef.current === tapPauseSignal) {
+            setPlaying(false);
+            onNotifyRef.current("Hẹn giờ đã hết. Nhấn Phát để phát lại.");
+          }
+        }).catch(() => {});
       } else {
         void videoRef.current?.play().catch(() => {});
       }
@@ -5290,9 +5354,17 @@ function ShakaVideoPlayer({
                       onClick={() => {
                         livePausedRef.current = false;
                         if (nativeMedia) {
+                          const epochAtTap = androidSleepFence.capture();
+                          const tapPauseSignal = pauseSignalRef.current;
                           setPlaying(true);
                           void backend
                             .player("video_control", { id: `yt:${video.id}`, command: "live_edge" })
+                            .then((st) => {
+                              if (st && typeof st.sleepEpoch === "number" && st.sleepEpoch > epochAtTap && !st.playing && nativeMountedRef.current && video.id === videoIdRef.current && pauseSignalRef.current === tapPauseSignal) {
+                                setPlaying(false);
+                                onNotifyRef.current("Hẹn giờ đã hết. Nhấn Phát để phát lại.");
+                              }
+                            })
                             .catch(() => {});
                         } else {
                           seekTo(hlsRef.current?.liveSyncPosition ?? liveWindow.end - 12);
@@ -5878,6 +5950,7 @@ function ShakaVideoPlayer({
                   setBuffering(true);
                   livePausedRef.current = false;
                   if (nativeMedia) {
+                    retryIntentRef.current = androidSleepFence.capture();
                     setNativeRetry((prev) => ({ id: video.id, seq: (prev.id === video.id ? prev.seq : 0) + 1 }));
                     return;
                   }

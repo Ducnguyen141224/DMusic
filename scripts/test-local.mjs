@@ -1,5 +1,6 @@
 import { chromium, expect } from "@playwright/test";
-import { resolve } from "node:path";
+import { localAudioFixture } from "./audio-fixture.mjs";
+const base = process.env.DMUSIC_BASE_URL || "http://127.0.0.1:1420";
 
 const cdp = process.env.DMUSIC_CDP_URL;
 const browser = cdp
@@ -9,7 +10,9 @@ const page = cdp
   ? browser
       .contexts()[0]
       .pages()
-      .find((p) => p.url().includes(":1420"))
+      .find((p) => {
+        try { return new URL(p.url()).host === new URL(base).host; } catch { return false; }
+      })
   : await browser.newPage();
 if (!page) throw new Error("Không tìm thấy WebView DMusic.");
 const track = "DMusic local test";
@@ -31,14 +34,14 @@ try {
   if (!cdp) {
     // This pass exercises local features even when all external assets are offline.
     await page.route("**/*", (route) =>
-      route.request().url().startsWith("http://127.0.0.1:1420/")
+      route.request().url().startsWith(base + "/")
         ? route.continue()
         : route.abort(),
     );
-    await page.goto("http://127.0.0.1:1420", { waitUntil: "domcontentloaded" });
+    await page.goto(base, { waitUntil: "domcontentloaded" });
     await page
       .locator('input[type=file][accept^="audio/"]')
-      .setInputFiles(resolve("test-results", `${track}.wav`));
+      .setInputFiles(localAudioFixture());
   } else {
     await page
       .locator(".main-nav")

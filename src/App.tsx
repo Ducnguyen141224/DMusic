@@ -1,3 +1,4 @@
+import { MAX_BACKUP_BYTES, backupSizeNotice } from "./backupLimits";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -63,7 +64,6 @@ import {
 } from "lucide-react";
 import {
   DEFAULT_GLASS_TUNING,
-  GlassActionButton,
   GlassButton,
   GlassButtonGroup,
   GlassButtonGroupItem,
@@ -534,9 +534,14 @@ export default function App() {
   const [homeRec, setHomeRec] = useState<HomeRecommendations | null>(null);
   const [homeRecLoading, setHomeRecLoading] = useState(false);
   const [homeRecResetKey, setHomeRecResetKey] = useState(0);
+  const historyRevision = useRef(0);
+  const acceptDiscoverRecommendations = useCallback((rec: HomeRecommendations) => {
+    if (historyRevision.current === homeRecResetKey) setHomeRec(rec);
+  }, [homeRecResetKey]);
   const [appVersion, setAppVersion] = useState("0.6.0");
   const [ytMiniActive, setYtMiniActive] = useState(false);
   const [ytWatchOpen, setYtWatchOpen] = useState(false);
+  const showRightPanel = rightOpen && (page !== "youtube" || Boolean(query.trim()));
   const [ytPauseSignal, setYtPauseSignal] = useState(0);
   const [ytMounted, setYtMounted] = useState(false);
   const [playbackSource, setPlaybackSource] = useState<"music" | "youtube">("music");
@@ -599,20 +604,25 @@ export default function App() {
     trackId: string;
     url: string;
     ready: boolean;
+    crossfadeFailed?: boolean;
     deck: "A" | "B";
     crossOrigin: boolean;
   } | null>(null);
   const preloadingForIdRef = useRef<string | null>(null);
   const crossfadingRef = useRef(false);
+  const crossfadeEpoch = useRef(0);
   const crossfadeCleanupRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchBoxRef = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const importPicker = useRef<HTMLInputElement>(null);
+  const backupBusy = useRef(false);
+  const [exportingBackup, setExportingBackup] = useState(false);
   const libraryWrites = useRef(Promise.resolve());
   const pendingPlayback = useRef(0);
+  const desktopPlayIntent = useRef(0);
   const nativeReady = useRef("");
   const nativeStarting = useRef(false);
-  const nativeSleepActive = useRef(false);
+  const nativeSleepState = useRef<{ epoch: number; armed: boolean } | null>(null);
   const lastAndroidCycleEndId = useRef<string | null>(null);
   const lastPrevPressAt = useRef(0);
   const discoveryFetchingRef = useRef<string | null>(null);
@@ -852,6 +862,7 @@ export default function App() {
   useEffect(() => {
     if (!native) return;
     let active = true;
+    const revision = historyRevision.current;
     void Promise.allSettled([
       backend.library().then((state) => {
         if (active) applyLibrary(state);
@@ -864,7 +875,7 @@ export default function App() {
         if (active) showNotice(backendMessage(error));
       }),
       backend.history().then((ids) => {
-        if (active) setHistory((previous) => previous.length ? previous : ids);
+        if (active && historyRevision.current === revision) setHistory((previous) => previous.length ? previous : ids);
       }),
     ]).then(() => { if (active) setDiscoverReady(true); });
     void backend
@@ -1008,7 +1019,7 @@ export default function App() {
     void backend
       .homeRecommendations(new Date().getHours(), false)
       .then((rec) => {
-        if (!active) return;
+        if (!active || historyRevision.current !== revision) return;
         setHomeRec(rec);
         const initialPool = [
           ...rec.shortcuts,
@@ -1018,7 +1029,7 @@ export default function App() {
         if (initialPool.length) selectFirstPlayable(initialPool);
       })
       .catch(() => {})
-      .finally(() => { if (active) setHomeRecLoading(false); });
+      .finally(() => { if (active && historyRevision.current === revision) setHomeRecLoading(false); });
     const updateTimer = window.setTimeout(() => {
       if (!active) return;
       void backend
@@ -1115,6 +1126,7 @@ export default function App() {
   }
 
   function cancelCrossfade() {
+    crossfadeEpoch.current++;
     if (crossfadeCleanupRef.current) {
       clearTimeout(crossfadeCleanupRef.current);
       crossfadeCleanupRef.current = null;
@@ -1133,7 +1145,8 @@ export default function App() {
     }
     if (wasFading) {
       const standby = getDeckEl(getStandbyDeck());
-      if (standby && !standby.paused) {
+      if (standby) {
+        // pause() also aborts a pending play() that has not emitted “playing” yet.
         standby.pause();
         standby.currentTime = 0;
       }
@@ -1164,6 +1177,7 @@ export default function App() {
   }, []);
 
   const pauseAudio = useCallback((pauseNative = true) => {
+    desktopPlayIntent.current++;
     cancelCrossfade();
     audio.current?.pause();
     standbyAudio.current?.pause();
@@ -1332,6 +1346,7 @@ export default function App() {
   }, [repeatMode, autoRadio, discoveryMode]);
   useEffect(() => {
     localStorage.setItem("dmusic-crossfade-enabled", JSON.stringify(crossfadeEnabled));
+    if (!crossfadeEnabled && crossfadingRef.current) cancelCrossfade();
   }, [crossfadeEnabled]);
   useEffect(() => {
     localStorage.setItem("dmusic-glass-tuning", JSON.stringify(glassTuning));
@@ -1419,6 +1434,7 @@ export default function App() {
   useEffect(() => {
     const urls = objectUrls.current;
     return () => {
+      if (crossfadingRef.current) cancelCrossfade();
       urls.forEach(URL.revokeObjectURL);
       detachHlsDeck("A");
       detachHlsDeck("B");
@@ -1429,12 +1445,12 @@ export default function App() {
   useEffect(() => {
     document.documentElement.classList.toggle(
       "yt-suppress-native-surface",
-      fullPlayer || (android && rightTab === "queue"),
+      fullPlayer || (android && showRightPanel && rightTab === "queue"),
     );
     return () => {
       document.documentElement.classList.remove("yt-suppress-native-surface");
     };
-  }, [fullPlayer, rightTab]);
+  }, [fullPlayer, showRightPanel, rightTab]);
 
   useEffect(() => {
     if (!fullPlayer) return;
@@ -1467,11 +1483,13 @@ export default function App() {
     setCollection(null);
     setSelectedPlaylist(null);
     setQuery("");
-    if (next === "history")
+    if (next === "history") {
+      const revision = historyRevision.current;
       void backend
         .history()
-        .then(setHistory)
+        .then((ids) => { if (historyRevision.current === revision) setHistory(ids); })
         .catch((error) => showNotice(backendMessage(error)));
+    }
   }
 
   // Record view changes, not individual keystrokes or playback updates.
@@ -1490,7 +1508,7 @@ export default function App() {
     if (playlistEdit) { setPlaylistEdit(null); return true; }
     if (creating) { setCreating(false); return true; }
     if (openTrackMenu) { setOpenTrackMenu(null); return true; }
-    if (rightOpen && rightTab === "queue" && window.matchMedia("(max-width: 1100px)").matches) {
+    if (showRightPanel && rightTab === "queue" && window.matchMedia("(max-width: 1100px)").matches) {
       setRightOpen(false);
       return true;
     }
@@ -1594,13 +1612,22 @@ export default function App() {
       );
       return;
     }
-    ensureWebAudio(activeDeckRef.current);
+    const intent = ++desktopPlayIntent.current;
+    const request = pendingPlayback.current;
+    const deck = activeDeckRef.current;
+    const player = getDeckEl(deck);
+    if (!player) return;
+    const stale = () => intent !== desktopPlayIntent.current || request !== pendingPlayback.current ||
+      playbackSourceRef.current !== "music" || activeDeckRef.current !== deck || getActiveAudio() !== player;
+    ensureWebAudio(deck);
     try {
       if (audioCtxRef.current?.state === "suspended") {
         await audioCtxRef.current.resume();
       }
-      await getActiveAudio()?.play();
+      if (stale()) return;
+      await player.play();
     } catch {
+      if (stale()) return;
       setPlaying(false);
       showNotice(
         directAudius(current)
@@ -1838,15 +1865,17 @@ export default function App() {
       return Promise.resolve();
     }
     if (homeRecLoading) return Promise.resolve();
+    const revision = historyRevision.current;
     setHomeRecLoading(true);
     return backend
       .homeRecommendations(new Date().getHours(), true)
       .then((rec) => {
+        if (historyRevision.current !== revision) return;
         setHomeRec(rec);
         showNotice("Đã làm mới đề xuất theo gu nghe của bạn.");
       })
-      .catch((e) => showNotice(backendMessage(e)))
-      .finally(() => setHomeRecLoading(false));
+      .catch((e) => { if (historyRevision.current === revision) showNotice(backendMessage(e)); })
+      .finally(() => { if (historyRevision.current === revision) setHomeRecLoading(false); });
   }, [homeRecLoading, showNotice]);
 
   const handlePullToRefresh = useCallback(async () => {
@@ -2034,7 +2063,7 @@ export default function App() {
   }
 
   async function prepareStandbyDeck(nextTrack: Track | null) {
-    if (android || !nextTrack || nextTrack.id === "idle") return;
+    if (android || crossfadingRef.current || !nextTrack || nextTrack.id === "idle") return;
     if (
       preloadedNextRef.current?.trackId === nextTrack.id ||
       preloadingForIdRef.current === nextTrack.id
@@ -2109,12 +2138,13 @@ export default function App() {
 
   function swapToPreloadedDeck(targetTrack: QueueEntry): boolean {
     const pre = preloadedNextRef.current;
-    if (!pre || pre.trackId !== targetTrack.id) return false;
+    if (!pre || pre.crossfadeFailed || pre.trackId !== targetTrack.id) return false;
     const targetEl = getDeckEl(pre.deck);
     if (!targetEl || (!targetEl.src && !hlsDecksRef.current[pre.deck])) return false;
 
     const oldEl = getActiveAudio();
     const request = ++pendingPlayback.current;
+    const intent = desktopPlayIntent.current;
     activeDeckRef.current = pre.deck;
     preloadedNextRef.current = null;
     preloadingForIdRef.current = null;
@@ -2147,69 +2177,87 @@ export default function App() {
     playbackTimeStore.setTime(0, dur);
     void ctx?.resume().catch(() => {});
     void targetEl.play().catch(() => {
-      if (request === pendingPlayback.current) {
-        void playCurrent();
+      if (request === pendingPlayback.current && intent === desktopPlayIntent.current) {
+        setPlaying(false);
+        showNotice("Chưa phát được bài tiếp theo. Hãy bấm Phát để thử lại.");
       }
     });
     return true;
   }
 
-  function startSoftCrossfade(targetTrack: QueueEntry, remainingSec: number): boolean {
+  async function startSoftCrossfade(targetTrack: QueueEntry) {
     const pre = preloadedNextRef.current;
-    if (!pre || pre.trackId !== targetTrack.id) return false;
-    const targetEl = getDeckEl(pre.deck);
+    if (!pre || pre.crossfadeFailed || pre.trackId !== targetTrack.id || crossfadingRef.current) return;
     const oldDeck = activeDeckRef.current;
     const oldEl = getDeckEl(oldDeck);
-    if (!targetEl || !oldEl || targetEl === oldEl || targetEl.readyState < 2) return false;
-
-    crossfadingRef.current = true;
-    ensureWebAudio("A");
-    ensureWebAudio("B");
+    const targetEl = getDeckEl(pre.deck);
+    if (!oldEl || !targetEl || oldEl === targetEl || oldEl.paused || targetEl.readyState < 2) return;
+    ensureWebAudio(oldDeck);
+    ensureWebAudio(pre.deck);
     const ctx = audioCtxRef.current;
-    const inNode = pre.deck === "A" ? deckNodesRef.current.A : deckNodesRef.current.B;
-    const outNode = oldDeck === "A" ? deckNodesRef.current.A : deckNodesRef.current.B;
-    const fadeSec = Math.max(0.4, Math.min(CROSSFADE_DURATION_SEC, remainingSec));
+    const incoming = deckNodesRef.current[pre.deck]?.gain.gain;
+    const outgoing = deckNodesRef.current[oldDeck]?.gain.gain;
+    if (!ctx || !incoming || !outgoing) return; // ordinary end-of-track handoff
 
-    if (ctx && inNode && outNode) {
-      const now = ctx.currentTime;
-      inNode.gain.gain.cancelScheduledValues(now);
-      inNode.gain.gain.setValueAtTime(0.001, now);
-      inNode.gain.gain.linearRampToValueAtTime(1, now + fadeSec);
-      outNode.gain.gain.cancelScheduledValues(now);
-      outNode.gain.gain.setValueAtTime(outNode.gain.gain.value || 1, now);
-      outNode.gain.gain.linearRampToValueAtTime(0.0001, now + fadeSec);
+    const epoch = ++crossfadeEpoch.current;
+    crossfadingRef.current = true;
+    // Do not fade out the current song or move the queue until the browser
+    // confirms that the standby deck actually started.
+    incoming.cancelScheduledValues(ctx.currentTime);
+    incoming.setValueAtTime(0, ctx.currentTime);
+    targetEl.volume = volume;
+    try {
+      if (ctx.state === "suspended") await ctx.resume();
+      if (epoch !== crossfadeEpoch.current) return;
+      await targetEl.play();
+    } catch {
+      if (epoch === crossfadeEpoch.current) {
+        pre.crossfadeFailed = true; // no retry loop on every timeupdate
+        cancelCrossfade();
+      }
+      return;
     }
+    // A cancelled promise may settle after the same element has been reused.
+    // Never pause or reset a deck from an older attempt in that case.
+    if (epoch !== crossfadeEpoch.current) return;
+    const result = advanceNext(queueStateRef.current, "ended");
+    if (pre !== preloadedNextRef.current || activeDeckRef.current !== oldDeck ||
+        oldEl.paused || oldEl.ended || result.action !== "play" || result.track.id !== pre.trackId) {
+      cancelCrossfade();
+      return;
+    }
+    const remaining = (Number.isFinite(oldEl.duration) ? oldEl.duration : duration) - oldEl.currentTime;
+    const fadeSec = Math.max(0.05, Math.min(CROSSFADE_DURATION_SEC, remaining));
+    const now = ctx.currentTime;
+    incoming.setValueAtTime(0, now);
+    incoming.linearRampToValueAtTime(1, now + fadeSec);
+    outgoing.cancelScheduledValues(now);
+    outgoing.setValueAtTime(1, now);
+    outgoing.linearRampToValueAtTime(0, now + fadeSec);
 
+    flushPlayEvent(true); // capture the outgoing track's real counter before resetting it
     activeDeckRef.current = pre.deck;
     preloadedNextRef.current = null;
     preloadingForIdRef.current = null;
     recordedTrack.current = null;
     recorded30sTrack.current = null;
-    heard.current = { last: 0, total: 0 };
-
-    targetEl.volume = volume;
-    const dur = Number.isFinite(targetEl.duration) ? targetEl.duration : targetTrack.duration;
-    setCurrent({ ...targetTrack, url: pre.url });
+    heard.current = { last: targetEl.currentTime, total: 0 };
+    const dur = Number.isFinite(targetEl.duration) ? targetEl.duration : result.track.duration;
+    setCurrent({ ...result.track, url: pre.url });
     setDuration(dur);
-    playbackTimeStore.setTime(0, dur);
-    void ctx?.resume().catch(() => {});
-    void targetEl.play().catch(() => {});
+    playbackTimeStore.setTime(targetEl.currentTime, dur);
+    setPlaying(true);
+    commitQueueState(result.state, false);
 
-    if (crossfadeCleanupRef.current) clearTimeout(crossfadeCleanupRef.current);
     crossfadeCleanupRef.current = setTimeout(() => {
+      if (epoch !== crossfadeEpoch.current) return;
       crossfadeCleanupRef.current = null;
-      crossfadingRef.current = false;
       oldEl.pause();
       oldEl.currentTime = 0;
-      const c = audioCtxRef.current;
-      const oNode = oldDeck === "A" ? deckNodesRef.current.A : deckNodesRef.current.B;
-      if (c && oNode) {
-        oNode.gain.gain.cancelScheduledValues(c.currentTime);
-        oNode.gain.gain.setValueAtTime(1, c.currentTime);
-      }
+      outgoing.cancelScheduledValues(ctx.currentTime);
+      outgoing.setValueAtTime(1, ctx.currentTime);
+      crossfadingRef.current = false;
     }, Math.round(fadeSec * 1000) + 60);
-
-    return true;
   }
 
   function handleEndOfCycleRadio(seed: Track) {
@@ -2261,7 +2309,7 @@ export default function App() {
   function choose(
     track: Track,
     list?: Track[],
-    options?: { radio?: boolean; preserveQueueOrder?: boolean },
+    options?: { radio?: boolean; preserveQueueOrder?: boolean; previousAlreadyRecorded?: boolean },
   ) {
     ytControls.current?.pause();
     playbackSourceRef.current = "music";
@@ -2270,7 +2318,7 @@ export default function App() {
     preloadedNextRef.current = null;
     preloadingForIdRef.current = null;
     setYtPauseSignal((n) => n + 1);
-    if (current.id !== track.id) {
+    if (current.id !== track.id && !options?.previousAlreadyRecorded) {
       flushPlayEvent(false);
     }
     const request = ++pendingPlayback.current;
@@ -2510,12 +2558,7 @@ export default function App() {
       nextUp &&
       preloadedNextRef.current?.trackId === nextUp.id
     ) {
-      const res = advanceNext(queueStateRef.current, "ended");
-      if (res.action === "play" && startSoftCrossfade(res.track, remaining)) {
-        flushPlayEvent(true);
-        commitQueueState(res.state, false);
-        return;
-      }
+      void startSoftCrossfade(nextUp);
     }
 
     if (
@@ -2540,6 +2583,7 @@ export default function App() {
     }
     if (recordedTrack.current === current.id) return;
     recordedTrack.current = current.id;
+    const revision = historyRevision.current;
     void backend
       .record(current.id)
       .then(async () => {
@@ -2547,6 +2591,7 @@ export default function App() {
           backend.history(),
           backend.library(),
         ]);
+        if (historyRevision.current !== revision) return;
         setHistory(historyIds);
         setLibraryTracks(library.tracks.map(decorate));
       })
@@ -2554,31 +2599,44 @@ export default function App() {
   }
 
   async function exportBackup() {
-    if (native) {
-      try { if (await backend.saveBackup()) showNotice("Đã lưu bản sao lưu thư viện."); }
-      catch (error) { showNotice(backendMessage(error)); }
-      return;
+    if (backupBusy.current) return;
+    backupBusy.current = true;
+    setExportingBackup(true);
+    try {
+      if (native) {
+        // A dismissed picker resolves false; only an actual write deserves a success notice.
+        if (await backend.saveBackup()) showNotice("Đã lưu bản sao lưu thư viện.");
+        return;
+      }
+      const blob = new Blob([
+        JSON.stringify({ version: 1, favorites, playlists, auraTheme, glassTuning }, null, 2),
+      ], { type: "application/json" });
+      if (blob.size > MAX_BACKUP_BYTES) {
+        showNotice(backupSizeNotice);
+        return;
+      }
+      const url = URL.createObjectURL(blob);
+      try {
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "dmusic-ui-backup-v1.json";
+        link.click();
+        showNotice("Đã yêu cầu tải bản sao lưu.");
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(url), 2000);
+      }
+    } catch (error) {
+      showNotice(backendMessage(error));
+    } finally {
+      backupBusy.current = false;
+      setExportingBackup(false);
     }
-    const payload = native
-      ? await backend.export()
-      : { version: 1, favorites, playlists, auraTheme, glassTuning };
-    const url = URL.createObjectURL(
-      new Blob([JSON.stringify(payload, null, 2)], {
-        type: "application/json",
-      }),
-    );
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = native
-      ? "dmusic-backup-v1.json"
-      : "dmusic-ui-backup-v1.json";
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 2000);
   }
 
   async function importBackup(file: File) {
-    if (file.size > 2_000_000) {
-      showNotice("File dự phòng vượt quá 2 MB.");
+    // Reject oversized input before allocating a JS string or sending it over IPC.
+    if (file.size > MAX_BACKUP_BYTES) {
+      showNotice(backupSizeNotice);
       return;
     }
     try {
@@ -2602,6 +2660,7 @@ export default function App() {
         .catch((e) => showNotice(backendMessage(e)));
       return;
     }
+    if (crossfadingRef.current) cancelCrossfade();
     const cur = queueStateRef.current;
     if (!cur.playQueue.length) return;
     if (offset < 0) {
@@ -2636,9 +2695,11 @@ export default function App() {
     // Manual Next ALWAYS advances past Repeat One instead of trapping user.
     const nextRes = advanceNext(cur, "manual");
     if (nextRes.action === "play") {
+      // Both preloaded and on-demand manual skips have exactly one outgoing event.
+      if (current.id !== nextRes.track.id) flushPlayEvent(false);
       commitQueueState(nextRes.state, false);
       if (!swapToPreloadedDeck(nextRes.track)) {
-        choose(nextRes.track, undefined, { preserveQueueOrder: true });
+        choose(nextRes.track, undefined, { preserveQueueOrder: true, previousAlreadyRecorded: true });
       }
     } else if (nextRes.action === "request_radio") {
       handleEndOfCycleRadio(nextRes.seed);
@@ -2650,6 +2711,7 @@ export default function App() {
 
   function handleTrackEnded(deck: "A" | "B") {
     if (deck !== activeDeckRef.current) return;
+    if (crossfadingRef.current) cancelCrossfade();
     const activeEl = getDeckEl(deck);
     const cur = queueStateRef.current;
     const res = advanceNext(cur, "ended");
@@ -2664,7 +2726,7 @@ export default function App() {
     if (res.action === "play") {
       commitQueueState(res.state, false);
       if (!swapToPreloadedDeck(res.track)) {
-        choose(res.track, undefined, { preserveQueueOrder: true });
+        choose(res.track, undefined, { preserveQueueOrder: true, previousAlreadyRecorded: true });
       }
       return;
     }
@@ -2844,7 +2906,6 @@ export default function App() {
     if (!android) setSleepRevision((revision) => revision + 1);
     if (android) {
       setSleepRemainingSec(minutes ? minutes * 60 : null);
-      nativeSleepActive.current = Boolean(minutes);
       void backend
         .player("sleep", { seconds: (minutes ?? 0) * 60 })
         .catch((e) => showNotice(backendMessage(e)));
@@ -2883,6 +2944,15 @@ export default function App() {
       },
       true,
     );
+  }
+  function openWidgetFullPlayer(tab: FullPlayerTab = "playing") {
+    if (android && playbackSourceRef.current === "youtube") {
+      if (tab === "lyrics") showNotice("Lời bài hát không khả dụng khi đang phát video YouTube.");
+      else navigate("youtube");
+      return;
+    }
+    setFullPlayerTab(tab);
+    setFullPlayer(true);
   }
   nativeActions.current = {
     togglePlay,
@@ -2926,10 +2996,7 @@ export default function App() {
     playMix: playPersonalMix,
     playFavorites: playFavoritesList,
     playPlaylistById,
-    openLyrics: () => {
-      setFullPlayerTab("lyrics");
-      setFullPlayer(true);
-    },
+    openLyrics: () => openWidgetFullPlayer("lyrics"),
   };
   useEffect(() => {
     if (!current.id || current.id === "idle") {
@@ -3288,13 +3355,17 @@ export default function App() {
         setNativeVideoLive(previous => previous === videoLive ? previous : videoLive);
         const nextSleep = state.sleepRemaining > 0 ? state.sleepRemaining : null;
         setSleepRemainingSec(prev => prev === nextSleep ? prev : nextSleep);
-        if (state.sleepRemaining > 0) nativeSleepActive.current = true;
-        else if (nativeSleepActive.current) {
-          nativeSleepActive.current = false;
+        // Only the service's actual timer callback advances the epoch. Canceling,
+        // rescheduling, or seeing <1 second left must not cancel a playback intent.
+        const epoch = state.sleepEpoch ?? 0;
+        const previousSleep = nativeSleepState.current;
+        nativeSleepState.current = { epoch, armed: nextSleep !== null };
+        if (previousSleep?.armed && nextSleep === null) setSleepMinutesState(null);
+        if (previousSleep && previousSleep.epoch !== epoch) {
           pendingPlayback.current++;
           nativeStarting.current = false;
           autoRadioGenRef.current++;
-          setSleepMinutesState(null);
+          if (nextSleep === null) setSleepMinutesState(null);
         }
         const controlledVideo = state.source === "youtube-video" && ytControls.current !== null;
         if (state.id && !nativeStarting.current && !controlledVideo) {
@@ -3324,7 +3395,10 @@ export default function App() {
           setDuration(prev => Math.abs(prev - state.duration) < 0.5 ? prev : state.duration);
           if (state.position >= 5 && recordedTrack.current !== state.id) {
             recordedTrack.current = state.id;
-            void backend.record(state.id).then(() => backend.history()).then(setHistory).catch(() => {});
+            const revision = historyRevision.current;
+            void backend.record(state.id).then(() => backend.history()).then((ids) => {
+              if (historyRevision.current === revision) setHistory(ids);
+            }).catch(() => {});
           }
         }
         if (state.error && state.error !== nativeError.current) { nativeError.current = state.error; showNotice(`Không phát được nguồn nhạc (${state.error}). Hãy thử lại hoặc chọn bài khác.`); }
@@ -3396,10 +3470,7 @@ export default function App() {
     onPlayFavorites: playFavoritesList,
     onPlayPlaylist: playPlaylistById,
     onOpenWidgetStudio: () => navigate("widgets"),
-    onOpenFullPlayer: (tab: FullPlayerTab = "playing") => {
-      setFullPlayerTab(tab);
-      setFullPlayer(true);
-    },
+    onOpenFullPlayer: openWidgetFullPlayer,
   };
 
   function trackRows(list: Track[], options?: { radioOnSelect?: boolean }) {
@@ -3754,7 +3825,7 @@ export default function App() {
           libraryTracks={libraryTracks}
           history={history}
           favorites={favorites}
-          onHomeRec={setHomeRec}
+          onHomeRec={acceptDiscoverRecommendations}
           onFilter={setDiscoverFilter}
           onOpenSettings={() => navigate("settings")}
           onScrollToTop={scrollToTop}
@@ -4044,23 +4115,17 @@ export default function App() {
                 ? "Sao lưu yêu thích và playlist thành JSON. Tệp nhạc trên thiết bị được giữ riêng."
                 : "Xuất dữ liệu dùng thử thành JSON."}
             </p>
-            <GlassActionButton
+            <GlassButton
               size="md"
               material="tinted"
               className="bg-[#d83943] text-white"
-              pendingLabel="Đang xuất file"
-              successLabel="Đã xuất JSON"
-              resetAfter={2400}
+              aria-busy={exportingBackup}
+              disabled={exportingBackup}
               icon={<ArrowDownToLine size={16} />}
-              onAction={() =>
-                exportBackup().catch((error) => {
-                  showNotice(backendMessage(error));
-                  throw error;
-                })
-              }
+              onClick={() => void exportBackup()}
             >
-              Xuất thư viện
-            </GlassActionButton>
+              {exportingBackup ? "Đang xuất file" : "Xuất thư viện"}
+            </GlassButton>
             {native && (
               <button
                 className="secondary-action"
@@ -4133,9 +4198,11 @@ export default function App() {
                   void backend
                     .clearHistory()
                     .then(() => {
+                      const revision = ++historyRevision.current;
                       setHistory([]);
                       setHomeRec(null);
-                      setHomeRecResetKey((k) => k + 1);
+                      setHomeRecLoading(false);
+                      setHomeRecResetKey(revision);
                     })
                     .catch((error) => showNotice(backendMessage(error)));
               }}
@@ -4800,7 +4867,6 @@ export default function App() {
       setActiveVolume(restored > 0 ? restored : 1);
     }
   };
-  const showRightPanel = rightOpen && (page !== "youtube" || Boolean(query.trim()));
 
   return (
     <GlassEffectsProvider

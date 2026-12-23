@@ -1,4 +1,6 @@
 use std::{
+    collections::HashSet,
+    io::{self, Write},
     path::Path,
     sync::{Mutex, MutexGuard},
 };
@@ -15,6 +17,8 @@ pub struct Store(Mutex<Connection>);
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod history_cache_tests;
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -57,6 +61,70 @@ pub struct Backup {
     library: Library,
     #[serde(default)]
     subscriptions: Vec<Subscription>,
+}
+
+// Raw UTF-8 file size (including whitespace/BOM), shared by native import and export.
+const MAX_BACKUP_BYTES: usize = 16 * 1024 * 1024;
+
+impl Backup {
+    fn validate(&self) -> Result<()> {
+        if self.version != 1
+            || self.library.playlists.len() > 500
+            || self.library.favorites.len() > 10_000
+            || self.library.tracks.len() > 10_000
+            || self.subscriptions.len() > 2000
+        {
+            return Err(AppError::InvalidInput);
+        }
+        for track in &self.library.tracks {
+            if !remote_track_id(&track.id)
+                || track.title.trim().is_empty()
+                || track.title.len() > 512
+                || track.artist.len() > 512
+                || track.album.len() > 512
+                || track.image.len() > 2048
+                || (!track.image.is_empty() && !safe_artwork(&track.image))
+            {
+                return Err(AppError::InvalidInput);
+            }
+        }
+        for playlist in &self.library.playlists {
+            if !valid_id(&playlist.id, 64) || playlist.ids.len() > 10_000 {
+                return Err(AppError::InvalidInput);
+            }
+            validate_name(&playlist.name)?;
+        }
+        for sub in &self.subscriptions {
+            let handle = sub.handle.trim();
+            if !valid_channel_id(&sub.channel_id)
+                || (!sub.avatar.is_empty() && (sub.avatar.len() > 2048 || !safe_artwork(&sub.avatar)))
+                || handle.chars().count() > 80
+                || handle.chars().any(char::is_control)
+            {
+                return Err(AppError::InvalidInput);
+            }
+            validate_name(&sub.name)?;
+        }
+        Ok(())
+    }
+
+    pub fn document(&self) -> Result<Vec<u8>> {
+        // Stop while serializing, not after allocating an arbitrarily large JSON document.
+        struct BoundedBytes(Vec<u8>);
+        impl Write for BoundedBytes {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if bytes.len() > MAX_BACKUP_BYTES - self.0.len() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "backup too large"));
+                }
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        let mut out = BoundedBytes(Vec::new());
+        serde_json::to_writer_pretty(&mut out, self).map_err(|_| AppError::BackupTooLarge)?;
+        Ok(out.0)
+    }
 }
 
 fn track_row(row: &Row<'_>) -> rusqlite::Result<Track> {
@@ -117,6 +185,15 @@ fn snapshot(db: &Connection) -> Result<Library> {
     })
 }
 
+// All asynchronous readers in this database share one revision, including other windows/processes.
+fn history_revision(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT COALESCE((SELECT CAST(value_json AS INTEGER) FROM settings WHERE key='history_revision'),0)",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 fn validate_name(name: &str) -> Result<&str> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
@@ -125,14 +202,15 @@ fn validate_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
+fn is_demo_track(id: &str) -> bool {
+    matches!(id, "demo-1" | "demo-2" | "demo-3" | "demo-4" | "demo-5" | "demo-6")
+}
+
 fn check_track(db: &Connection, id: &str) -> Result<()> {
     if !valid_track_id(id) {
         return Err(AppError::InvalidInput);
     }
-    if matches!(
-        id,
-        "demo-1" | "demo-2" | "demo-3" | "demo-4" | "demo-5" | "demo-6"
-    ) {
+    if is_demo_track(id) {
         return Ok(());
     }
     let exists: bool = db.query_row(
@@ -288,8 +366,29 @@ impl Store {
     }
 
     pub fn cache_put(&self, key: &str, payload: &str, tracks: &[Track]) -> Result<()> {
+        self.cache_put_guarded(key, payload, tracks, None).map(|_| ())
+    }
+
+    pub fn history_revision(&self) -> Result<i64> {
+        history_revision(&*self.db()?)
+    }
+
+    pub fn cache_home_if_current(
+        &self, revision: i64, key: &str, payload: &str, tracks: &[Track],
+    ) -> Result<bool> {
+        self.cache_put_guarded(key, payload, tracks, Some(revision))
+    }
+
+    fn cache_put_guarded(
+        &self, key: &str, payload: &str, tracks: &[Track], revision: Option<i64>,
+    ) -> Result<bool> {
         let mut db = self.db()?;
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(expected) = revision {
+            if history_revision(&tx)? != expected {
+                return Ok(false);
+            }
+        }
         for track in tracks {
             save_track(&tx, track)?;
         }
@@ -302,9 +401,9 @@ impl Store {
             [],
         )?;
         tx.execute("DELETE FROM search_cache WHERE key IN (SELECT key FROM search_cache ORDER BY saved_at DESC, rowid DESC LIMIT -1 OFFSET 120)", [])?;
-        tx.execute("DELETE FROM tracks WHERE rowid IN (SELECT rowid FROM tracks WHERE id LIKE 'ytm:%' OR id LIKE 'yt:%' OR id LIKE 'audius:%' ORDER BY rowid DESC LIMIT -1 OFFSET 12000) AND NOT EXISTS(SELECT 1 FROM favorites WHERE track_id=tracks.id) AND NOT EXISTS(SELECT 1 FROM playlist_tracks WHERE track_id=tracks.id) AND NOT EXISTS(SELECT 1 FROM history WHERE track_id=tracks.id) AND NOT EXISTS(SELECT 1 FROM play_events WHERE track_id=tracks.id)", [])?;
+        tx.execute("DELETE FROM tracks WHERE rowid IN (SELECT rowid FROM tracks WHERE id LIKE 'ytm:%' OR id LIKE 'yt:%' OR id LIKE 'audius:%' OR id LIKE 'sc:%' ORDER BY rowid DESC LIMIT -1 OFFSET 12000) AND local_path IS NULL AND NOT EXISTS(SELECT 1 FROM favorites WHERE track_id=tracks.id) AND NOT EXISTS(SELECT 1 FROM playlist_tracks WHERE track_id=tracks.id) AND NOT EXISTS(SELECT 1 FROM history WHERE track_id=tracks.id) AND NOT EXISTS(SELECT 1 FROM play_events WHERE track_id=tracks.id)", [])?;
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     pub fn cache_put_raw(&self, key: &str, payload: &str) -> Result<()> {
@@ -431,7 +530,7 @@ impl Store {
             }
             let mut owned = Vec::new();
             for sub in subs {
-                if !valid_channel_id(&sub.channel_id) || (!sub.avatar.is_empty() && !safe_artwork(&sub.avatar)) { return Err(AppError::InvalidInput); }
+                if !valid_channel_id(&sub.channel_id) || (!sub.avatar.is_empty() && (sub.avatar.len() > 2048 || !safe_artwork(&sub.avatar))) { return Err(AppError::InvalidInput); }
                 let name = validate_name(&sub.name)?;
                 let existed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM subscriptions WHERE channel_id=?1)", [&sub.channel_id], |r| r.get(0))?;
                 if !existed || previous.contains(&sub.channel_id) { owned.push(sub.channel_id.clone()); }
@@ -750,65 +849,62 @@ impl Store {
         let tx = db.transaction()?;
         tx.execute("DELETE FROM history", [])?;
         tx.execute("DELETE FROM play_events", [])?;
-        tx.execute("DELETE FROM search_cache WHERE key LIKE 'home_rec:%'", [])?;
+        tx.execute("DELETE FROM search_cache WHERE key GLOB 'home_rec:*'", [])?;
+        // Commit the invalidation and the deletes together, or neither on failure.
+        tx.execute(
+            "INSERT INTO settings(key,value_json) VALUES('history_revision','1') ON CONFLICT(key) DO UPDATE SET value_json=CAST(value_json AS INTEGER)+1",
+            [],
+        )?;
         tx.commit()?;
         Ok(())
     }
 
     pub fn export(&self) -> Result<Backup> {
         let mut library = self.library()?;
-        library.tracks.retain(|t| remote_track_id(&t.id));
         library.favorites.retain(|id| !id.starts_with("local:"));
         for playlist in &mut library.playlists {
             playlist.ids.retain(|id| !id.starts_with("local:"));
         }
+        // snapshot() also serves the app and includes history-only track metadata.
+        // A portable backup contains saved items, not listening history or unrelated titles.
+        let saved_ids: HashSet<&str> = library.favorites.iter().chain(
+            library.playlists.iter().flat_map(|playlist| &playlist.ids)
+        ).map(String::as_str).collect();
+        library.tracks.retain(|track| remote_track_id(&track.id) && saved_ids.contains(track.id.as_str()));
         let subscriptions = self.list_subscriptions()?;
-        Ok(Backup {
-            version: 1,
-            library,
-            subscriptions,
-        })
+        let backup = Backup { version: 1, library, subscriptions };
+        backup.validate()?;
+        // Standalone exports must restore into an empty library (not just this device).
+        let tracks: HashSet<&str> = backup.library.tracks.iter().map(|t| t.id.as_str()).collect();
+        for id in backup.library.favorites.iter().chain(backup.library.playlists.iter().flat_map(|p| &p.ids)) {
+            if !tracks.contains(id.as_str()) && !is_demo_track(id) {
+                return Err(AppError::InvalidInput);
+            }
+        }
+        Ok(backup)
     }
 
     pub fn import(&self, raw: &str) -> Result<Library> {
-        if raw.len() > 2_000_000 {
-            return Err(AppError::InvalidInput);
+        if raw.len() > MAX_BACKUP_BYTES {
+            return Err(AppError::BackupTooLarge);
         }
         let backup: Backup = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
             .map_err(|_| AppError::InvalidInput)?;
-        if backup.version != 1
-            || backup.library.playlists.len() > 500
-            || backup.library.favorites.len() > 10000
-            || backup.library.tracks.len() > 10000
-        {
-            return Err(AppError::InvalidInput);
-        }
+        backup.validate()?;
         let mut db = self.db()?;
         let tx = db.transaction()?;
         for track in &backup.library.tracks {
-            if !remote_track_id(&track.id)
-                || track.title.trim().is_empty()
-                || track.title.len() > 512
-                || track.artist.len() > 512
-                || track.album.len() > 512
-                || track.image.len() > 2048
-                || (!track.image.is_empty() && !safe_artwork(&track.image))
-            {
-                return Err(AppError::InvalidInput);
-            }
             save_track(&tx, track)?;
         }
-        for id in &backup.library.favorites {
+        // Favorites are exported newest first; inserts order ties by descending rowid.
+        for id in backup.library.favorites.iter().rev() {
             check_track(&tx, id)?;
             tx.execute("INSERT OR IGNORE INTO favorites(track_id) VALUES(?1)", [id])?;
         }
         for playlist in &backup.library.playlists {
-            if !valid_id(&playlist.id, 64) || playlist.ids.len() > 10000 {
-                return Err(AppError::InvalidInput);
-            }
             tx.execute(
                 "INSERT OR IGNORE INTO playlists VALUES(?1,?2)",
-                params![playlist.id, validate_name(&playlist.name)?],
+                params![playlist.id, playlist.name.trim()],
             )?;
             for id in &playlist.ids {
                 check_track(&tx, id)?;
@@ -816,16 +912,11 @@ impl Store {
             }
         }
         for sub in &backup.subscriptions {
-            if !valid_channel_id(&sub.channel_id) {
-                return Err(AppError::InvalidInput);
-            }
-            let name = validate_name(&sub.name)?;
-            if !sub.avatar.is_empty() && (sub.avatar.len() > 2048 || !safe_artwork(&sub.avatar)) {
-                return Err(AppError::InvalidInput);
-            }
+            let name = sub.name.trim();
+            let handle = sub.handle.trim();
             tx.execute(
                 "INSERT OR IGNORE INTO subscriptions(channel_id, name, avatar, handle) VALUES(?1, ?2, ?3, ?4)",
-                params![sub.channel_id, name, sub.avatar, sub.handle],
+                params![sub.channel_id, name, sub.avatar, handle],
             )?;
         }
         let library = snapshot(&tx)?;

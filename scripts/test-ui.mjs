@@ -8,7 +8,7 @@ const browser = await chromium.launch({ channel: process.env.DMUSIC_BROWSER || "
 const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
 const errors = [];
 page.on("pageerror", (e) => errors.push(e.message));
-const base = "http://127.0.0.1:1420";
+const base = process.env.DMUSIC_BASE_URL || "http://127.0.0.1:1420";
 
 try {
   await page.goto(base, { waitUntil: "domcontentloaded" });
@@ -168,7 +168,10 @@ try {
   await expect(page.locator(".yt-live-chat")).toBeVisible();
   await expect(page.locator(".yt-chat-row, .yt-chat-card").first()).toBeVisible();
   await page.locator(".yt-chat-mode-switch").getByRole("button", { name: "Tất cả", exact: true }).click();
-  await page.getByRole("button", { name: /Thu nhỏ/ }).first().click();
+  const minimizeWatch = page.locator(".yt-watch-topbar").getByRole("button", { name: "Quay lại", exact: true });
+  await expect(minimizeWatch).toHaveAttribute("title", /tiếp tục phát video thu nhỏ/);
+  await minimizeWatch.click();
+  await expect(page.locator(".yt-watch-page")).toHaveCount(0);
   await expect(page.locator(".yt-player-portal-host.is-minimized")).toBeVisible();
   await expect(page.locator(".yt-shell")).toBeVisible();
   // Miniplayer persists when switching to Home tab

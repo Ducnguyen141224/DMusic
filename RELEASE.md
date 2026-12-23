@@ -47,7 +47,7 @@ npm run build:windows
 npm run build:android
 ```
 
-Script Android mặc định dựng ARM64 và x86_64 trong cùng APK; có thể chỉ dựng ARM64 bằng `./scripts/build-android.ps1 -Targets aarch64`. Cần Android SDK/NDK, JDK của Android Studio, Rust targets tương ứng và libclang. Script Windows hiện dành cho toolchain LLVM MinGW đang sử dụng; xem README nếu dùng MSVC.
+Script Android mặc định dựng APK riêng cho ARM64 và x86_64, kèm APK universal cho updater cũ. Chỉ dựng ARM64 để thử bằng `./scripts/build-android.ps1 -Targets aarch64`, không dùng nó thay APK universal. Mỗi ABI phải có đúng `lib/<abi>/libdmusic_core.so`. Chạy `./scripts/test-apk-release.ps1` để thử bằng ZIP giả lập và `./scripts/publish-release.ps1 -ValidateOnly` để kiểm tra bộ file thật mà không phát hành. Khi phát hành bản sửa, dùng phiên bản/tag mới: script chỉ tạo release mới trong repo đã tồn tại, không ghi đè asset của bản cũ. Cần Android SDK/NDK, JDK của Android Studio, Rust targets tương ứng và libclang. Script Windows hiện dành cho toolchain LLVM MinGW đang sử dụng; xem README nếu dùng MSVC.
 
 Các file sau phải được giữ riêng và sao lưu an toàn để phát hành bản cập nhật cùng chữ ký:
 

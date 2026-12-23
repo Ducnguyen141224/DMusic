@@ -130,6 +130,7 @@ try {
           if (command === "get_home_recommendations") return { greeting: "Test", subtitle: "", shortcuts: [track], discover: [track], newReleases: [track], source: "live" };
           if (["get_history", "list_subscriptions", "catalog_radio", "youtube_sponsor_segments"].includes(command)) return [];
           if (["youtube_home", "youtube_trending", "youtube_search", "youtube_subscriptions_feed"].includes(command)) return { videos, channels: [], source: "live" };
+          if (command === "youtube_search_suggestions") return ["lofi đề xuất"];
           if (command === "youtube_watch") return { ...videos.find(v => v.id === args.id), description: "Video kiểm thử luồng phát", chapters: [], recommended: videos.filter(v => v.id !== args.id), source: "live" };
           if (command === "request_video_playback") return { kind: "direct", url: location.origin + "/__session_fixture.webm", subtitles: [] };
           if (command === "request_playback") return { kind: "stream", url: location.origin + "/__session_fixture.webm" };
@@ -140,7 +141,7 @@ try {
           if (command === "set_video_fullscreen") { window.fullscreenCalls.push(Boolean(args.enabled)); return null; }
           if (command === "set_video_surface") { window.surfaceUpdates.push(args.surface); return null; }
           if (command === "start_native_playback") { nativeState = { ...nativeState, id: args.id || track.id, title: track.title, artist: track.artist, source: "music", playing: !args.update, position: args.update ? nativeState.position : 0, duration: 90 }; nativeClock = Date.now(); return null; }
-          if (command === "start_native_video") { nativeState = { ...nativeState, ...args.track, source: "youtube-video", live: Boolean(args.live), playing: true, position: 0, duration: 90, buffering: false, ended: false, videoWidth: 1280, videoHeight: 720 }; nativeClock = Date.now(); return null; }
+          if (command === "start_native_video") { nativeState = { ...nativeState, ...args.track, source: "youtube-video", live: Boolean(args.live), playing: true, position: 0, duration: 90, buffering: false, ended: false, videoWidth: 1280, videoHeight: 720 }; nativeClock = Date.now(); return { started: true, sleepEpoch: 0 }; }
           if (command === "native_player") {
             const now = Date.now();
             if (nativeState.playing) nativeState.position += (now - nativeClock) / 1000;
@@ -257,7 +258,15 @@ try {
       );
       const ytWatchSearch = watchSearch.locator("input");
       await ytWatchSearch.fill("lofi");
-      await ytWatchSearch.press("Enter");
+      if (live) {
+        const option = watchSearch.getByRole("option", { name: "lofi đề xuất" });
+        await expect(option).toBeVisible();
+        await ytWatchSearch.press("Tab");
+        await expect(option).toBeFocused();
+        await option.press("Enter");
+      } else {
+        await ytWatchSearch.press("Enter");
+      }
       await expect(page.locator(".yt-player-portal-host")).toHaveClass(/is-minimized/);
       await expect(page.locator(".yt-watch-page")).toHaveCount(0);
       assert(await video.evaluate(v => v === window.sessionVideo && !v.paused));
