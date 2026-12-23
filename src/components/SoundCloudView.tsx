@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
@@ -77,6 +78,13 @@ export const SoundCloudCatalog = memo(function SoundCloudCatalog({
   const [error, setError] = useState("");
   const reqRef = useRef(0);
   const cleanQuery = query.trim();
+  const searchTimerRef = useRef<number | null>(null);
+  const clearPendingSearch = useCallback(() => {
+    if (searchTimerRef.current !== null) {
+      window.clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = null;
+    }
+  }, []);
 
   const load = useCallback(
     async (refresh: boolean) => {
@@ -117,17 +125,21 @@ export const SoundCloudCatalog = memo(function SoundCloudCatalog({
     setResults(undefined);
     setError("");
     setLoading(Boolean(cleanQuery));
-    const timer = window.setTimeout(() => void load(false), cleanQuery ? 380 : 0);
+    searchTimerRef.current = window.setTimeout(() => {
+      searchTimerRef.current = null;
+      void load(false);
+    }, cleanQuery ? 380 : 0);
     return () => {
-      clearTimeout(timer);
+      clearPendingSearch();
       reqRef.current++;
     };
-  }, [load, cleanQuery]);
+  }, [load, cleanQuery, clearPendingSearch]);
 
   const refreshCatalog = useCallback(async () => {
     if (!cleanQuery) return;
+    clearPendingSearch();
     await load(true);
-  }, [cleanQuery, load]);
+  }, [cleanQuery, load, clearPendingSearch]);
 
   useEffect(() => {
     if (!onRegisterRefresh) return;
@@ -164,7 +176,7 @@ export const SoundCloudCatalog = memo(function SoundCloudCatalog({
           <button
             type="button"
             className="secondary-action"
-            onClick={() => void load(true)}
+            onClick={() => void refreshCatalog()}
           >
             Thử lại
           </button>
@@ -333,13 +345,24 @@ export const SoundCloudView = memo(function SoundCloudView({
   const [activeQuery, setActiveQuery] = useState("");
   const [activeTag, setActiveTag] = useState("home");
   const [home, setHome] = useState<SoundCloudHome | null>(null);
-  const [searchResults, setSearchResults] = useState<SoundCloudResults | null>(null);
+  const [searchData, setSearchData] = useState<{
+    query: string;
+    result: SoundCloudResults;
+  } | null>(null);
+  const searchResults = searchData?.query === activeQuery ? searchData.result : null;
   const [playlistDetail, setPlaylistDetail] = useState<SoundCloudPlaylistDetail | null>(null);
   const [resolvedTrack, setResolvedTrack] = useState<Track | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const reqRef = useRef(0);
   const activeInitialIdRef = useRef<string | null>(null);
+
+  useLayoutEffect(() => {
+    return () => {
+      // A resolved track can start playback in the parent even after this view unmounts.
+      reqRef.current++;
+    };
+  }, []);
 
   const openPlaylist = useCallback(async (pl: SoundCloudPlaylist, refresh = false) => {
     const id = ++reqRef.current;
@@ -372,7 +395,7 @@ export const SoundCloudView = memo(function SoundCloudView({
     const id = ++reqRef.current;
     setLoading(true);
     setError("");
-    setSearchResults(null);
+    setSearchData(null);
     setResolvedTrack(null);
     if (!native) {
       setHome({
@@ -413,18 +436,18 @@ export const SoundCloudView = memo(function SoundCloudView({
     setPlaylistDetail(null);
     setResolvedTrack(null);
     setActiveQuery(clean);
+    setSearchData((previous) => (previous?.query === clean ? previous : null));
     if (!native) {
-      setSearchResults({
-        tracks: DEMO_SC_TRACKS,
-        playlists: [],
-        source: "live",
+      setSearchData({
+        query: clean,
+        result: { tracks: DEMO_SC_TRACKS, playlists: [], source: "live" },
       });
       setLoading(false);
       return;
     }
     try {
       const data = await backend.scSearch(clean, refresh);
-      if (reqRef.current === id) setSearchResults(data);
+      if (reqRef.current === id) setSearchData({ query: clean, result: data });
     } catch (err) {
       if (reqRef.current === id) setError(backendMessage(err));
     } finally {
@@ -436,7 +459,8 @@ export const SoundCloudView = memo(function SoundCloudView({
     const id = ++reqRef.current;
     setLoading(true);
     setError("");
-    setSearchResults(null);
+    setActiveQuery("");
+    setSearchData(null);
     setPlaylistDetail(null);
     setResolvedTrack(null);
     if (!native) {
@@ -690,7 +714,7 @@ export const SoundCloudView = memo(function SoundCloudView({
         </>
       )}
 
-      {!searchResults &&
+      {!activeQuery &&
         !loading &&
         home &&
         home.sections.map((section) => (
