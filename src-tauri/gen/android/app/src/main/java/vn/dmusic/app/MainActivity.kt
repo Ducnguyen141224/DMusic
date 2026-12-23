@@ -323,14 +323,14 @@ class MainActivity : TauriActivity() {
   fun setInlineVideoSurface(spec: InlineSurfaceSpec) {
     runOnUiThread {
       if (isFinishing || isDestroyed) return@runOnUiThread
-      inlineSurfaceActive = spec.visible
-      inlineActiveId = spec.id
       val host = ensureInlineVideoHost() ?: return@runOnUiThread
       val (slot, pv) = host
       val content = findViewById<ViewGroup>(android.R.id.content) ?: return@runOnUiThread
       val web = findWebView(content) ?: return@runOnUiThread
 
       if (!spec.visible) {
+        inlineSurfaceActive = false
+        inlineActiveId = ""
         slot.visibility = View.GONE
         pv.player = null
         return@runOnUiThread
@@ -353,10 +353,14 @@ class MainActivity : TauriActivity() {
       val visHPx = (spec.height * scaleY).roundToInt().coerceAtLeast(0)
 
       if (visWPx < 2 || visHPx < 2) {
+        inlineSurfaceActive = false
+        inlineActiveId = ""
         slot.visibility = View.GONE
         pv.player = null
         return@runOnUiThread
       }
+      inlineSurfaceActive = true
+      inlineActiveId = spec.id
 
       val slotParams = (slot.layoutParams as? FrameLayout.LayoutParams)
         ?: FrameLayout.LayoutParams(visWPx, visHPx, Gravity.TOP or Gravity.START)
@@ -403,16 +407,19 @@ class MainActivity : TauriActivity() {
         pv.scaleY = zoom
       }
 
-      if (slot.visibility != View.VISIBLE) slot.visibility = View.VISIBLE
-
       val player = PlaybackService.instance?.currentPlayer()
-      if (player != null && player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true &&
+      val matchesVideo = player != null &&
+        player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true &&
         (spec.id.isEmpty() || player.currentMediaItem?.mediaId == spec.id)
-      ) {
+      if (matchesVideo && player != null) {
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
           .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
           .build()
         if (pv.player !== player) pv.player = player
+        if (slot.visibility != View.VISIBLE) slot.visibility = View.VISIBLE
+      } else {
+        pv.player = null
+        if (slot.visibility != View.GONE) slot.visibility = View.GONE
       }
     }
   }

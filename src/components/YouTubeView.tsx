@@ -2078,10 +2078,19 @@ function ShakaVideoPlayer({
   const pauseSignalRef = useRef(pauseSignal);
   pauseSignalRef.current = pauseSignal;
   const nativeReqRef = useRef(0);
+  const nativeLaunchSeqRef = useRef(0);
   const nativeOwnedRef = useRef(false);
   const nativePausedWhileLoadingRef = useRef(false);
   const nativePlaybackRef = useRef<VideoPlayback | null>(null);
   const nativeMountedRef = useRef(true);
+  const surfaceDisposedRef = useRef(false);
+  const syncNativeSurfaceRef = useRef<() => void>(() => {});
+  const videoIdRef = useRef(video.id);
+  videoIdRef.current = video.id;
+  const currentTimeRef = useRef(0);
+  const loadingRef = useRef(true);
+  const togglePlayPauseRef = useRef<() => void>(() => {});
+  const seekToRef = useRef<(t: number) => void>(() => {});
   const scrubberRef = useRef<HTMLDivElement>(null);
   const onPauseAudioRef = useRef(onPauseAudio);
   const onNotifyRef = useRef(onNotify);
@@ -2107,7 +2116,8 @@ function ShakaVideoPlayer({
   channelNameRef.current = channelName;
 
   const [hasVideoFrame, setHasVideoFrame] = useState(false);
-  const [nativeRetrySeq, setNativeRetrySeq] = useState(0);
+  const [nativeRetry, setNativeRetry] = useState<{ id: string; seq: number }>({ id: video.id, seq: 0 });
+  const nativeRetrySeq = nativeRetry.id === video.id ? nativeRetry.seq : 0;
   const [vttCues, setVttCues] = useState<Array<{ start: number; end: number; text: string }>>([]);
   const nativeSeekGuardRef = useRef<{ target: number; ts: number }>({ target: 0, ts: 0 });
   const nativeStartedRef = useRef(false);
@@ -2190,10 +2200,12 @@ function ShakaVideoPlayer({
 
   const [playback, setPlayback] = useState<VideoPlayback | null>(null);
   const [loading, setLoading] = useState(true);
+  loadingRef.current = loading;
   const [buffering, setBuffering] = useState(false);
   const [error, setError] = useState("");
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
+  currentTimeRef.current = currentTime;
   const [duration, setDuration] = useState(video.duration || 0);
   const [bufferedEnd, setBufferedEnd] = useState(0);
   const [scrubTime, setScrubTime] = useState<number | null>(null);
@@ -2464,6 +2476,7 @@ function ShakaVideoPlayer({
         nativeReqRef.current++;
         nativeOwnedRef.current = false;
         nativeStartedRef.current = false;
+        loadingRef.current = false;
         setLoading(false);
         setBuffering(false);
         setPlaying(false);
@@ -2585,7 +2598,7 @@ function ShakaVideoPlayer({
         if (!canToggleSpace) return;
         if (nativeMedia) {
           e.preventDefault();
-          togglePlayPause();
+          togglePlayPauseRef.current();
         } else if (el) {
           e.preventDefault();
           if (liveRef.current) livePausedRef.current = !el.paused;
@@ -2613,7 +2626,7 @@ function ShakaVideoPlayer({
       } else if (e.key.toLowerCase() === "k") {
         if (nativeMedia) {
           e.preventDefault();
-          togglePlayPause();
+          togglePlayPauseRef.current();
         } else if (el) {
           e.preventDefault();
           if (liveRef.current) livePausedRef.current = !el.paused;
@@ -2629,71 +2642,69 @@ function ShakaVideoPlayer({
       } else if (e.key === "ArrowLeft" || e.key.toLowerCase() === "j") {
         if (nativeMedia) {
           e.preventDefault();
-          seekTo((el?.currentTime ?? currentTime) - 10);
+          seekToRef.current((el?.currentTime ?? currentTimeRef.current) - 10);
           setControlsVisible(true);
         } else if (el) {
           e.preventDefault();
-          if (liveRef.current) seekTo(el.currentTime - 10);
+          if (liveRef.current) seekToRef.current(el.currentTime - 10);
           else el.currentTime = Math.max(0, el.currentTime - 10);
           setControlsVisible(true);
         }
       } else if (e.key === "ArrowRight" || e.key.toLowerCase() === "l") {
         if (nativeMedia) {
           e.preventDefault();
-          seekTo((el?.currentTime ?? currentTime) + 10);
+          seekToRef.current((el?.currentTime ?? currentTimeRef.current) + 10);
           setControlsVisible(true);
         } else if (el) {
           e.preventDefault();
-          if (liveRef.current) seekTo(el.currentTime + 10);
+          if (liveRef.current) seekToRef.current(el.currentTime + 10);
           else el.currentTime = Math.min(el.duration || duration || 0, el.currentTime + 10);
           setControlsVisible(true);
         }
       } else if (e.key.toLowerCase() === "m") {
-        setMuted((prev) => {
-          const next = !prev;
-          if (nativeMedia) {
-            void backend.player("video_control", { id: `yt:${video.id}`, command: "volume", volume: next ? 0 : volumeRef.current }).catch(() => {});
-          } else if (el) el.muted = next;
-          showZoomToast(next ? "Đã tắt tiếng" : "Đã bật tiếng");
-          return next;
-        });
+        const next = !mutedRef.current;
+        mutedRef.current = next;
+        setMuted(next);
+        if (nativeMedia) {
+          void backend.player("video_control", { id: `yt:${videoIdRef.current}`, command: "volume", volume: next ? 0 : volumeRef.current }).catch(() => {});
+        } else if (el) el.muted = next;
+        showZoomToast(next ? "Đã tắt tiếng" : "Đã bật tiếng");
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
-        setVolume((v) => {
-          const next = Math.min(1, Number((v + 0.05).toFixed(2)));
-          lastVolumeRef.current = next;
-          try {
-            localStorage.setItem("dmusic-yt-volume", String(next));
-          } catch {
-            // ignore
-          }
-          setMuted(false);
-          if (nativeMedia) {
-            void backend.player("video_control", { id: `yt:${video.id}`, command: "volume", volume: next }).catch(() => {});
-          } else if (el) {
-            el.volume = next;
-            el.muted = false;
-          }
-          showZoomToast(`Âm lượng ${Math.round(next * 100)}%`);
-          return next;
-        });
+        const next = Math.min(1, Number((volumeRef.current + 0.05).toFixed(2)));
+        volumeRef.current = next;
+        lastVolumeRef.current = next;
+        mutedRef.current = false;
+        setVolume(next);
+        setMuted(false);
+        try {
+          localStorage.setItem("dmusic-yt-volume", String(next));
+        } catch {
+          // ignore
+        }
+        if (nativeMedia) {
+          void backend.player("video_control", { id: `yt:${videoIdRef.current}`, command: "volume", volume: next }).catch(() => {});
+        } else if (el) {
+          el.volume = next;
+          el.muted = false;
+        }
+        showZoomToast(`Âm lượng ${Math.round(next * 100)}%`);
         setControlsVisible(true);
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
-        setVolume((v) => {
-          const next = Math.max(0, Number((v - 0.05).toFixed(2)));
-          if (next > 0) lastVolumeRef.current = next;
-          try {
-            localStorage.setItem("dmusic-yt-volume", String(next));
-          } catch {
-            // ignore
-          }
-          if (nativeMedia) {
-            void backend.player("video_control", { id: `yt:${video.id}`, command: "volume", volume: mutedRef.current ? 0 : next }).catch(() => {});
-          } else if (el) el.volume = next;
-          showZoomToast(`Âm lượng ${Math.round(next * 100)}%`);
-          return next;
-        });
+        const next = Math.max(0, Number((volumeRef.current - 0.05).toFixed(2)));
+        volumeRef.current = next;
+        if (next > 0) lastVolumeRef.current = next;
+        setVolume(next);
+        try {
+          localStorage.setItem("dmusic-yt-volume", String(next));
+        } catch {
+          // ignore
+        }
+        if (nativeMedia) {
+          void backend.player("video_control", { id: `yt:${videoIdRef.current}`, command: "volume", volume: mutedRef.current ? 0 : next }).catch(() => {});
+        } else if (el) el.volume = next;
+        showZoomToast(`Âm lượng ${Math.round(next * 100)}%`);
         setControlsVisible(true);
       }
     };
@@ -2706,10 +2717,12 @@ function ShakaVideoPlayer({
       if (!nativeMedia) return;
       const targetId = `yt:${video.id}`;
       const req = ++nativeReqRef.current;
+      const myLaunchSeq = ++nativeLaunchSeqRef.current;
       const pauseAtStart = pauseSignalRef.current;
       nativePausedWhileLoadingRef.current = false;
       playAllowedRef.current = true;
       livePausedRef.current = false;
+      loadingRef.current = true;
       setError("");
       setLoading(true);
       setBuffering(true);
@@ -2732,11 +2745,28 @@ function ShakaVideoPlayer({
           ) {
             nativeStartedRef.current = true;
             nativeOwnedRef.current = true;
+            nativeEndedSentRef.current = Boolean(existing.ended);
             const liveState = Boolean(existing.live ?? video.isLive);
             liveRef.current = liveState;
             setIsLive(liveState);
             setPlaying(Boolean(existing.playing));
             setCurrentTime(existing.position || 0);
+            if (typeof existing.speed === "number" && existing.speed > 0) {
+              setSpeed(existing.speed);
+            }
+            if (typeof existing.volume === "number" && Number.isFinite(existing.volume)) {
+              const ev = Math.max(0, Math.min(1, existing.volume));
+              if (ev <= 0) {
+                mutedRef.current = true;
+                setMuted(true);
+              } else {
+                mutedRef.current = false;
+                volumeRef.current = ev;
+                lastVolumeRef.current = ev;
+                setMuted(false);
+                setVolume(ev);
+              }
+            }
             const knownDur = existing.duration || video.duration || 0;
             setDuration(knownDur);
             setBufferedEnd(Math.max(existing.position || 0, existing.buffered ?? 0));
@@ -2748,7 +2778,10 @@ function ShakaVideoPlayer({
               setHasVideoFrame(true);
             }
             youtubeTimeStore.setTime(existing.position || 0, knownDur);
+            loadingRef.current = false;
             setLoading(false);
+            lastSurfaceKeyRef.current = "";
+            syncNativeSurfaceRef.current();
             void backend
               .videoPlayback(video.id, video.isLive)
               .then((res) => {
@@ -2793,17 +2826,27 @@ function ShakaVideoPlayer({
           video.isLive,
           opts?.show ?? true,
         );
-        if (!nativeMountedRef.current || nativeReqRef.current !== req) return;
-        if (nativePausedWhileLoadingRef.current || pauseSignalRef.current !== pauseAtStart) {
-          nativeOwnedRef.current = false;
-          nativeStartedRef.current = false;
-          void backend.player("video_control", { id: targetId, command: "pause" }).catch(() => {});
+        if (
+          !nativeMountedRef.current ||
+          nativePausedWhileLoadingRef.current ||
+          pauseSignalRef.current !== pauseAtStart
+        ) {
+          if (myLaunchSeq === nativeLaunchSeqRef.current) {
+            nativeOwnedRef.current = false;
+            nativeStartedRef.current = false;
+            loadingRef.current = false;
+            void backend.player("video_control", { id: targetId, command: "pause" }).catch(() => {});
+          }
           return;
         }
+        if (nativeReqRef.current !== req) return;
         nativeStartedRef.current = true;
         nativeOwnedRef.current = true;
+        loadingRef.current = false;
         setPlaying(true);
         setLoading(false);
+        lastSurfaceKeyRef.current = "";
+        syncNativeSurfaceRef.current();
         if (mutedRef.current || volumeRef.current !== 1) {
           void backend
             .player("video_control", {
@@ -2831,6 +2874,7 @@ function ShakaVideoPlayer({
               : backendMessage(err),
           );
           setBuffering(false);
+          loadingRef.current = false;
           setLoading(false);
         }
       }
@@ -3043,6 +3087,10 @@ function ShakaVideoPlayer({
   }, [nativeMedia, captionsOn, selectedSubLang, playback?.subtitles]);
 
   const queueSetVideoSurface = useCallback((surface: NativeVideoSurface) => {
+    if (surface.visible && surfaceDisposedRef.current) return;
+    if (!surface.visible) {
+      surfacePendingRef.current = null;
+    }
     const key = surface.visible
       ? `1|${surface.id}|${surface.x?.toFixed(1)}|${surface.y?.toFixed(1)}|${surface.width?.toFixed(1)}|${surface.height?.toFixed(1)}|${surface.stageX?.toFixed(1)}|${surface.stageY?.toFixed(1)}|${surface.stageWidth?.toFixed(1)}|${surface.stageHeight?.toFixed(1)}|${surface.viewportWidth}|${surface.viewportHeight}|${surface.cornerRadius?.toFixed(1)}|${surface.zoomScale?.toFixed(2)}|${surface.fillZoom ? 1 : 0}`
       : "0";
@@ -3053,6 +3101,11 @@ function ShakaVideoPlayer({
     const flush = () => {
       const next = surfacePendingRef.current;
       if (!next) {
+        surfaceInFlightRef.current = false;
+        return;
+      }
+      if (next.visible && surfaceDisposedRef.current) {
+        surfacePendingRef.current = null;
         surfaceInFlightRef.current = false;
         return;
       }
@@ -3137,6 +3190,7 @@ function ShakaVideoPlayer({
   }, [nativeMedia, video.id, isFullscreen, minimized, isPinching, zoomScale, fillScale, queueSetVideoSurface]);
 
   useLayoutEffect(() => {
+    syncNativeSurfaceRef.current = syncNativeSurfaceNow;
     syncNativeSurfaceNow();
   }, [syncNativeSurfaceNow, swipeDragY, isSwipingDown, hasVideoFrame, loading, error]);
 
@@ -3204,12 +3258,14 @@ function ShakaVideoPlayer({
 
   useEffect(() => {
     if (!nativeMedia) return;
+    surfaceDisposedRef.current = false;
     return () => {
+      surfaceDisposedRef.current = true;
+      surfacePendingRef.current = null;
       clearHoleCutouts();
-      lastSurfaceKeyRef.current = "0";
-      void backend.setVideoSurface({ visible: false }).catch(() => {});
+      queueSetVideoSurface({ visible: false });
     };
-  }, [nativeMedia]);
+  }, [nativeMedia, queueSetVideoSurface]);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -3609,6 +3665,18 @@ function ShakaVideoPlayer({
 
   function togglePlayPause() {
     if (nativeMedia) {
+      if (loadingRef.current && !nativeOwnedRef.current) {
+        nativePausedWhileLoadingRef.current = true;
+        nativeReqRef.current++;
+        playAllowedRef.current = false;
+        if (liveRef.current) livePausedRef.current = true;
+        loadingRef.current = false;
+        setLoading(false);
+        setBuffering(false);
+        setPlaying(false);
+        setControlsVisible(true);
+        return;
+      }
       const nextPlay = !(nativeOwnedRef.current && playing);
       playAllowedRef.current = nextPlay;
       if (liveRef.current) livePausedRef.current = !nextPlay;
@@ -3711,6 +3779,8 @@ function ShakaVideoPlayer({
     }
     setCurrentTime(clamped);
   }
+  togglePlayPauseRef.current = togglePlayPause;
+  seekToRef.current = seekTo;
   controlRef.current = {
     seek: (seconds) => {
       const target = liveRef.current && liveWindow.end > liveWindow.start
@@ -3735,7 +3805,7 @@ function ShakaVideoPlayer({
       onPauseAudioRef.current();
       if (nativeMedia) {
         if (!nativeOwnedRef.current) {
-          void launchNativeVideo({ show: false });
+          if (!loadingRef.current) void launchNativeVideo({ show: false });
           return;
         }
         setPlaying(true);
@@ -4424,34 +4494,34 @@ function ShakaVideoPlayer({
                       className="yt-volume-btn"
                       aria-label={muted || volume === 0 ? "Bật tiếng" : "Tắt tiếng"}
                       onClick={() => {
-                        setMuted((prev) => {
-                          const next = !prev;
-                          let targetVol = volume;
-                          if (!next && volume === 0) {
-                            const restored =
-                              lastVolumeRef.current > 0 ? lastVolumeRef.current : 0.8;
-                            targetVol = restored;
-                            setVolume(restored);
-                            try {
-                              localStorage.setItem("dmusic-yt-volume", String(restored));
-                            } catch {
-                              // ignore
-                            }
+                        const next = !mutedRef.current;
+                        mutedRef.current = next;
+                        let targetVol = volumeRef.current;
+                        if (!next && targetVol === 0) {
+                          const restored =
+                            lastVolumeRef.current > 0 ? lastVolumeRef.current : 0.8;
+                          targetVol = restored;
+                          volumeRef.current = restored;
+                          setVolume(restored);
+                          try {
+                            localStorage.setItem("dmusic-yt-volume", String(restored));
+                          } catch {
+                            // ignore
                           }
-                          if (nativeMedia) {
-                            void backend
-                              .player("video_control", {
-                                id: `yt:${video.id}`,
-                                command: "volume",
-                                volume: next ? 0 : targetVol,
-                              })
-                              .catch(() => {});
-                          } else if (videoRef.current) {
-                            videoRef.current.muted = next;
-                            if (!next) videoRef.current.volume = targetVol;
-                          }
-                          return next;
-                        });
+                        }
+                        setMuted(next);
+                        if (nativeMedia) {
+                          void backend
+                            .player("video_control", {
+                              id: `yt:${video.id}`,
+                              command: "volume",
+                              volume: next ? 0 : targetVol,
+                            })
+                            .catch(() => {});
+                        } else if (videoRef.current) {
+                          videoRef.current.muted = next;
+                          if (!next) videoRef.current.volume = targetVol;
+                        }
                       }}
                     >
                       {muted || volume === 0 ? (
@@ -4853,7 +4923,7 @@ function ShakaVideoPlayer({
                   setBuffering(true);
                   livePausedRef.current = false;
                   if (nativeMedia) {
-                    setNativeRetrySeq((n) => n + 1);
+                    setNativeRetry((prev) => ({ id: video.id, seq: (prev.id === video.id ? prev.seq : 0) + 1 }));
                     return;
                   }
                   void backend.videoPlayback(video.id, true, true).then((fresh) => {

@@ -187,6 +187,7 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
         val id = args.optString("id")
         if (!id.matches(Regex("[A-Za-z0-9_-]{11}"))) { invoke.reject("invalid_input"); return }
         withPlayer(invoke) { player ->
+            (MainActivity.instance ?: (activity as? MainActivity))?.clearInlineVideoSurface()
             player.pause()
             player.clearMediaItems()
             PlaybackService.lastError = ""
@@ -228,14 +229,13 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                 .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
                 .build()
             targetPlayer.setPlaybackSpeed(1.0f)
+            targetPlayer.volume = 1.0f
             targetPlayer.setMediaItem(item)
             targetPlayer.shuffleModeEnabled = false
             targetPlayer.prepare()
             targetPlayer.play()
             DMusicWidget.updateAll(activity, targetPlayer)
-            if (args.optBoolean("show", true)) {
-                (MainActivity.instance ?: (activity as? MainActivity))?.onInlineVideoStarted(id)
-            }
+            (MainActivity.instance ?: (activity as? MainActivity))?.onInlineVideoStarted(id)
             invoke.resolve()
         }
     }
@@ -324,10 +324,19 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                         when (payload.optString("command")) {
                             "play" -> { if (targetPlayer.playbackState == Player.STATE_ENDED) targetPlayer.seekToDefaultPosition(); targetPlayer.play() }
                             "pause" -> targetPlayer.pause()
-                            "seek" -> targetPlayer.seekTo((payload.optDouble("position").coerceAtLeast(0.0) * 1000).toLong())
+                            "seek" -> {
+                                val pos = payload.optDouble("position", Double.NaN)
+                                if (pos.isFinite()) targetPlayer.seekTo((pos.coerceAtLeast(0.0) * 1000).toLong())
+                            }
                             "live_edge" -> { targetPlayer.seekToDefaultPosition(); targetPlayer.play() }
-                            "volume" -> targetPlayer.volume = payload.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f)
-                            "speed" -> targetPlayer.setPlaybackSpeed(payload.optDouble("speed", 1.0).toFloat().coerceIn(0.25f, 4.0f))
+                            "volume" -> {
+                                val vol = payload.optDouble("volume", Double.NaN)
+                                if (vol.isFinite()) targetPlayer.volume = vol.toFloat().coerceIn(0f, 1f)
+                            }
+                            "speed" -> {
+                                val spd = payload.optDouble("speed", Double.NaN)
+                                if (spd.isFinite()) targetPlayer.setPlaybackSpeed(spd.toFloat().coerceIn(0.25f, 4.0f))
+                            }
                             "show" -> {
                                 val showId = payload.optString("id")
                                 val main = MainActivity.instance ?: (activity as? MainActivity)
@@ -347,10 +356,16 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                 }
                 "play" -> { PlaybackService.instance?.cycleEnded = false; if (player.playbackState == Player.STATE_IDLE) player.prepare(); if (player.playbackState == Player.STATE_ENDED) player.seekTo(0); player.play() }
                 "pause" -> player.pause()
-                "seek" -> player.seekTo((payload.optDouble("position", 0.0).coerceAtLeast(0.0) * 1000).toLong())
+                "seek" -> {
+                    val pos = payload.optDouble("position", Double.NaN)
+                    if (pos.isFinite()) player.seekTo((pos.coerceAtLeast(0.0) * 1000).toLong())
+                }
                 "next" -> PlaybackService.instance?.skipNextManual() ?: run { if (player.hasNextMediaItem()) player.seekToNextMediaItem() }
                 "previous" -> PlaybackService.instance?.skipPreviousSmart() ?: player.seekToPrevious()
-                "volume" -> player.volume = payload.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f)
+                "volume" -> {
+                    val vol = payload.optDouble("volume", Double.NaN)
+                    if (vol.isFinite()) player.volume = vol.toFloat().coerceIn(0f, 1f)
+                }
                 "options" -> {
                     val mode = payload.optString("repeatMode", "").ifEmpty {
                         if (payload.optBoolean("repeat")) "one" else "off"
@@ -371,7 +386,9 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                 "equalizer" -> PlaybackService.instance?.setEqualizer(payload.optDouble("bass"), payload.optDouble("mid"), payload.optDouble("treble"))
             }
             val statePlayer: Player = PlaybackService.instance?.currentPlayer() ?: player
-            if (action != "state") DMusicWidget.updateAll(activity, statePlayer)
+            val cmd = if (action == "video_control") payload.optString("command") else ""
+            val skipWidget = action == "state" || (action == "video_control" && (cmd == "volume" || cmd == "seek" || cmd == "speed")) || action == "volume" || action == "seek"
+            if (!skipWidget) DMusicWidget.updateAll(activity, statePlayer)
             val eqPreset = activity.getSharedPreferences("widget", android.content.Context.MODE_PRIVATE)
                 .getString("eqPreset", "original") ?: "original"
             invoke.resolve(JSObject().put("id", statePlayer.currentMediaItem?.mediaId ?: "")
