@@ -7,7 +7,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { backend, backendMessage, native, type YtLiveChatMessage } from "../backend";
 
 const DEMO_CHAT_MESSAGES: YtLiveChatMessage[] = [
@@ -104,6 +104,15 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
   const [hasUnread, setHasUnread] = useState(false);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
+  const sendSessionRef = useRef(0);
+  const draftVersionRef = useRef(0);
+
+  useLayoutEffect(() => {
+    return () => {
+      sendSessionRef.current++;
+    };
+  }, []);
 
   const listRef = useRef<HTMLDivElement>(null);
   const pinnedToBottomRef = useRef(true);
@@ -112,8 +121,6 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
   const pollMsRef = useRef(2800);
   const seenIdsRef = useRef(new Set<string>());
   const consecutiveErrorsRef = useRef(0);
-  const videoIdRef = useRef(videoId);
-  videoIdRef.current = videoId;
 
   const scrollToBottom = useCallback(() => {
     const el = listRef.current;
@@ -428,7 +435,7 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
               onSubmit={(e) => {
                 e.preventDefault();
                 const text = draft.trim();
-                if (!text || sending) return;
+                if (!text || sendingRef.current) return;
                 if (!native) {
                   setMessages((prev) => [
                     ...prev,
@@ -446,22 +453,27 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
                   requestAnimationFrame(scrollToBottom);
                   return;
                 }
-                const sentVideoId = videoId;
+                const session = sendSessionRef.current;
+                const draftVersion = draftVersionRef.current;
+                sendingRef.current = true;
                 setSending(true);
                 void backend
-                  .ytTvSendLiveChat(channelId, sentVideoId, text)
+                  .ytTvSendLiveChat(channelId, videoId, text)
                   .then(() => {
-                    if (videoIdRef.current === sentVideoId) {
-                      setDraft("");
-                      onNotify?.("Đã gửi tin nhắn vào trò chuyện trực tiếp.");
-                    }
+                    if (sendSessionRef.current !== session) return;
+                    if (draftVersionRef.current === draftVersion) setDraft("");
+                    onNotify?.("Đã gửi tin nhắn vào trò chuyện trực tiếp.");
                   })
                   .catch((err) => {
-                    if (videoIdRef.current === sentVideoId) {
+                    if (sendSessionRef.current === session) {
                       onNotify?.(backendMessage(err));
                     }
                   })
-                  .finally(() => setSending(false));
+                  .finally(() => {
+                    if (sendSessionRef.current !== session) return;
+                    sendingRef.current = false;
+                    setSending(false);
+                  });
               }}
             >
               <input
@@ -470,7 +482,10 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
                 placeholder="Gửi tin nhắn trực tiếp…"
                 aria-label="Gửi tin nhắn trực tiếp"
                 value={draft}
-                onChange={(e) => setDraft(e.target.value)}
+                onChange={(e) => {
+                  draftVersionRef.current++;
+                  setDraft(e.target.value);
+                }}
               />
               <button
                 type="submit"
