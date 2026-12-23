@@ -121,8 +121,6 @@ export const SoundCloudCatalog = memo(function SoundCloudCatalog({
     [cleanQuery],
   );
 
-  const timerRef = useRef<number | null>(null);
-
   useEffect(() => {
     setResults(undefined);
     setError("");

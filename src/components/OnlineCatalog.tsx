@@ -168,7 +168,7 @@ export const OnlineCatalog = memo(function OnlineCatalog({
 
   const showDetail = useCallback(
     async (entry: CatalogEntry, refresh = false) => {
-      const epoch = generation.current;
+      const epoch = ++generation.current;
       setError(undefined);
       setDetailLoading(true);
       try {
