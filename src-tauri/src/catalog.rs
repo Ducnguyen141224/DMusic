@@ -424,22 +424,8 @@ impl Catalog {
         kind: Kind,
         cache: Option<(Detail, bool)>,
     ) -> Result<Detail> {
-        let detail = match self.load_detail(id, kind).await {
-            Ok(detail) => detail,
-            Err(error) => {
-                if let Some((mut detail, _)) = cache {
-                    detail.source = CacheSource::StaleCache;
-                    return Ok(detail);
-                }
-                return Err(error);
-            }
-        };
-        store.cache_put(
-            key,
-            &serde_json::to_string(&detail).map_err(|_| AppError::Storage)?,
-            &detail.tracks,
-        )?;
-        Ok(detail)
+        let loaded = self.load_detail(id, kind).await;
+        finish_detail_refresh(store, key, cache, loaded)
     }
 
     async fn load_detail(&self, id: String, kind: Kind) -> Result<Detail> {
@@ -481,18 +467,10 @@ impl Catalog {
                     if playlist.tracks.is_exhausted() || collected.len() >= MAX_PLAYLIST_DETAIL_TRACKS {
                         break;
                     }
-                    let before = collected.len();
-                    if self.request(playlist.tracks.extend(&q)).await.is_err() {
-                        break;
-                    }
-                    let extra = std::mem::take(&mut playlist.tracks.items);
-                    if extra.is_empty() {
-                        break;
-                    }
-                    collected.extend(extra);
-                    if collected.len() == before {
-                        break;
-                    }
+                    // A failed continuation must not become a successful first-page-only
+                    // snapshot: refresh_detail falls back to the existing SQLite entry.
+                    self.request(playlist.tracks.extend(&q)).await?;
+                    collected.append(&mut playlist.tracks.items);
                 }
                 collected.truncate(MAX_PLAYLIST_DETAIL_TRACKS);
                 (
@@ -938,9 +916,90 @@ fn merge_charts_with_cache(
     }
 }
 
+fn finish_detail_refresh(
+    store: &Store,
+    key: &str,
+    cache: Option<(Detail, bool)>,
+    loaded: Result<Detail>,
+) -> Result<Detail> {
+    let detail = match loaded {
+        Ok(detail) => detail,
+        Err(error) => {
+            if let Some((mut detail, _)) = cache {
+                detail.source = CacheSource::StaleCache;
+                return Ok(detail);
+            }
+            return Err(error);
+        }
+    };
+    store.cache_put(
+        key,
+        &serde_json::to_string(&detail).map_err(|_| AppError::Storage)?,
+        &detail.tracks,
+    )?;
+    Ok(detail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_playlist_continuation_never_replaces_saved_detail() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let key = "detail:Playlists:PLtest";
+        let detail = |duration| Detail {
+            entry: Entry {
+                id: "PLtest".into(),
+                title: "Playlist".into(),
+                subtitle: "Playlist".into(),
+                image: String::new(),
+            },
+            tracks: [("ytm:abc00000001", 60), ("ytm:abc00000002", duration)]
+                .into_iter()
+                .map(|(id, duration)| Track {
+                    id: id.into(),
+                    title: id.into(),
+                    artist: String::new(),
+                    image: String::new(),
+                    duration,
+                    album: String::new(),
+                })
+                .collect(),
+            source: CacheSource::Live,
+        };
+
+        // A new playlist with a failed continuation has no complete snapshot to show.
+        assert!(matches!(
+            finish_detail_refresh(&store, key, None, Err(AppError::Timeout)),
+            Err(AppError::Timeout)
+        ));
+        assert!(store.cache_get(key).unwrap().is_none());
+
+        finish_detail_refresh(&store, key, None, Ok(detail(120))).unwrap();
+        let before = store.cache_get(key).unwrap().unwrap().0;
+        let fallback = finish_detail_refresh(
+            &store,
+            key,
+            cached::<Detail>(&store, key).unwrap(),
+            Err(AppError::Timeout),
+        )
+        .unwrap();
+        assert!(matches!(fallback.source, CacheSource::StaleCache));
+        assert_eq!(fallback.tracks.len(), 2);
+        assert_eq!(fallback.tracks[1].duration, 120);
+        assert_eq!(store.cache_get(key).unwrap().unwrap().0, before);
+
+        // The following retry can still replace the old snapshot after all pages load.
+        finish_detail_refresh(
+            &store,
+            key,
+            cached::<Detail>(&store, key).unwrap(),
+            Ok(detail(180)),
+        )
+        .unwrap();
+        assert_eq!(cached::<Detail>(&store, key).unwrap().unwrap().0.tracks[1].duration, 180);
+    }
 
     #[test]
     fn charts_preserve_cached_playlists_when_live_entries_missing() {
