@@ -807,6 +807,25 @@ async fn open_source(
         .map_err(|_| AppError::MediaUnavailable)
 }
 
+#[tauri::command]
+fn open_external_url(app: AppHandle, url: String) -> Result<()> {
+    let parsed = url::Url::parse(url.trim()).map_err(|_| AppError::InvalidInput)?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::InvalidInput);
+    }
+    let host = parsed.host_str().unwrap_or("");
+    let allowed = matches!(
+        host,
+        "www.google.com" | "google.com" | "accounts.google.com" | "www.youtube.com" | "youtube.com" | "m.youtube.com"
+    );
+    if !allowed {
+        return Err(AppError::InvalidInput);
+    }
+    app.opener()
+        .open_url(parsed.as_str(), None::<&str>)
+        .map_err(|_| AppError::MediaUnavailable)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
@@ -900,6 +919,7 @@ pub fn run() {
             pick_local_files,
             request_playback,
             open_source,
+            open_external_url,
             youtube_trending,
             youtube_subscriptions_feed,
             youtube_search,
@@ -940,6 +960,7 @@ pub fn run() {
             youtube_home,
             device::system_insets,
             device::set_video_fullscreen,
+            device::set_video_surface,
             device::pin_system_widget,
             device::unpin_system_widget,
             device::get_pinned_widgets,

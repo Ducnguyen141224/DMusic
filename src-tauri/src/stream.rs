@@ -1418,14 +1418,24 @@ async fn resolve_video_via_tv_jsc(state: &ProxyState, vid: &str) -> Option<Cache
     let mut solved_formats = Vec::new();
     for (mut fmt, base_url, cipher_meta) in parsed_entries {
         let sig_pair = match cipher_meta.as_ref() {
-            Some((sp, s)) => Some((sp.as_str(), solved.sig.get(s)?.as_str())),
+            Some((sp, s)) => {
+                let Some(val) = solved.sig.get(s) else {
+                    continue;
+                };
+                Some((sp.as_str(), val.as_str()))
+            }
             None => None,
         };
-        let final_url = jsc::apply_solved_url(&base_url, sig_pair, &solved.n)?;
+        let Some(final_url) = jsc::apply_solved_url(&base_url, sig_pair, &solved.n) else {
+            continue;
+        };
         if let Some(obj) = fmt.as_object_mut() {
             obj.insert("url".to_owned(), Value::String(final_url));
         }
         solved_formats.push(fmt);
+    }
+    if solved_formats.is_empty() {
+        return None;
     }
 
     let mut patched = json.clone();

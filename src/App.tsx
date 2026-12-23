@@ -89,6 +89,7 @@ import { AudioSpectrum } from "./components/AudioSpectrum";
 import { Artwork } from "./components/Artwork";
 import { playbackTimeStore, youtubeTimeStore, usePlaybackTime } from "./playbackTime";
 import type { YouTubePlaybackControls, YouTubePlaybackState } from "./youtubePlayback";
+import { enqueueNativePlaybackWrite } from "./androidPlaybackLifecycle";
 import {
   configureLimiterNode,
   getMusicRoutingMode,
@@ -139,6 +140,7 @@ import {
   type LyricsResult,
   type Playlist,
   type SoundCloudPlaylist,
+  type YtVideo,
 } from "./backend";
 import {
   HomeWidgetDeck,
@@ -539,6 +541,8 @@ export default function App() {
   const [playbackSource, setPlaybackSource] = useState<"music" | "youtube">("music");
   const [ytPlayback, setYtPlayback] = useState<YouTubePlaybackState | null>(null);
   const [nativeVideoId, setNativeVideoId] = useState("");
+  const [nativeVideoLive, setNativeVideoLive] = useState(false);
+  const [ytOpenWatchRequest, setYtOpenWatchRequest] = useState<{ video: YtVideo; seq: number } | null>(null);
   const ytControls = useRef<YouTubePlaybackControls | null>(null);
   const ytActive = playbackSource === "youtube" && ytPlayback !== null;
   const playbackSourceRef = useRef<"music" | "youtube">(playbackSource);
@@ -630,7 +634,6 @@ export default function App() {
   const liveQueue = useRef<QueueEntry[]>(queue);
   liveQueue.current = queue;
   const nativeError = useRef("");
-  const nativeWrites = useRef(Promise.resolve());
   const recordedTrack = useRef<string | null>(null);
   const recorded30sTrack = useRef<string | null>(null);
   const radioFetchingFor = useRef<string | null>(null);
@@ -656,12 +659,49 @@ export default function App() {
     requestAnimationFrame(reset);
   }, []);
   const discoverRefreshRef = useRef<(() => Promise<void>) | null>(null);
+  const scRefreshRef = useRef<(() => Promise<void>) | null>(null);
+  const searchRefreshRef = useRef<{
+    scLink: (() => Promise<void>) | null;
+    online: (() => Promise<void>) | null;
+    sc: (() => Promise<void>) | null;
+    audius: (() => Promise<void>) | null;
+  }>({ scLink: null, online: null, sc: null, audius: null });
   const registerDiscoverRefresh = useCallback((refresh: (() => Promise<void>) | null) => {
     discoverRefreshRef.current = refresh;
   }, []);
   const registerYtRefresh = useCallback(
     (fn: (() => Promise<void>) | null) => {
       ytRefreshRef.current = fn;
+    },
+    [],
+  );
+  const registerScRefresh = useCallback(
+    (fn: (() => Promise<void>) | null) => {
+      scRefreshRef.current = fn;
+    },
+    [],
+  );
+  const registerScLinkRefresh = useCallback(
+    (fn: (() => Promise<void>) | null) => {
+      searchRefreshRef.current.scLink = fn;
+    },
+    [],
+  );
+  const registerOnlineSearchRefresh = useCallback(
+    (fn: (() => Promise<void>) | null) => {
+      searchRefreshRef.current.online = fn;
+    },
+    [],
+  );
+  const registerScSearchRefresh = useCallback(
+    (fn: (() => Promise<void>) | null) => {
+      searchRefreshRef.current.sc = fn;
+    },
+    [],
+  );
+  const registerAudiusRefresh = useCallback(
+    (fn: (() => Promise<void>) | null) => {
+      searchRefreshRef.current.audius = fn;
     },
     [],
   );
@@ -1064,10 +1104,12 @@ export default function App() {
       const retained = next.playQueue.some((t) => t.id === activeId)
         ? next.playQueue
         : [current, ...next.playQueue];
-      nativeWrites.current = nativeWrites.current
-        .catch(() => {})
-        .then(() => backend.startPlayer(retained, activeId, true))
-        .catch((e) => showNotice(backendMessage(e)));
+      const request = pendingPlayback.current;
+      void enqueueNativePlaybackWrite(async () => {
+        if (request !== pendingPlayback.current || nativeReady.current !== activeId ||
+            playbackSourceRef.current !== "music") return;
+        await backend.startPlayer(retained, activeId, true);
+      }).catch((e) => showNotice(backendMessage(e)));
     }
   }
 
@@ -1120,16 +1162,18 @@ export default function App() {
     }
   }, []);
 
-  const pauseAudio = useCallback(() => {
+  const pauseAudio = useCallback((pauseNative = true) => {
     cancelCrossfade();
     audio.current?.pause();
     standbyAudio.current?.pause();
-    if (android) void backend.player("pause").catch(() => {});
+    if (android && pauseNative) void backend.player("pause").catch(() => {});
   }, []);
   const activateYouTube = useCallback(() => {
     pendingPlayback.current++;
     nativeStarting.current = false;
-    pauseAudio();
+    // Video's serialized start replaces music on Android. A separate, unscoped
+    // native pause can arrive afterward and pause the newly started video.
+    pauseAudio(false);
     setPlaying(false);
     playbackSourceRef.current = "youtube";
     setPlaybackSource("youtube");
@@ -1381,6 +1425,16 @@ export default function App() {
       void audioCtxRef.current?.close();
     };
   }, []);
+  useEffect(() => {
+    document.documentElement.classList.toggle(
+      "yt-suppress-native-surface",
+      fullPlayer || (android && rightTab === "queue"),
+    );
+    return () => {
+      document.documentElement.classList.remove("yt-suppress-native-surface");
+    };
+  }, [fullPlayer, rightTab]);
+
   useEffect(() => {
     if (!fullPlayer) return;
     const previous = document.activeElement as HTMLElement;
@@ -1636,13 +1690,11 @@ export default function App() {
         if (nextQ === cur) return;
         commitQueueState(nextQ, false);
         if (android && nativeReady.current && requestGeneration === pendingPlayback.current && nativeReady.current === seed.id) {
-          nativeWrites.current = nativeWrites.current
-            .catch(() => {})
-            .then(() => {
-              if (requestGeneration !== pendingPlayback.current || nativeReady.current !== seed.id) return;
-              return backend.startPlayer(nextQ.playQueue, seed.id, true);
-            })
-            .catch(() => {});
+          void enqueueNativePlaybackWrite(async () => {
+            if (requestGeneration !== pendingPlayback.current || nativeReady.current !== seed.id ||
+                playbackSourceRef.current !== "music") return;
+            await backend.startPlayer(nextQ.playQueue, seed.id, true);
+          }).catch(() => {});
         }
       })
       .catch(() => {})
@@ -1797,8 +1849,25 @@ export default function App() {
   }, [homeRecLoading, showNotice]);
 
   const handlePullToRefresh = useCallback(async () => {
+    if (query.trim()) {
+      const tasks: Promise<void>[] = [];
+      for (const fn of [
+        searchRefreshRef.current.scLink,
+        searchRefreshRef.current.online,
+        searchRefreshRef.current.sc,
+        searchRefreshRef.current.audius,
+      ]) {
+        if (fn) tasks.push(fn());
+      }
+      await Promise.all(tasks);
+      return;
+    }
     if (page === "youtube") {
       await ytRefreshRef.current?.();
+      return;
+    }
+    if (page === "soundcloud") {
+      await scRefreshRef.current?.();
       return;
     }
     if (page === "search") {
@@ -1808,7 +1877,7 @@ export default function App() {
     if (page === "home") {
       await refreshHomeRecommendations();
     }
-  }, [page, refreshHomeRecommendations]);
+  }, [page, query, refreshHomeRecommendations]);
 
   function handleCheckUpdate() {
     if (!native) {
@@ -2269,7 +2338,7 @@ export default function App() {
       const playlist = shouldStartRadio ? [track] : nextQueueState.playQueue;
       nativeReady.current = "";
       nativeStarting.current = true;
-      nativeWrites.current = nativeWrites.current.catch(() => {}).then(async () => {
+      void enqueueNativePlaybackWrite(async () => {
         if (request !== pendingPlayback.current) return;
         try {
           await backend.startPlayer(playlist, track.id);
@@ -2282,7 +2351,9 @@ export default function App() {
             repeatMode: nextQueueState.repeatMode,
             autoRadio: nextQueueState.autoRadio,
           });
+          if (request !== pendingPlayback.current) return;
           await backend.player("volume", { volume });
+          if (request !== pendingPlayback.current) return;
           await backend.player("equalizer", eqBands);
         } catch (e) { if (request === pendingPlayback.current) showNotice(backendMessage(e)); }
         finally { if (request === pendingPlayback.current) nativeStarting.current = false; }
@@ -3211,7 +3282,9 @@ export default function App() {
         const state = await backend.player("state");
         if (disposed) return;
         const videoId = state.source === "youtube-video" ? state.id : "";
+        const videoLive = state.source === "youtube-video" ? Boolean(state.live) : false;
         setNativeVideoId(previous => previous === videoId ? previous : videoId);
+        setNativeVideoLive(previous => previous === videoLive ? previous : videoLive);
         const nextSleep = state.sleepRemaining > 0 ? state.sleepRemaining : null;
         setSleepRemainingSec(prev => prev === nextSleep ? prev : nextSleep);
         if (state.sleepRemaining > 0) nativeSleepActive.current = true;
@@ -3567,6 +3640,7 @@ export default function App() {
             url={trimmedQuery}
             onPlayTrack={(track, list) => choose(track, list)}
             onOpenPlaylist={openSoundCloudPlaylist}
+            onRegisterRefresh={registerScLinkRefresh}
           />
         </>
       );
@@ -3575,24 +3649,32 @@ export default function App() {
       const savedMatches = matching.filter((track) => !track.id.startsWith("demo-"));
       return (
         <>
-          <GlassTabs
-            aria-label="Nguồn nhạc"
-            value={searchSource}
-            onValueChange={setSearchSource}
-            options={[
-              { value: "all", label: "Tất cả" },
-              { value: "youtube", label: "YouTube Music & YT" },
-              { value: "soundcloud", label: "SoundCloud" },
-              { value: "audius", label: "Audius" },
-            ]}
-          />
+          <div className="search-tabs-wrap">
+            <GlassTabs
+              aria-label="Nguồn nhạc"
+              className="content-tabs"
+              highlightClassName="bg-[#f3eef1]"
+              value={searchSource}
+              onValueChange={setSearchSource}
+              options={[
+                { value: "all", label: "Tất cả" },
+                { value: "youtube", label: "YouTube Music & YT" },
+                { value: "soundcloud", label: "SoundCloud" },
+                { value: "audius", label: "Audius" },
+              ]}
+            />
+          </div>
           {searchSource === "audius" ? (
             <>
               <div className="page-title">
                 <h1>Kết quả tìm kiếm</h1>
                 <p>{trimmedQuery}</p>
               </div>
-              <AudiusCatalog query={trimmedQuery} renderTracks={trackRows} />
+              <AudiusCatalog
+                query={trimmedQuery}
+                renderTracks={trackRows}
+                onRegisterRefresh={registerAudiusRefresh}
+              />
               {savedMatches.length > 0 && (
                 <section className="catalog-section">
                   <div className="section-heading"><h2>Trong thư viện của bạn</h2></div>
@@ -3610,6 +3692,7 @@ export default function App() {
                 query={trimmedQuery}
                 renderTracks={trackRows}
                 onOpenPlaylist={openSoundCloudPlaylist}
+                onRegisterRefresh={registerScSearchRefresh}
               />
               {savedMatches.length > 0 && (
                 <section className="catalog-section">
@@ -3625,12 +3708,14 @@ export default function App() {
                 enabled={providerEnabled}
                 local={savedMatches}
                 renderTracks={trackRows}
+                onRegisterRefresh={registerOnlineSearchRefresh}
               />
               <SoundCloudCatalog
                 query={trimmedQuery}
                 compact
                 renderTracks={trackRows}
                 onOpenPlaylist={openSoundCloudPlaylist}
+                onRegisterRefresh={registerScSearchRefresh}
               />
             </>
           ) : (
@@ -3639,6 +3724,7 @@ export default function App() {
               enabled={providerEnabled}
               local={savedMatches}
               renderTracks={trackRows}
+              onRegisterRefresh={registerOnlineSearchRefresh}
             />
           )}
         </>
@@ -3700,6 +3786,7 @@ export default function App() {
           onPlayPlaylist={(list) => list[0] && choose(list[0], list, { radio: false })}
           initialPlaylist={pendingScPlaylist}
           onClearInitialPlaylist={() => setPendingScPlaylist(null)}
+          onRegisterRefresh={registerScRefresh}
         />
       );
     }
@@ -4632,10 +4719,61 @@ export default function App() {
   const footerTrack = ytActive ? { ...current, id: ytPlayback.id, title: ytPlayback.title, artist: `YouTube · ${ytPlayback.artist}`, image: ytPlayback.image, duration: ytPlayback.duration } : current;
   const footerPlaying = ytActive ? ytPlayback.playing : playing;
   const footerVolume = ytActive ? ytPlayback.volume : volume;
+  const openNativeVideoWatch = useCallback((videoId: string, titleStr: string, artistStr: string, imageStr: string, dur: number, live: boolean) => {
+    const cleanId = videoId.replace(/^ytm?:/, "");
+    if (!cleanId) return;
+    setYtOpenWatchRequest({
+      video: {
+        id: cleanId,
+        title: titleStr || "YouTube",
+        channelId: "",
+        channelName: artistStr || "YouTube",
+        channelAvatar: "",
+        channelVerified: false,
+        thumbnail: imageStr || "",
+        duration: dur || 0,
+        viewCount: null,
+        publishedAt: null,
+        publishedText: "",
+        isLive: live,
+      },
+      seq: Date.now(),
+    });
+    setYtMounted(true);
+    navigate("youtube");
+  }, [navigate]);
+
+  useEffect(() => {
+    if (!android) return;
+    const onShowNative = () => {
+      if (ytControls.current) {
+        ytControls.current.restore();
+      } else if (nativeVideoId === currentTrackIdRef.current) {
+        openNativeVideoWatch(
+          nativeVideoId,
+          current.title,
+          current.artist,
+          current.image || "",
+          current.duration || 0,
+          nativeVideoLive,
+        );
+      }
+    };
+    window.addEventListener("dmusic-show-native-video", onShowNative);
+    return () => window.removeEventListener("dmusic-show-native-video", onShowNative);
+  }, [nativeVideoId, nativeVideoLive, current.title, current.artist, current.image, current.duration, openNativeVideoWatch]);
+
   const openActivePlayer = () => {
     if (ytActive) ytControls.current?.restore();
     else if (android && nativeVideoId === current.id) {
-      void backend.player("video_control", { id: nativeVideoId, command: "show" }).catch(error => showNotice(backendMessage(error)));
+      openNativeVideoWatch(
+        nativeVideoId,
+        current.title,
+        current.artist,
+        current.image || "",
+        current.duration || 0,
+        nativeVideoLive,
+      );
     } else setFullPlayer(true);
   };
   const setActiveVolume = (value: number) => {
@@ -5093,7 +5231,14 @@ export default function App() {
           <main className="main-content" id="main-content" ref={scroll}>
             <PullToRefresh
               scrollRef={scroll}
-              enabled={(page === "youtube" && !ytWatchOpen) || page === "home" || (page === "search" && native && discoverReady && providerEnabled && !query.trim())}
+              enabled={
+                Boolean(query.trim())
+                  ? native || isSoundCloudUrl(query.trim())
+                  : (page === "youtube" && !ytWatchOpen) ||
+                    page === "home" ||
+                    page === "soundcloud" ||
+                    (page === "search" && native && discoverReady && providerEnabled)
+              }
               onRefresh={handlePullToRefresh}
             />
             {updateInfo?.available && !updateDismissed && (
@@ -5183,6 +5328,7 @@ export default function App() {
                   onRestoreTab={() => navigate("youtube")}
                   onMiniStateChange={setYtMiniActive}
                   onWatchOpenChange={setYtWatchOpen}
+                  openWatchRequest={ytOpenWatchRequest}
                 />
               </div>
             )}

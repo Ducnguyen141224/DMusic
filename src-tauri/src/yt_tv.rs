@@ -123,12 +123,11 @@ fn load_session(store: &Store) -> Option<StoredTvSession> {
 
 fn clear_tv_feed_cache(store: &Store) {
     for key in ["yt:home:tv", "yt:subs:tv", "yt:music:tv"] {
-        let _ = store.cache_put_raw(key, "");
+        let _ = store.cache_delete(key);
     }
 }
 
 fn save_session(store: &Store, session: &StoredTvSession) -> Result<()> {
-    clear_tv_feed_cache(store);
     #[cfg(target_os = "windows")]
     {
         let raw = serde_json::to_string(session).map_err(|_| AppError::Storage)?;
@@ -145,6 +144,7 @@ fn save_session(store: &Store, session: &StoredTvSession) -> Result<()> {
                 let _ = store.set_setting(ACCOUNT_SETTING_KEY, &Value::Null);
             }
         }
+        clear_tv_feed_cache(store);
         return Ok(());
     }
     #[cfg(not(target_os = "windows"))]
@@ -161,6 +161,7 @@ fn save_session(store: &Store, session: &StoredTvSession) -> Result<()> {
                 let _ = store.set_setting(ACCOUNT_SETTING_KEY, &Value::Null);
             }
         }
+        clear_tv_feed_cache(store);
         Ok(())
     }
 }
@@ -534,10 +535,7 @@ pub async fn like_video(
         "removelike" => "like/removelike",
         _ => return Err(AppError::InvalidInput),
     };
-    let token = current_access_token(http, store)
-        .await
-        .ok_or(AppError::AuthRequired)?;
-    tv_post(http, &token, ep, json!({ "target": { "videoId": video_id } })).await?;
+    tv_post_authed(http, store, ep, json!({ "target": { "videoId": video_id } })).await?;
     Ok(())
 }
 
@@ -550,15 +548,12 @@ pub async fn subscribe_channel(
     if !valid_channel_id(channel_id) {
         return Err(AppError::InvalidInput);
     }
-    let token = current_access_token(http, store)
-        .await
-        .ok_or(AppError::AuthRequired)?;
     let ep = if on {
         "subscription/subscribe"
     } else {
         "subscription/unsubscribe"
     };
-    tv_post(http, &token, ep, json!({ "channelIds": [channel_id] })).await?;
+    tv_post_authed(http, store, ep, json!({ "channelIds": [channel_id] })).await?;
     Ok(())
 }
 
@@ -603,9 +598,6 @@ pub async fn send_live_chat(
     {
         return Err(AppError::InvalidInput);
     }
-    let token = current_access_token(http, store)
-        .await
-        .ok_or(AppError::AuthRequired)?;
     let params = built_chat_params(channel_id, video_id);
     let client_id = format!(
         "dm{:x}",
@@ -614,9 +606,9 @@ pub async fn send_live_chat(
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     );
-    let resp = tv_post(
+    let resp = tv_post_authed(
         http,
-        &token,
+        store,
         "live_chat/send_message",
         json!({
             "params": params,

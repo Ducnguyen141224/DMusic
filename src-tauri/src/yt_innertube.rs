@@ -277,7 +277,11 @@ pub async fn comments_web(
         return Err(AppError::InvalidInput);
     }
     if let Some(tok) = continuation.filter(|t| !t.trim().is_empty()) {
-        let resp = post_web(http, NEXT_URL, json!({ "continuation": tok.trim() }), 10).await?;
+        let tok = tok.trim();
+        if tok.len() > 2048 {
+            return Err(AppError::InvalidInput);
+        }
+        let resp = post_web(http, NEXT_URL, json!({ "continuation": tok }), 10).await?;
         return Ok(parse_comments_payload(&resp));
     }
     let next = post_web(http, NEXT_URL, json!({ "videoId": vid }), 10).await?;

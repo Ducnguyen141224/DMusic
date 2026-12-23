@@ -311,6 +311,12 @@ impl Store {
         self.cache_put(key, payload, &[])
     }
 
+    pub fn cache_delete(&self, key: &str) -> Result<()> {
+        self.db()?
+            .execute("DELETE FROM search_cache WHERE key=?1", [key])?;
+        Ok(())
+    }
+
     pub fn list_subscriptions(&self) -> Result<Vec<Subscription>> {
         let db = self.db()?;
         let mut stmt = db.prepare(

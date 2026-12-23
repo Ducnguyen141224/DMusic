@@ -2685,7 +2685,7 @@ impl YouTube {
             .iter()
             .map(|s| (s.channel_id.clone(), s.clone()))
             .collect();
-        let rss_sem = Arc::new(Semaphore::new(8));
+        let rss_sem = Arc::new(Semaphore::new(12));
         let mut rss_set = tokio::task::JoinSet::new();
 
         for sub in &sub_list {
@@ -2746,7 +2746,7 @@ impl YouTube {
         let mut rss_items = Vec::new();
         let mut channel_latest_rss: HashMap<String, i64> = HashMap::new();
         let mut had_success = false;
-        let rss_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let rss_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
         loop {
             let joined = match tokio::time::timeout_at(rss_deadline, rss_set.join_next()).await {
                 Ok(Some(res)) => res,
@@ -3154,32 +3154,34 @@ impl YouTube {
             return Ok(cached);
         }
 
-        let (direct_watch, rp_watch) = tokio::join!(
-            yt_innertube::watch_web(&self.http, vid),
-            async {
-                let q = self.client.query().lang(Language::Vi).country(Country::Vn);
-                self.request(q.video_details(vid)).await
-            }
-        );
+        let direct_watch = yt_innertube::watch_web(&self.http, vid).await;
         if let Ok(mut detail) = direct_watch {
-            if let Ok(rp) = &rp_watch {
-                if detail.channel_avatar.is_empty() {
-                    detail.channel_avatar = best_thumb(&rp.channel.avatar);
-                }
-                if detail.channel_subscribers.is_none() {
-                    detail.channel_subscribers = rp.channel.subscriber_count;
-                }
-                if detail.like_count.is_none() {
-                    detail.like_count = rp.like_count;
-                }
-                if detail.description.is_empty() {
-                    detail.description = rp.description.to_plaintext();
-                }
-                if detail.recommended.is_empty() {
-                    detail.recommended = map_videos(rp.recommended.items.clone())
-                        .into_iter()
-                        .take(18)
-                        .collect();
+            let needs_rp = detail.channel_avatar.is_empty()
+                || detail.channel_subscribers.is_none()
+                || detail.like_count.is_none()
+                || detail.description.is_empty()
+                || detail.recommended.is_empty();
+            if needs_rp {
+                let q = self.client.query().lang(Language::Vi).country(Country::Vn);
+                if let Ok(rp) = self.request(q.video_details(vid)).await {
+                    if detail.channel_avatar.is_empty() {
+                        detail.channel_avatar = best_thumb(&rp.channel.avatar);
+                    }
+                    if detail.channel_subscribers.is_none() {
+                        detail.channel_subscribers = rp.channel.subscriber_count;
+                    }
+                    if detail.like_count.is_none() {
+                        detail.like_count = rp.like_count;
+                    }
+                    if detail.description.is_empty() {
+                        detail.description = rp.description.to_plaintext();
+                    }
+                    if detail.recommended.is_empty() {
+                        detail.recommended = map_videos(rp.recommended.items.clone())
+                            .into_iter()
+                            .take(18)
+                            .collect();
+                    }
                 }
             }
             store.cache_put_raw(
@@ -3189,6 +3191,8 @@ impl YouTube {
             return Ok(detail);
         }
 
+        let q = self.client.query().lang(Language::Vi).country(Country::Vn);
+        let rp_watch = self.request(q.video_details(vid)).await;
         match rp_watch {
             Ok(details) => {
                 let detail = YtWatchDetail {
