@@ -751,6 +751,7 @@ pub fn run() {
             youtube_home,
             device::system_insets,
             device::set_video_fullscreen,
+            device::set_video_surface,
             device::pin_system_widget,
             device::unpin_system_widget,
             device::get_pinned_widgets,

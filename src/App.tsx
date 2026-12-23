@@ -89,6 +89,7 @@ import { AudioSpectrum } from "./components/AudioSpectrum";
 import { Artwork } from "./components/Artwork";
 import { playbackTimeStore, youtubeTimeStore, usePlaybackTime } from "./playbackTime";
 import type { YouTubePlaybackControls, YouTubePlaybackState } from "./youtubePlayback";
+import { enqueueNativePlaybackWrite } from "./androidPlaybackLifecycle";
 import {
   configureLimiterNode,
   getMusicRoutingMode,
@@ -139,6 +140,7 @@ import {
   type LyricsResult,
   type Playlist,
   type SoundCloudPlaylist,
+  type YtVideo,
 } from "./backend";
 import {
   HomeWidgetDeck,
@@ -539,6 +541,8 @@ export default function App() {
   const [playbackSource, setPlaybackSource] = useState<"music" | "youtube">("music");
   const [ytPlayback, setYtPlayback] = useState<YouTubePlaybackState | null>(null);
   const [nativeVideoId, setNativeVideoId] = useState("");
+  const [nativeVideoLive, setNativeVideoLive] = useState(false);
+  const [ytOpenWatchRequest, setYtOpenWatchRequest] = useState<{ video: YtVideo; seq: number } | null>(null);
   const ytControls = useRef<YouTubePlaybackControls | null>(null);
   const ytActive = playbackSource === "youtube" && ytPlayback !== null;
   const playbackSourceRef = useRef<"music" | "youtube">(playbackSource);
@@ -630,7 +634,6 @@ export default function App() {
   const liveQueue = useRef<QueueEntry[]>(queue);
   liveQueue.current = queue;
   const nativeError = useRef("");
-  const nativeWrites = useRef(Promise.resolve());
   const recordedTrack = useRef<string | null>(null);
   const recorded30sTrack = useRef<string | null>(null);
   const radioFetchingFor = useRef<string | null>(null);
@@ -1101,10 +1104,12 @@ export default function App() {
       const retained = next.playQueue.some((t) => t.id === activeId)
         ? next.playQueue
         : [current, ...next.playQueue];
-      nativeWrites.current = nativeWrites.current
-        .catch(() => {})
-        .then(() => backend.startPlayer(retained, activeId, true))
-        .catch((e) => showNotice(backendMessage(e)));
+      const request = pendingPlayback.current;
+      void enqueueNativePlaybackWrite(async () => {
+        if (request !== pendingPlayback.current || nativeReady.current !== activeId ||
+            playbackSourceRef.current !== "music") return;
+        await backend.startPlayer(retained, activeId, true);
+      }).catch((e) => showNotice(backendMessage(e)));
     }
   }
 
@@ -1157,16 +1162,18 @@ export default function App() {
     }
   }, []);
 
-  const pauseAudio = useCallback(() => {
+  const pauseAudio = useCallback((pauseNative = true) => {
     cancelCrossfade();
     audio.current?.pause();
     standbyAudio.current?.pause();
-    if (android) void backend.player("pause").catch(() => {});
+    if (android && pauseNative) void backend.player("pause").catch(() => {});
   }, []);
   const activateYouTube = useCallback(() => {
     pendingPlayback.current++;
     nativeStarting.current = false;
-    pauseAudio();
+    // Video's serialized start replaces music on Android. A separate, unscoped
+    // native pause can arrive afterward and pause the newly started video.
+    pauseAudio(false);
     setPlaying(false);
     playbackSourceRef.current = "youtube";
     setPlaybackSource("youtube");
@@ -1418,6 +1425,16 @@ export default function App() {
       void audioCtxRef.current?.close();
     };
   }, []);
+  useEffect(() => {
+    document.documentElement.classList.toggle(
+      "yt-suppress-native-surface",
+      fullPlayer || (android && rightTab === "queue"),
+    );
+    return () => {
+      document.documentElement.classList.remove("yt-suppress-native-surface");
+    };
+  }, [fullPlayer, rightTab]);
+
   useEffect(() => {
     if (!fullPlayer) return;
     const previous = document.activeElement as HTMLElement;
@@ -1673,13 +1690,11 @@ export default function App() {
         if (nextQ === cur) return;
         commitQueueState(nextQ, false);
         if (android && nativeReady.current && requestGeneration === pendingPlayback.current && nativeReady.current === seed.id) {
-          nativeWrites.current = nativeWrites.current
-            .catch(() => {})
-            .then(() => {
-              if (requestGeneration !== pendingPlayback.current || nativeReady.current !== seed.id) return;
-              return backend.startPlayer(nextQ.playQueue, seed.id, true);
-            })
-            .catch(() => {});
+          void enqueueNativePlaybackWrite(async () => {
+            if (requestGeneration !== pendingPlayback.current || nativeReady.current !== seed.id ||
+                playbackSourceRef.current !== "music") return;
+            await backend.startPlayer(nextQ.playQueue, seed.id, true);
+          }).catch(() => {});
         }
       })
       .catch(() => {})
@@ -2323,7 +2338,7 @@ export default function App() {
       const playlist = shouldStartRadio ? [track] : nextQueueState.playQueue;
       nativeReady.current = "";
       nativeStarting.current = true;
-      nativeWrites.current = nativeWrites.current.catch(() => {}).then(async () => {
+      void enqueueNativePlaybackWrite(async () => {
         if (request !== pendingPlayback.current) return;
         try {
           await backend.startPlayer(playlist, track.id);
@@ -2336,7 +2351,9 @@ export default function App() {
             repeatMode: nextQueueState.repeatMode,
             autoRadio: nextQueueState.autoRadio,
           });
+          if (request !== pendingPlayback.current) return;
           await backend.player("volume", { volume });
+          if (request !== pendingPlayback.current) return;
           await backend.player("equalizer", eqBands);
         } catch (e) { if (request === pendingPlayback.current) showNotice(backendMessage(e)); }
         finally { if (request === pendingPlayback.current) nativeStarting.current = false; }
@@ -3265,7 +3282,9 @@ export default function App() {
         const state = await backend.player("state");
         if (disposed) return;
         const videoId = state.source === "youtube-video" ? state.id : "";
+        const videoLive = state.source === "youtube-video" ? Boolean(state.live) : false;
         setNativeVideoId(previous => previous === videoId ? previous : videoId);
+        setNativeVideoLive(previous => previous === videoLive ? previous : videoLive);
         const nextSleep = state.sleepRemaining > 0 ? state.sleepRemaining : null;
         setSleepRemainingSec(prev => prev === nextSleep ? prev : nextSleep);
         if (state.sleepRemaining > 0) nativeSleepActive.current = true;
@@ -4700,10 +4719,61 @@ export default function App() {
   const footerTrack = ytActive ? { ...current, id: ytPlayback.id, title: ytPlayback.title, artist: `YouTube · ${ytPlayback.artist}`, image: ytPlayback.image, duration: ytPlayback.duration } : current;
   const footerPlaying = ytActive ? ytPlayback.playing : playing;
   const footerVolume = ytActive ? ytPlayback.volume : volume;
+  const openNativeVideoWatch = useCallback((videoId: string, titleStr: string, artistStr: string, imageStr: string, dur: number, live: boolean) => {
+    const cleanId = videoId.replace(/^ytm?:/, "");
+    if (!cleanId) return;
+    setYtOpenWatchRequest({
+      video: {
+        id: cleanId,
+        title: titleStr || "YouTube",
+        channelId: "",
+        channelName: artistStr || "YouTube",
+        channelAvatar: "",
+        channelVerified: false,
+        thumbnail: imageStr || "",
+        duration: dur || 0,
+        viewCount: null,
+        publishedAt: null,
+        publishedText: "",
+        isLive: live,
+      },
+      seq: Date.now(),
+    });
+    setYtMounted(true);
+    navigate("youtube");
+  }, [navigate]);
+
+  useEffect(() => {
+    if (!android) return;
+    const onShowNative = () => {
+      if (ytControls.current) {
+        ytControls.current.restore();
+      } else if (nativeVideoId === currentTrackIdRef.current) {
+        openNativeVideoWatch(
+          nativeVideoId,
+          current.title,
+          current.artist,
+          current.image || "",
+          current.duration || 0,
+          nativeVideoLive,
+        );
+      }
+    };
+    window.addEventListener("dmusic-show-native-video", onShowNative);
+    return () => window.removeEventListener("dmusic-show-native-video", onShowNative);
+  }, [nativeVideoId, nativeVideoLive, current.title, current.artist, current.image, current.duration, openNativeVideoWatch]);
+
   const openActivePlayer = () => {
     if (ytActive) ytControls.current?.restore();
     else if (android && nativeVideoId === current.id) {
-      void backend.player("video_control", { id: nativeVideoId, command: "show" }).catch(error => showNotice(backendMessage(error)));
+      openNativeVideoWatch(
+        nativeVideoId,
+        current.title,
+        current.artist,
+        current.image || "",
+        current.duration || 0,
+        nativeVideoLive,
+      );
     } else setFullPlayer(true);
   };
   const setActiveVolume = (value: number) => {
@@ -5258,6 +5328,7 @@ export default function App() {
                   onRestoreTab={() => navigate("youtube")}
                   onMiniStateChange={setYtMiniActive}
                   onWatchOpenChange={setYtWatchOpen}
+                  openWatchRequest={ytOpenWatchRequest}
                 />
               </div>
             )}

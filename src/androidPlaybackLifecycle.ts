@@ -1,0 +1,81 @@
+import type { NativeVideoSurface } from "./backend";
+
+/** Music and video replace the same Media3 player. Finish sent writes in order. */
+export function createNativePlaybackQueue() {
+  let tail = Promise.resolve();
+  return <T>(task: () => T | Promise<T>) => {
+    const result = tail.then(task);
+    tail = result.then(() => {}, () => {});
+    return result;
+  };
+}
+
+export const enqueueNativePlaybackWrite = createNativePlaybackQueue();
+
+function surfaceKey(surface: NativeVideoSurface) {
+  return surface.visible
+    ? [
+        1, surface.id, surface.x?.toFixed(1), surface.y?.toFixed(1),
+        surface.width?.toFixed(1), surface.height?.toFixed(1),
+        surface.stageX?.toFixed(1), surface.stageY?.toFixed(1),
+        surface.stageWidth?.toFixed(1), surface.stageHeight?.toFixed(1),
+        surface.viewportWidth, surface.viewportHeight,
+        surface.cornerRadius?.toFixed(1), surface.zoomScale?.toFixed(2),
+        surface.fillZoom ? 1 : 0,
+      ].join("|")
+    : "0";
+}
+
+/** Coalesce bounds updates but order the final hide after any in-flight write. */
+export function createInlineVideoSurfaceWriter(
+  send: (surface: NativeVideoSurface) => Promise<void>,
+) {
+  let owner: symbol | null = null;
+  let desired: NativeVideoSurface = { visible: false };
+  let key: string | null = null;
+  let pending: NativeVideoSurface | null = null;
+  let running = false;
+
+  async function flush() {
+    if (running) return;
+    running = true;
+    try {
+      while (pending) {
+        const next = pending;
+        pending = null;
+        try {
+          await send(next);
+        } catch {
+          // A later geometry event or replay can retry the same bounds.
+          if (next === desired) key = null;
+        }
+      }
+    } finally {
+      running = false;
+    }
+  }
+
+  function write(surface: NativeVideoSurface) {
+    desired = surface;
+    key = surfaceKey(surface);
+    pending = surface;
+    void flush();
+  }
+
+  return {
+    update(nextOwner: symbol, surface: NativeVideoSurface) {
+      const unchanged = owner === nextOwner && key === surfaceKey(surface);
+      owner = nextOwner;
+      if (!unchanged) write(surface);
+    },
+    rebind(currentOwner: symbol) {
+      // Media3 was detached when music took over, even if the CSS bounds never changed.
+      if (owner === currentOwner && desired.visible) write(desired);
+    },
+    release(currentOwner: symbol) {
+      if (owner !== currentOwner) return;
+      owner = null;
+      write({ visible: false });
+    },
+  };
+}
