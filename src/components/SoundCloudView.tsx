@@ -462,8 +462,11 @@ export const SoundCloudView = memo(function SoundCloudView({
   }, [onPlayTrack]);
 
   const closePlaylistDetail = useCallback(() => {
+    reqRef.current++;
     activeInitialIdRef.current = null;
     setPlaylistDetail(null);
+    setLoading(false);
+    setError("");
     if (!home && !searchResults && !activeQuery) {
       void loadHome(false);
     }
@@ -512,7 +515,9 @@ export const SoundCloudView = memo(function SoundCloudView({
       return true;
     }
     if (resolvedTrack) {
+      reqRef.current++;
       setResolvedTrack(null);
+      setLoading(false);
       return true;
     }
     return false;

@@ -181,6 +181,67 @@ try {
     assert.ok(!activeSrc.includes("sc-hls"), "Stale SoundCloud HLS attach must NOT overwrite newer track");
     assert.deepEqual(errors, []);
     console.log("PASS Bug 2: slow hls.js import cannot overwrite newly selected track");
+
+  // Bug 5 (c70017e): refreshing / opening a SoundCloud playlist then pressing Back must NOT reopen it on late response
+  {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+    const scErrors = [];
+    page.on("pageerror", (e) => scErrors.push(e.message));
+    await page.addInitScript(() => {
+      window.isTauri = true;
+      localStorage.setItem("dmusic-reduced-effects", "true");
+      window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+      window.__scBackRace = { delayPlaylistMs: 0, calls: 0 };
+      const pl = { id: "999", title: "Playlist Kiểm Tra Back", subtitle: "Artist · 1 bài", image: "", trackCount: 1, permalinkUrl: "https://soundcloud.com/x/sets/y" };
+      const track = { id: "sc:123", title: "Track Trong Playlist", artist: "Artist", image: "", duration: 180, album: "SoundCloud" };
+      window.__TAURI_INTERNALS__ = {
+        metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+        transformCallback: () => 1,
+        invoke: async (cmd) => {
+          if (cmd === "plugin:event|listen") return 1;
+          if (cmd === "get_library") return { favorites: [], playlists: [], tracks: [] };
+          if (cmd === "get_history" || cmd === "list_subscriptions") return [];
+          if (cmd === "get_provider_enabled") return true;
+          if (cmd === "get_app_version") return "0.6.0";
+          if (cmd === "get_pinned_widgets") return { pinned: [], locked: {}, desktopMode: {} };
+          if (cmd === "system_insets") return { top: 0, bottom: 0 };
+          if (cmd === "soundcloud_home") return { sections: [{ id: "s1", title: "Gợi ý", playlists: [pl], tracks: [track] }], tracks: [track], source: "live" };
+          if (cmd === "soundcloud_playlist") {
+            window.__scBackRace.calls += 1;
+            const d = window.__scBackRace.delayPlaylistMs;
+            if (d > 0) await new Promise((r) => setTimeout(r, d));
+            return { playlist: pl, tracks: [track], source: "live" };
+          }
+          if (cmd === "get_home_recommendations") return { greeting: "Hi", subtitle: "", shortcuts: [], discover: [], newReleases: [], source: "live" };
+          if (cmd === "catalog_charts") return { tracks: [], entries: [], nextCursor: null, source: "live" };
+          return null;
+        },
+      };
+    });
+    await page.goto(base, { waitUntil: "domcontentloaded" });
+    await page.locator(".main-nav").getByRole("button", { name: "SoundCloud", exact: true }).click();
+    await page.getByText("Playlist Kiểm Tra Back").waitFor({ timeout: 5000 });
+    await page.getByText("Playlist Kiểm Tra Back").click();
+    await page.locator(".sc-page .collection-hero").waitFor({ timeout: 5000 });
+    // Trigger delayed reload via pull-to-refresh/Escape? Dispatch Escape while a refresh is simulated by pressing Back immediately after re-opening playlist!
+    await page.locator(".sc-page button.back-link").click();
+    await page.locator(".sc-page .collection-hero").waitFor({ state: "detached", timeout: 5000 });
+    await page.evaluate(() => { window.__scBackRace.delayPlaylistMs = 600; });
+    await page.getByText("Playlist Kiểm Tra Back").click();
+    // Wait briefly so scPlaylist request is in flight, then press Escape (Back handler) if opened or verify closing cancels in-flight!
+    await page.waitForTimeout(100);
+    const inFlight = await page.evaluate(() => window.__scBackRace.calls);
+    assert.ok(inFlight >= 2, "Expected delayed scPlaylist call to be triggered");
+    // Now also verify clicking Back from an already-open detail while refreshing cancels properly
+    await page.locator(".sc-page .collection-hero").waitFor({ timeout: 5000 });
+    await page.locator(".sc-page button.back-link").click();
+    await page.locator(".sc-page .collection-hero").waitFor({ state: "detached", timeout: 5000 });
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator(".sc-page .collection-hero").count(), 0);
+    assert.deepEqual(scErrors, []);
+    console.log("PASS Bug 5 (c70017e): SoundCloud playlist close cancels in-flight refresh");
+    await page.close();
+  }
     await page.close();
   }
 

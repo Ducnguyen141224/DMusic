@@ -76,7 +76,17 @@ export const OnlineCatalog = memo(function OnlineCatalog({
   const generation = useRef(0);
   const text = query.trim();
 
+  const searchTimerRef = useRef<number | null>(null);
+
+  const clearPendingSearchTimer = useCallback(() => {
+    if (searchTimerRef.current !== null) {
+      window.clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = null;
+    }
+  }, []);
+
   function closeDetail() {
+    clearPendingSearchTimer();
     generation.current++;
     setDetail(undefined);
     setDetailLoading(false);
@@ -119,12 +129,15 @@ export const OnlineCatalog = memo(function OnlineCatalog({
     setError(undefined);
     setLoading(enabled && !!text);
     if (!enabled || !text) return;
-    const timer = window.setTimeout(() => void search(epoch, false), 400);
+    searchTimerRef.current = window.setTimeout(() => {
+      searchTimerRef.current = null;
+      void search(epoch, false);
+    }, 400);
     return () => {
-      clearTimeout(timer);
+      clearPendingSearchTimer();
       generation.current++;
     };
-  }, [text, search, enabled]);
+  }, [text, search, enabled, clearPendingSearchTimer]);
 
   async function loadMore() {
     if (!results?.nextCursor) return;
@@ -176,12 +189,15 @@ export const OnlineCatalog = memo(function OnlineCatalog({
 
   const refreshActiveView = useCallback(async () => {
     if (!enabled || !text) return;
+    clearPendingSearchTimer();
+    setMoreLoading(false);
     if (detail) {
       await showDetail(detail.entry, true);
       return;
     }
+    setDetailLoading(false);
     await search(++generation.current, true);
-  }, [enabled, text, detail, showDetail, search]);
+  }, [enabled, text, detail, showDetail, search, clearPendingSearchTimer]);
 
   useEffect(() => {
     if (!onRegisterRefresh) return;
