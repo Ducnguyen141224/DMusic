@@ -1,3 +1,4 @@
+import { androidSleepFence } from "../androidPlaybackLifecycle";
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react";
 import { ArrowLeft, Maximize2, Pause, Play, X } from "lucide-react";
 import { backend, backendMessage, type NativePlayerState, type VideoPlayback, type YtVideo } from "../backend";
@@ -74,6 +75,7 @@ export function AndroidYouTubePlayer(props: {
   }, [id, setOwnership]);
 
   const launchVideo = useCallback(async ({ forceRefresh = false, showActivity = true } = {}) => {
+    const sleepEpoch = androidSleepFence.capture();
     const req = ++startReqRef.current;
     const pauseAtStart = latest.current.pauseSignal;
     pausedWhileLoadingRef.current = false;
@@ -96,7 +98,7 @@ export function AndroidYouTubePlayer(props: {
       }
       const p = latest.current;
       p.onPauseAudio?.();
-      await backend.startVideo(
+      const started = await backend.startVideo(
         {
           id,
           title: p.title,
@@ -108,8 +110,14 @@ export function AndroidYouTubePlayer(props: {
         playback,
         p.video.isLive,
         showActivity,
+        sleepEpoch,
       );
       if (disposedRef.current || startReqRef.current !== req) return;
+      if (started === false) {
+        setOwnership(false);
+        latest.current.onNotify("Hẹn giờ đã hết. Nhấn Phát để phát lại.");
+        return;
+      }
       if (pausedWhileLoadingRef.current || latest.current.pauseSignal !== pauseAtStart) {
         // Music took over while startVideo was in flight: pause only if this video still owns ExoPlayer.
         setOwnership(false);

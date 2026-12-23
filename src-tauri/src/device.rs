@@ -1215,7 +1215,8 @@ pub async fn start_native_video(
     kind: String,
     live: bool,
     show: Option<bool>,
-) -> Result<()> {
+    sleep_epoch: u64,
+) -> Result<serde_json::Value> {
     #[cfg(target_os = "android")]
     {
         let vid = crate::model::video_id(&track.id).ok_or(AppError::InvalidInput)?;
@@ -1229,13 +1230,12 @@ pub async fn start_native_video(
         call(&app, "startVideo", serde_json::json!({
             "id": track.id, "title": track.title, "artist": track.artist,
             "image": track.image, "url": url, "kind": kind, "live": live,
-            "show": show.unwrap_or(true),
-        })).await?;
-        Ok(())
+            "show": show.unwrap_or(true), "sleepEpoch": sleep_epoch,
+        })).await
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (app, track, url, kind, live, show);
+        let _ = (app, track, url, kind, live, show, sleep_epoch);
         Err(AppError::MediaUnavailable)
     }
 }

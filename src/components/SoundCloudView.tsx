@@ -357,7 +357,10 @@ export const SoundCloudView = memo(function SoundCloudView({
   const reqRef = useRef(0);
   const activeInitialIdRef = useRef<string | null>(null);
   const pendingPlaylistRef = useRef(false);
-  const lastFailedPlaylistRef = useRef<SoundCloudPlaylist | null>(null);
+  // Retry the committed action, not the input's current (possibly edited) text.
+  const lastFailedDetailRef = useRef<
+    { kind: "playlist"; playlist: SoundCloudPlaylist } | { kind: "link"; url: string } | null
+  >(null);
 
   useLayoutEffect(() => {
     return () => {
@@ -369,7 +372,7 @@ export const SoundCloudView = memo(function SoundCloudView({
   const openPlaylist = useCallback(async (pl: SoundCloudPlaylist, refresh = false) => {
     const id = ++reqRef.current;
     pendingPlaylistRef.current = true;
-    lastFailedPlaylistRef.current = null;
+    lastFailedDetailRef.current = null;
     setLoading(true);
     setError("");
     setResolvedTrack(null);
@@ -388,7 +391,7 @@ export const SoundCloudView = memo(function SoundCloudView({
       if (reqRef.current === id) setPlaylistDetail(detail);
     } catch (err) {
       if (reqRef.current === id) {
-        lastFailedPlaylistRef.current = pl;
+        lastFailedDetailRef.current = { kind: "playlist", playlist: pl };
         setError(backendMessage(err));
       }
     } finally {
@@ -404,7 +407,7 @@ export const SoundCloudView = memo(function SoundCloudView({
     const id = ++reqRef.current;
     pendingPlaylistRef.current = false;
     activeInitialIdRef.current = null;
-    lastFailedPlaylistRef.current = null;
+    lastFailedDetailRef.current = null;
     setLoading(true);
     setError("");
     setSearchData(null);
@@ -445,7 +448,7 @@ export const SoundCloudView = memo(function SoundCloudView({
     const id = ++reqRef.current;
     pendingPlaylistRef.current = false;
     activeInitialIdRef.current = null;
-    lastFailedPlaylistRef.current = null;
+    lastFailedDetailRef.current = null;
     setLoading(true);
     setError("");
     setPlaylistDetail(null);
@@ -474,7 +477,7 @@ export const SoundCloudView = memo(function SoundCloudView({
     const id = ++reqRef.current;
     pendingPlaylistRef.current = false;
     activeInitialIdRef.current = null;
-    lastFailedPlaylistRef.current = null;
+    lastFailedDetailRef.current = null;
     setLoading(true);
     setError("");
     setActiveQuery("");
@@ -497,7 +500,10 @@ export const SoundCloudView = memo(function SoundCloudView({
         setPlaylistDetail(res.detail);
       }
     } catch (err) {
-      if (reqRef.current === id) setError(backendMessage(err));
+      if (reqRef.current === id) {
+        lastFailedDetailRef.current = { kind: "link", url: rawUrl };
+        setError(backendMessage(err));
+      }
     } finally {
       if (reqRef.current === id) setLoading(false);
     }
@@ -507,7 +513,7 @@ export const SoundCloudView = memo(function SoundCloudView({
     reqRef.current++;
     pendingPlaylistRef.current = false;
     activeInitialIdRef.current = null;
-    lastFailedPlaylistRef.current = null;
+    lastFailedDetailRef.current = null;
     setPlaylistDetail(null);
     setLoading(false);
     setError("");
@@ -536,6 +542,15 @@ export const SoundCloudView = memo(function SoundCloudView({
   }, [initialPlaylist]);
 
   const refreshActiveView = useCallback(async () => {
+    const failed = lastFailedDetailRef.current;
+    if (failed?.kind === "link") {
+      await resolveLink(failed.url);
+      return;
+    }
+    if (failed?.kind === "playlist") {
+      await openPlaylist(failed.playlist, true);
+      return;
+    }
     if (playlistDetail) {
       await openPlaylist(playlistDetail.playlist, true);
       return;
@@ -548,7 +563,7 @@ export const SoundCloudView = memo(function SoundCloudView({
       return;
     }
     await loadHome(true);
-  }, [playlistDetail, resolvedTrack, activeQuery, openPlaylist, runSearch, loadHome]);
+  }, [playlistDetail, resolvedTrack, activeQuery, openPlaylist, resolveLink, runSearch, loadHome]);
 
   useEffect(() => {
     if (!onRegisterRefresh) return;
@@ -682,13 +697,7 @@ export const SoundCloudView = memo(function SoundCloudView({
           <button
             type="button"
             className="secondary-action"
-            onClick={() =>
-              lastFailedPlaylistRef.current
-                ? void openPlaylist(lastFailedPlaylistRef.current, true)
-                : activeQuery
-                  ? void runSearch(activeQuery, true)
-                  : void loadHome(true)
-            }
+            onClick={() => void refreshActiveView()}
           >
             Thử lại
           </button>

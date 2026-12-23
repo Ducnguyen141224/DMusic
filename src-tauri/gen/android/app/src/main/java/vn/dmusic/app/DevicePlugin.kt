@@ -162,7 +162,7 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                 .setDataAndType(uri, "application/vnd.android.package-archive")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             activity.startActivity(intent)
-            invoke.resolve(JSObject().put("started", true))
+            invoke.resolve(JSObject().put("started", true).put("sleepEpoch", PlaybackService.sleepEpoch))
         } catch (_: Exception) {
             invoke.reject("media_unavailable")
         }
@@ -228,6 +228,12 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
         val item = MediaItem.Builder().setMediaId(id).setUri(uri).setMimeType(mime)
             .setMediaMetadata(metadata.build()).build()
         withPlayer(invoke) { controller ->
+            // Same main looper as the timer. A queued start cannot undo a pause
+            // that fired while metadata was loading or this command was in transit.
+            if (!PlaybackService.allowsVideoIntent(args.optLong("sleepEpoch", -1L))) {
+                invoke.resolve(JSObject().put("started", false).put("sleepEpoch", PlaybackService.sleepEpoch))
+                return@withPlayer
+            }
             val targetPlayer: Player = PlaybackService.instance?.currentPlayer() ?: controller
             PlaybackService.lastError = ""
             PlaybackService.instance?.clearHistoryAndResetCycle(id)
@@ -244,7 +250,7 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
             targetPlayer.play()
             DMusicWidget.updateAll(activity, targetPlayer)
             main?.onInlineVideoStarted(id)
-            invoke.resolve()
+            invoke.resolve(JSObject().put("started", true).put("sleepEpoch", PlaybackService.sleepEpoch))
         }
     }
     @Command
@@ -331,13 +337,13 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                     if (targetPlayer.currentMediaItem?.mediaId == payload.optString("id") &&
                         targetPlayer.mediaMetadata.extras?.getBoolean("youtubeVideo") == true) {
                         when (payload.optString("command")) {
-                            "play" -> { if (targetPlayer.playbackState == Player.STATE_ENDED) targetPlayer.seekToDefaultPosition(); targetPlayer.play() }
+                            "play" -> if (PlaybackService.allowsVideoIntent(payload.optLong("sleepEpoch", -1L))) { if (targetPlayer.playbackState == Player.STATE_ENDED) targetPlayer.seekToDefaultPosition(); targetPlayer.play() }
                             "pause" -> targetPlayer.pause()
                             "seek" -> {
                                 val pos = payload.optDouble("position", Double.NaN)
                                 if (pos.isFinite()) targetPlayer.seekTo((pos.coerceAtLeast(0.0) * 1000).toLong())
                             }
-                            "live_edge" -> { targetPlayer.seekToDefaultPosition(); targetPlayer.play() }
+                            "live_edge" -> if (PlaybackService.allowsVideoIntent(payload.optLong("sleepEpoch", -1L))) { targetPlayer.seekToDefaultPosition(); targetPlayer.play() }
                             "volume" -> {
                                 val vol = payload.optDouble("volume", Double.NaN)
                                 if (vol.isFinite()) targetPlayer.volume = vol.toFloat().coerceIn(0f, 1f)
@@ -416,7 +422,8 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                 .put("speed", statePlayer.playbackParameters.speed.toDouble())
                 .put("videoWidth", statePlayer.videoSize.width)
                 .put("videoHeight", statePlayer.videoSize.height)
-                .put("sleepRemaining", ((PlaybackService.sleepUntil - SystemClock.elapsedRealtime()).coerceAtLeast(0) / 1000))
+                .put("sleepEpoch", PlaybackService.sleepEpoch)
+                .put("sleepRemaining", ((PlaybackService.sleepUntil - SystemClock.elapsedRealtime()).coerceAtLeast(0) + 999) / 1000)
                 .put("eqPreset", eqPreset)
                 .put("cycleEnded", PlaybackService.instance?.cycleEnded ?: false)
                 .put("repeatMode", PlaybackService.instance?.repeatModeName ?: "off")

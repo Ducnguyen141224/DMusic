@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createNativePlaybackQueue, createInlineVideoSurfaceWriter } from "../src/androidPlaybackLifecycle.ts";
+import { createNativePlaybackQueue, createInlineVideoSurfaceWriter, createSleepIntentFence } from "../src/androidPlaybackLifecycle.ts";
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function deferred() {
@@ -93,4 +93,24 @@ test("a geometry update can retry the current bounds if the bridge rejected them
   surface.update(owner, mini);
   await tick();
   assert.equal(attempts, 2);
+});
+
+test("a late state reply cannot bless an older playback gesture; delayed old replies do not break replay", () => {
+  const fence = createSleepIntentFence();
+  fence.observe(10);
+  const click = fence.capture();
+  fence.observe(11);
+  assert.notEqual(click, fence.capture());
+  fence.observe(10);
+  assert.equal(fence.capture(), 11);
+  for (const bad of [undefined, -1, 0.5, Infinity, NaN]) fence.observe(bad);
+  assert.equal(fence.capture(), 11);
+});
+
+test("if expiry has not yet reached the webview, fail closed once and allow explicit retry from the reply", () => {
+  const fence = createSleepIntentFence();
+  const beforeFirstObservation = fence.capture();
+  assert.notEqual(beforeFirstObservation, 5);
+  fence.observe(5);
+  assert.equal(fence.capture(), 5);
 });

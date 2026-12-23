@@ -24,7 +24,11 @@ class PlaybackService : MediaSessionService() {
     private var equalizer: Equalizer? = null
     private val handler = Handler(Looper.getMainLooper())
     private var pendingWidgetPick: Runnable? = null
-    private val sleep = Runnable { session?.player?.pause(); sleepUntil = 0 }
+    private val sleep = Runnable {
+        sleepEpoch++
+        sleepUntil = 0
+        session?.player?.pause()
+    }
     private val widgetTicker = object : Runnable {
         override fun run() {
             val p = session?.player ?: return
@@ -42,6 +46,10 @@ class PlaybackService : MediaSessionService() {
     private var isSteppingBack: Boolean = false
     companion object {
         var instance: PlaybackService? = null
+        // Main looper only. Arming/canceling the timer is not an expiration.
+        var sleepEpoch: Long = 0
+            private set
+        fun allowsVideoIntent(observedEpoch: Long): Boolean = observedEpoch == sleepEpoch
         var sleepUntil: Long = 0
         var lastError: String = ""
     }

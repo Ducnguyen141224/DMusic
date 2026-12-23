@@ -243,6 +243,10 @@ try {
             return { tracks: [track], playlists: [], source: "live" };
           }
           if (cmd === "soundcloud_resolve_url") {
+            if (window.__scRace.failLinkOnce) {
+              window.__scRace.failLinkOnce = false;
+              throw "link-timeout";
+            }
             return new Promise((resolve) => {
               window.__scRace.releaseLink = () => resolve({ kind: "track", track });
             });
@@ -289,9 +293,24 @@ try {
     await expect(page.getByRole("heading", { name: "Kết quả cho “Từ khóa B”" })).toHaveCount(0);
     console.log("PASS: a failed new search does not show another query’s tracks");
 
-    await input.fill("https://soundcloud.com/test/fixture");
+    await page.evaluate(() => { window.__scRace.failLinkOnce = true; });
+    const fixtureUrl = "https://soundcloud.com/test/fixture";
+    const homeCalls = () => page.evaluate(() => window.__scRace.calls.filter(
+      ({ cmd }) => cmd === "soundcloud_home",
+    ).length);
+    const homeBefore = await homeCalls();
+    await input.fill(fixtureUrl);
     await input.press("Enter");
+    await page.waitForFunction(() => window.__scRace.failLinkOnce === false);
+    await expect(page.locator(".sc-page").getByRole("alert")).toBeVisible();
+    await input.fill("unsent new text");
+    await page.locator(".sc-page").getByRole("button", { name: "Thử lại" }).click();
     await page.waitForFunction(() => typeof window.__scRace.releaseLink === "function");
+    assert.deepEqual(await page.evaluate(() => window.__scRace.calls.filter(
+      ({ cmd }) => cmd === "soundcloud_resolve_url",
+    ).map(({ args }) => args.url)), [fixtureUrl, fixtureUrl]);
+    assert.equal(await homeCalls(), homeBefore, "retry must not navigate Home");
+    console.log("PASS: Retry repeats the failed link, not Home or unsubmitted input");
     await nav.getByRole("button", { name: "Nhạc trên thiết bị", exact: true }).click();
     await expect(page.locator(".sc-page")).toHaveCount(0);
     await page.locator("#main-content").getByText("Nhạc thiết bị B", { exact: true }).click();

@@ -133,6 +133,7 @@ class YouTubeBackgroundIntegrationTest {
                 web != null && js(web!!, "!!window.__TAURI_INTERNALS__ && !!document.querySelector('.main-nav')") == "true"
             }
             val videoId = InstrumentationRegistry.getArguments().getString("videoId") ?: "aqz-KE-bpKQ"
+            val sleepEpoch = call(web!!, "native_player", JSONObject().put("action", "state")).getLong("sleepEpoch")
             val playback = call(web!!, "request_video_playback", JSONObject().put("id", videoId).put("live", false))
             android.util.Log.i("DMusicBackgroundTest", "REAL_YOUTUBE_RESOLVED id=$videoId kind=${playback.getString("kind")}")
             val track = JSONObject().put("id", "yt:$videoId").put("title", "YouTube · Android background test")
@@ -147,7 +148,7 @@ class YouTubeBackgroundIntegrationTest {
                 .put("cornerRadius", 0.0).put("zoomScale", 1.0).put("fillZoom", false)
             call(web!!, "set_video_surface", JSONObject().put("surface", surface))
             call(web!!, "start_native_video", JSONObject().put("track", track).put("url", playback.getString("url"))
-                .put("kind", playback.getString("kind")).put("live", false))
+                .put("kind", playback.getString("kind")).put("live", false).put("sleepEpoch", sleepEpoch))
             until("MainActivity inline PlayerView did not bind", 15000) {
                 var ready = false
                 instrumentation.runOnMainSync {

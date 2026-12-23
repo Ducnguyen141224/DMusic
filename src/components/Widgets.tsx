@@ -772,9 +772,10 @@ export const WidgetStudioPage = memo(function WidgetStudioPage(
                       <button
                         type="button"
                         className="studio-pin-btn"
+                        disabled={Boolean(props.youtube)}
                         onClick={() => onOpenFullPlayer("lyrics")}
                       >
-                        <Check size={13} /> Mở Lời bài hát
+                        <Check size={13} /> {props.youtube ? "Không có lời cho video YouTube" : "Mở Lời bài hát"}
                       </button>
                     ) : (
                       <button

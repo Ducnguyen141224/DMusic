@@ -30,6 +30,12 @@ foreach ($target in $Targets) {
     $bindgenArgs = '--sysroot="' + $sysroot + '" -isystem "' + $sysroot + '/usr/include/' + $meta.include + '"'
     Set-Item -LiteralPath ('Env:BINDGEN_EXTRA_CLANG_ARGS_' + ($meta.triple -replace '-','_')) -Value $bindgenArgs
 }
+# Never label a one-ABI or non-legacy combination as universal.
+. (Join-Path $PSScriptRoot 'apk-abi.ps1')
+$expectedTargetAbis = @($Targets | ForEach-Object { $targetMeta[$_].abi })
+if ($Universal -or (-not $SkipLegacyUniversal -and $Targets.Count -gt 1)) {
+    Assert-UniversalTargets $expectedTargetAbis
+}
 $buildArgs = @('run', 'tauri', '--', 'android', 'build', '--target') + $Targets + @('--apk')
 if (-not $Universal) { $buildArgs += '--split-per-abi' }
 $buildArgs += '--ci'
@@ -43,27 +49,6 @@ $pubDate = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 $notes = if ($env:DMUSIC_RELEASE_NOTES) { $env:DMUSIC_RELEASE_NOTES } else { "DMusic v${version}" }
 $baseUrl = "https://github.com/Ducnguyen141224/DMusic/releases/download/v${version}"
 
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-function Get-ApkAbis([string]$ApkPath) {
-    $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $ApkPath).Path)
-    try {
-        return @($zip.Entries | Where-Object { $_.FullName -match '^lib/([^/]+)/.*\.so$' } | ForEach-Object { $Matches[1] } | Sort-Object -Unique)
-    } finally {
-        $zip.Dispose()
-    }
-}
-function Assert-ApkAbis([string]$ApkPath, [string[]]$ExpectedAbis, [switch]$Exact) {
-    $actual = Get-ApkAbis $ApkPath
-    foreach ($abi in $ExpectedAbis) {
-        if ($actual -notcontains $abi) {
-            throw "APK ABI check failed for '${ApkPath}': missing '$abi' (found: $($actual -join ', '))."
-        }
-    }
-    if ($Exact -and $actual.Count -ne $ExpectedAbis.Count) {
-        throw "APK ABI check failed for '${ApkPath}': expected only '$($ExpectedAbis -join ', ')', found '$($actual -join ', ')'."
-    }
-}
-
 $artifacts = [ordered]@{}
 $primaryUrl = $null
 $primarySha256 = $null
@@ -73,9 +58,8 @@ if ($Universal) {
     $apkSrc = 'src-tauri\gen\android\app\build\outputs\apk\universal\release\app-universal-release.apk'
     if (-not (Test-Path -LiteralPath $apkSrc)) { throw "Missing universal APK: $apkSrc" }
     $apkDest = Join-Path $output $apkName
+    Assert-ApkAbis $apkSrc $expectedTargetAbis -Exact
     Copy-Item -LiteralPath $apkSrc -Destination $apkDest -Force
-    $expectedUniversalAbis = @($Targets | ForEach-Object { $targetMeta[$_].abi })
-    Assert-ApkAbis $apkDest $expectedUniversalAbis
     $primarySha256 = (Get-FileHash -LiteralPath $apkDest -Algorithm SHA256).Hash.ToLowerInvariant()
     $primaryUrl = "${baseUrl}/${apkName}"
 } else {
@@ -85,8 +69,8 @@ if ($Universal) {
         if (-not (Test-Path -LiteralPath $apkSrc)) { throw "Missing split APK for $($meta.abi): $apkSrc" }
         $apkName = "DMusic_${version}_$($meta.abi).apk"
         $apkDest = Join-Path $output $apkName
+        Assert-ApkAbis $apkSrc @($meta.abi) -Exact
         Copy-Item -LiteralPath $apkSrc -Destination $apkDest -Force
-        Assert-ApkAbis $apkDest @($meta.abi) -Exact
         $sha256 = (Get-FileHash -LiteralPath $apkDest -Algorithm SHA256).Hash.ToLowerInvariant()
         $url = "${baseUrl}/${apkName}"
         $artifacts[$meta.abi] = [ordered]@{ url = $url; sha256 = $sha256 }
@@ -122,9 +106,8 @@ if ($Universal) {
         if (-not (Test-Path -LiteralPath $universalSrc)) { throw "Missing universal APK: $universalSrc" }
         $universalName = "DMusic_${version}_universal.apk"
         $universalDest = Join-Path $output $universalName
+        Assert-ApkAbis $universalSrc $expectedTargetAbis -Exact
         Copy-Item -LiteralPath $universalSrc -Destination $universalDest -Force
-        $expectedUniversalAbis = @($Targets | ForEach-Object { $targetMeta[$_].abi })
-        Assert-ApkAbis $universalDest $expectedUniversalAbis
         $primarySha256 = (Get-FileHash -LiteralPath $universalDest -Algorithm SHA256).Hash.ToLowerInvariant()
         $primaryUrl = "${baseUrl}/${universalName}"
     } elseif ($artifacts.Contains('arm64-v8a')) {

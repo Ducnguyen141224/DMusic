@@ -1,5 +1,19 @@
 import type { NativeVideoSurface } from "./backend";
 
+/** A tap may use only information already delivered before the tap. Never
+ * adopt an epoch from the future of that intent, even if the first IPC reply
+ * was held across an expiration. Replies can arrive out of order. */
+export function createSleepIntentFence() {
+  let epoch = 0;
+  return {
+    capture: () => epoch,
+    observe: (value?: number) => {
+      if (value !== undefined && Number.isSafeInteger(value) && value > epoch) epoch = value;
+    },
+  };
+}
+export const androidSleepFence = createSleepIntentFence();
+
 /** Music and video replace the same Media3 player. Finish sent writes in order. */
 export function createNativePlaybackQueue() {
   let tail = Promise.resolve();

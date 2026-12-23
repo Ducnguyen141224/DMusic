@@ -112,9 +112,9 @@ function readChartsShelf(refresh: boolean): Promise<ChartShelfData> {
   });
 }
 
-function readHomeRec(refresh: boolean): Promise<HomeRecommendations> {
+function readHomeRec(refresh: boolean, revision: number): Promise<HomeRecommendations> {
   const hour = new Date().getHours();
-  const key = JSON.stringify(["home_rec", hour, refresh]);
+  const key = JSON.stringify(["home_rec", hour, refresh, revision]);
   return coalesce(key, () => backend.homeRecommendations(hour, refresh));
 }
 
@@ -397,7 +397,7 @@ export function DiscoverView({
     if (!canLoad) return;
     const request = ++recEpoch.current;
     try {
-      const rec = await readHomeRec(refresh);
+      const rec = await readHomeRec(refresh, homeRecResetKey);
       if (request === recEpoch.current) {
         setLocalHomeRec(rec);
         onHomeRec?.(rec);
@@ -405,7 +405,7 @@ export function DiscoverView({
     } catch {
       // Charts and local history still power dynamic mixes offline.
     }
-  }, [canLoad, onHomeRec]);
+  }, [canLoad, onHomeRec, homeRecResetKey]);
 
   useEffect(() => {
     if (lastResetKeyRef.current !== homeRecResetKey) {

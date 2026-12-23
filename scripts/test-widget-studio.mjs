@@ -1,8 +1,10 @@
 import { chromium, expect } from "@playwright/test";
 import assert from "node:assert/strict";
+import {mkdir} from "node:fs/promises";
 
 // Exercise real local playback and Web Audio through the dev UI; no release build.
-const browser = await chromium.launch({ headless: true, channel: "chrome" });
+const browser = await chromium.launch({ headless: true, ...(process.env.DMUSIC_CHROMIUM_PATH
+  ? { executablePath: process.env.DMUSIC_CHROMIUM_PATH } : { channel: process.env.DMUSIC_BROWSER || "chrome" }) });
 try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   const errors = [];
@@ -17,7 +19,7 @@ try {
       return node;
     };
   });
-  await page.goto("http://127.0.0.1:1420");
+  await page.goto(process.env.DMUSIC_BASE_URL || "http://127.0.0.1:1420");
   const settings = page.getByRole("button", { name: "Mở cài đặt", exact: true });
   await expect(settings.locator("svg.lucide-settings")).toHaveCount(1);
   await expect(settings).toHaveText("");
@@ -41,51 +43,52 @@ try {
   await expect.poll(() => page.locator("audio").evaluate(a => !a.paused && a.currentTime > 0)).toBe(true);
   await page.locator(".main-nav").getByRole("button", { name: /Widget/ }).click();
   const studio = page.locator(".widget-studio");
-  await expect(studio.locator(".studio-queue-row")).toHaveCount(3);
+  await expect(studio.locator(".dw-queue-row")).toHaveCount(3);
   await expect(studio).not.toContainText("minh họa");
   await expect(studio).not.toContainText("Hi-Res");
-  await expect(studio.locator(".optical-tuner")).toHaveCount(0);
+  await expect(studio.getByRole("region", { name: "Tinh chỉnh Widget và Quang học" })).toBeVisible();
 
   // Play an upcoming track and retain the entire existing queue.
-  await studio.getByRole("button", { name: "Phát Studio B từ hàng đợi Studio", exact: true }).click();
-  await expect(studio.locator(".studio-now-copy h3")).toHaveText("Studio B");
+  await studio.locator(".dw-queue-pick").filter({ hasText: "Studio B" }).click();
+  await expect(studio.locator(".dw-surface-player .dw-title-line strong")).toHaveText("Studio B");
   await page.getByRole("radio", { name: "Hàng đợi", exact: true }).click();
   await expect(page.locator(".queue-item")).toHaveCount(4);
   await expect.poll(() => page.locator("audio").evaluate(a => !a.paused && a.currentTime > 0)).toBe(true);
 
   // Both removals happen before React can render between clicks.
-  await studio.locator('.studio-queue-row button[aria-label^="Xóa"]').evaluateAll(buttons => buttons.forEach(b => b.click()));
-  await expect(studio.locator(".studio-queue-row")).toHaveCount(0);
+  await studio.locator('.dw-queue-row button[aria-label^="Xóa"]').evaluateAll(buttons => buttons.forEach(b => b.click()));
+  await expect(studio.locator(".dw-queue-row")).toHaveCount(0);
   await expect(page.locator(".queue-item")).toHaveCount(2);
-  await expect(studio.locator(".studio-queue-empty")).toBeVisible();
-  await expect(studio.locator(".studio-now-copy h3")).toHaveText("Studio B");
+  await expect(studio.locator(".dw-queue-list .dw-empty-note")).toBeVisible();
+  await expect(studio.locator(".dw-surface-player .dw-title-line strong")).toHaveText("Studio B");
   await expect.poll(() => page.locator("audio").evaluate(a => !a.paused)).toBe(true);
 
-  const sound = studio.locator(".studio-sound-card");
+  const sound = studio.locator(".dw-sound-shell");
   await sound.getByRole("button", { name: "Bass sâu", exact: true }).click();
   await expect.poll(() => page.evaluate(() => window.__widgetEqNodes.map(n => n.gain.value))).toEqual([7, -1, 2]);
   await page.clock.install();
   await sound.getByRole("button", { name: "15p", exact: true }).click();
-  await expect(sound.locator(".sleep-pill")).toBeVisible();
+  await expect(sound.locator(".dw-sleep-pill")).toBeVisible();
   await sound.getByRole("button", { name: "Tắt", exact: true }).click();
-  await expect(sound.locator(".sleep-pill")).toHaveCount(0);
+  await expect(sound.locator(".dw-sleep-pill")).toHaveCount(0);
   await sound.getByRole("button", { name: "15p", exact: true }).click();
   await page.clock.fastForward(3 * 60 * 1000);
   await sound.getByRole("button", { name: "15p", exact: true }).click();
-  await expect(sound.locator(".sleep-pill")).toContainText("15:00");
+  await expect(sound.locator(".dw-sleep-pill")).toContainText("15:00");
   await page.clock.fastForward(14 * 60 * 1000 + 59000);
   await expect.poll(() => page.locator("audio").evaluate(a => !a.paused)).toBe(true);
   await page.clock.fastForward(2000);
   await expect.poll(() => page.locator("audio").evaluate(a => a.paused)).toBe(true);
-  await expect(sound.locator(".sleep-pill")).toHaveCount(0);
+  await expect(sound.locator(".dw-sleep-pill")).toHaveCount(0);
 
   await page.getByRole("button", { name: "Đóng bảng đang phát", exact: true }).click();
   const dismiss = page.getByRole("button", { name: "Đóng thông báo", exact: true });
   if (await dismiss.isVisible()) await dismiss.click();
+  await mkdir("test-results", { recursive: true });
   for (const width of [1440, 393, 320]) {
     await page.setViewportSize({ width, height: 960 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `Overflow at ${width}`);
-    await studio.locator(".studio-sound-card").scrollIntoViewIfNeeded();
+    await studio.locator(".dw-sound-shell").scrollIntoViewIfNeeded();
     await expect(sound).toBeInViewport();
     await sound.getByRole("button", { name: "Vocal rõ", exact: true }).click();
     await expect.poll(() => page.evaluate(() => window.__widgetEqNodes.map(n => n.gain.value))).toEqual([-2, 5, 3]);

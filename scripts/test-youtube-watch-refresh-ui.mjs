@@ -72,7 +72,7 @@ try {
     await expect.poll(() => page.evaluate(() => window.watchRequestsTest.flags())).toEqual([false]);
 
     // Pull-to-refresh is available while the Watch view is minimized.
-    await page.getByRole("button", { name: /Quay lại \/ Thu nhỏ/ }).click();
+    await page.locator(".yt-watch-topbar").getByRole("button", { name: "Quay lại", exact: true }).click();
     const mini = page.locator(".yt-player-portal-host.is-minimized");
     await expect(mini).toBeVisible();
     await expect.poll(() => page.evaluate(() => {

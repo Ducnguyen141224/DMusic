@@ -1,4 +1,6 @@
+import { backupSizeNotice } from "./backupLimits";
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
+import { androidSleepFence } from "./androidPlaybackLifecycle";
 import { art, type EqPresetId, type Track, type WidgetKind, type WidgetPackId } from "./data";
 
 export const native = isTauri();
@@ -52,6 +54,7 @@ export type NativePlayerState = {
   videoWidth?: number;
   videoHeight?: number;
   sleepRemaining: number;
+  sleepEpoch?: number;
   eqPreset?: EqPresetId;
   cycleEnded?: boolean;
   repeatMode?: string;
@@ -531,10 +534,16 @@ export const backend = {
   setVideoFullscreen: (enabled: boolean) => invoke<void>("set_video_fullscreen", { enabled }),
   setVideoSurface: (surface: NativeVideoSurface) => invoke<void>("set_video_surface", { surface }),
   openYouTube: (id: string, title: string, artist: string) => invoke<void>("open_youtube_player", { id, title, artist }),
-  player: (action: string, payload?: object) => invoke<NativePlayerState>("native_player", { action, payload }),
+  player: (action: string, payload?: object) => invoke<NativePlayerState>("native_player", {
+    action,
+    payload: action === "video_control" && payload && "command" in payload &&
+      (payload.command === "play" || payload.command === "live_edge")
+      ? { ...payload, sleepEpoch: androidSleepFence.capture() } : payload,
+  }).then(state => { androidSleepFence.observe(state?.sleepEpoch); return state; }),
   startPlayer: (tracks: Track[], id: string, update = false) => invoke<void>("start_native_playback", { tracks, id, update }),
-  startVideo: (track: Track, playback: VideoPlayback, live: boolean, show = true) =>
-    invoke<void>("start_native_video", { track, url: playback.url, kind: playback.kind, live, show }),
+  startVideo: (track: Track, playback: VideoPlayback, live: boolean, show: boolean, sleepEpoch: number) =>
+    invoke<{ started: boolean; sleepEpoch: number }>("start_native_video", { track, url: playback.url, kind: playback.kind, live, show, sleepEpoch })
+      .then(reply => { androidSleepFence.observe(reply.sleepEpoch); return reply.started; }),
   saveBackup: () => invoke<boolean>("save_library_backup"),
   ytSubscriptionsFeed: (refresh = false, includeShorts = false) =>
     invoke<YtFeedResult>("youtube_subscriptions_feed", { refresh, includeShorts }),
@@ -578,6 +587,7 @@ const messages: Record<string, string> = {
   auth_denied: "Chưa được cấp quyền Google. Hãy chọn tài khoản và cho phép đọc kênh đăng ký.",
   o_auth_not_configured: "Chưa có cấu hình Google cho bản ứng dụng này.",
   oauth_not_configured: "Chưa có cấu hình Google cho bản ứng dụng này.",
+  backup_too_large: backupSizeNotice,
   invalid_input: "Dữ liệu không hợp lệ hoặc vượt giới hạn cho phép.",
   storage: "Không đọc hoặc lưu được dữ liệu DMusic.",
   not_found: "Mục này không còn khả dụng. Hãy tải lại kết quả.",

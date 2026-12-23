@@ -29,6 +29,9 @@ export function Artwork({
       probe.referrerPolicy = "no-referrer";
       probe.onload = () => {
         if (!cancelled) {
+          // A successful probe can still be followed by a failed displayed image.
+          // Count the attempt in both cases so an intermittent host cannot loop forever.
+          setRetryTick((prev) => prev + 1);
           setUnavailable((prev) => (prev === src ? undefined : prev));
         }
       };

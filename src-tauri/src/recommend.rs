@@ -543,12 +543,16 @@ pub async fn home_recommendations(
     refresh: bool,
 ) -> Result<HomeRecommendations> {
     let hour = local_hour.min(23);
-    let cache_key = format!("home_rec:v2:{hour}");
+    let revision = store.history_revision()?;
+    // v2 may contain a stale snapshot written by an earlier app after clearing history.
+    let cache_key = format!("home_rec:v3:{revision}:{hour}");
     if !refresh {
         if let Ok(Some((json, true))) = store.cache_get(&cache_key) {
             if let Ok(mut cached) = serde_json::from_str::<HomeRecommendations>(&json) {
-                cached.source = CacheSource::Cache;
-                return Ok(cached);
+                if store.history_revision()? == revision {
+                    cached.source = CacheSource::Cache;
+                    return Ok(cached);
+                }
             }
         }
     }
@@ -757,7 +761,7 @@ pub async fn home_recommendations(
         }
     }
 
-    let result = HomeRecommendations {
+    let mut result = HomeRecommendations {
         greeting: greeting.into(),
         subtitle: subtitle.into(),
         shortcuts,
@@ -770,10 +774,20 @@ pub async fn home_recommendations(
     to_save.extend(result.shortcuts.iter().cloned());
     to_save.extend(result.discover.iter().cloned());
     to_save.extend(result.new_releases.iter().cloned());
-    if let Ok(json) = serde_json::to_string(&result) {
-        let _ = store.cache_put(&cache_key, &json, &to_save);
+    // A clear may have completed during any await above. Validate inside the
+    // same write transaction as the cache insert, never with a check-then-write.
+    let stored = serde_json::to_string(&result).ok().and_then(|json| {
+        store.cache_home_if_current(revision, &cache_key, &json, &to_save).ok()
+    });
+    let current = match stored {
+        Some(current) => current,
+        None => store.history_revision()? == revision, // caching remains best effort
+    };
+    if !current {
+        result.shortcuts.clear();
+        result.discover.clear();
+        result.new_releases.clear();
     }
-
     Ok(result)
 }
 
