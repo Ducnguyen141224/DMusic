@@ -72,28 +72,31 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
     fun setVideoSurface(invoke: Invoke) {
         val args = invoke.getArgs()
         val main = MainActivity.instance ?: (activity as? MainActivity)
-        if (main != null) {
-            main.setInlineVideoSurface(
-                MainActivity.InlineSurfaceSpec(
-                    visible = args.optBoolean("visible", false),
-                    id = args.optString("id", ""),
-                    x = args.optDouble("x", 0.0).toFloat(),
-                    y = args.optDouble("y", 0.0).toFloat(),
-                    width = args.optDouble("width", 0.0).toFloat(),
-                    height = args.optDouble("height", 0.0).toFloat(),
-                    stageX = args.optDouble("stageX", 0.0).toFloat(),
-                    stageY = args.optDouble("stageY", 0.0).toFloat(),
-                    stageWidth = args.optDouble("stageWidth", 0.0).toFloat(),
-                    stageHeight = args.optDouble("stageHeight", 0.0).toFloat(),
-                    viewportWidth = args.optDouble("viewportWidth", 0.0).toFloat(),
-                    viewportHeight = args.optDouble("viewportHeight", 0.0).toFloat(),
-                    cornerRadius = args.optDouble("cornerRadius", 0.0).toFloat(),
-                    zoomScale = args.optDouble("zoomScale", 1.0).toFloat(),
-                    fillZoom = args.optBoolean("fillZoom", false)
-                )
-            )
+        if (main == null) {
+            invoke.resolve()
+            return
         }
-        invoke.resolve()
+        val spec = MainActivity.InlineSurfaceSpec(
+            visible = args.optBoolean("visible", false),
+            id = args.optString("id", ""),
+            x = args.optDouble("x", 0.0).toFloat(),
+            y = args.optDouble("y", 0.0).toFloat(),
+            width = args.optDouble("width", 0.0).toFloat(),
+            height = args.optDouble("height", 0.0).toFloat(),
+            stageX = args.optDouble("stageX", 0.0).toFloat(),
+            stageY = args.optDouble("stageY", 0.0).toFloat(),
+            stageWidth = args.optDouble("stageWidth", 0.0).toFloat(),
+            stageHeight = args.optDouble("stageHeight", 0.0).toFloat(),
+            viewportWidth = args.optDouble("viewportWidth", 0.0).toFloat(),
+            viewportHeight = args.optDouble("viewportHeight", 0.0).toFloat(),
+            cornerRadius = args.optDouble("cornerRadius", 0.0).toFloat(),
+            zoomScale = args.optDouble("zoomScale", 1.0).toFloat(),
+            fillZoom = args.optBoolean("fillZoom", false)
+        )
+        main.runOnUiThread {
+            main.setInlineVideoSurface(spec)
+            invoke.resolve()
+        }
     }
     @Command
     fun pinWidget(invoke: Invoke) {
@@ -225,8 +228,9 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
             PlaybackService.lastError = ""
             PlaybackService.instance?.clearHistoryAndResetCycle(id)
             PlaybackService.instance?.applyRepeatMode("off")
+            val main = MainActivity.instance ?: (activity as? MainActivity)
             targetPlayer.trackSelectionParameters = targetPlayer.trackSelectionParameters.buildUpon()
-                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, main?.inlineVideoForeground == false)
                 .build()
             targetPlayer.setPlaybackSpeed(1.0f)
             targetPlayer.volume = 1.0f
@@ -235,7 +239,7 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
             targetPlayer.prepare()
             targetPlayer.play()
             DMusicWidget.updateAll(activity, targetPlayer)
-            (MainActivity.instance ?: (activity as? MainActivity))?.onInlineVideoStarted(id)
+            main?.onInlineVideoStarted(id)
             invoke.resolve()
         }
     }

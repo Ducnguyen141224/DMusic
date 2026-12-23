@@ -89,6 +89,7 @@ import { AudioSpectrum } from "./components/AudioSpectrum";
 import { Artwork } from "./components/Artwork";
 import { playbackTimeStore, youtubeTimeStore, usePlaybackTime } from "./playbackTime";
 import type { YouTubePlaybackControls, YouTubePlaybackState } from "./youtubePlayback";
+import { enqueueNativePlaybackWrite } from "./androidPlaybackLifecycle";
 import {
   configureLimiterNode,
   getMusicRoutingMode,
@@ -633,7 +634,6 @@ export default function App() {
   const liveQueue = useRef<QueueEntry[]>(queue);
   liveQueue.current = queue;
   const nativeError = useRef("");
-  const nativeWrites = useRef(Promise.resolve());
   const recordedTrack = useRef<string | null>(null);
   const recorded30sTrack = useRef<string | null>(null);
   const radioFetchingFor = useRef<string | null>(null);
@@ -1067,10 +1067,12 @@ export default function App() {
       const retained = next.playQueue.some((t) => t.id === activeId)
         ? next.playQueue
         : [current, ...next.playQueue];
-      nativeWrites.current = nativeWrites.current
-        .catch(() => {})
-        .then(() => backend.startPlayer(retained, activeId, true))
-        .catch((e) => showNotice(backendMessage(e)));
+      const request = pendingPlayback.current;
+      void enqueueNativePlaybackWrite(async () => {
+        if (request !== pendingPlayback.current || nativeReady.current !== activeId ||
+            playbackSourceRef.current !== "music") return;
+        await backend.startPlayer(retained, activeId, true);
+      }).catch((e) => showNotice(backendMessage(e)));
     }
   }
 
@@ -1123,16 +1125,18 @@ export default function App() {
     }
   }, []);
 
-  const pauseAudio = useCallback(() => {
+  const pauseAudio = useCallback((pauseNative = true) => {
     cancelCrossfade();
     audio.current?.pause();
     standbyAudio.current?.pause();
-    if (android) void backend.player("pause").catch(() => {});
+    if (android && pauseNative) void backend.player("pause").catch(() => {});
   }, []);
   const activateYouTube = useCallback(() => {
     pendingPlayback.current++;
     nativeStarting.current = false;
-    pauseAudio();
+    // Video's serialized start replaces music on Android. A separate, unscoped
+    // native pause can arrive afterward and pause the newly started video.
+    pauseAudio(false);
     setPlaying(false);
     playbackSourceRef.current = "youtube";
     setPlaybackSource("youtube");
@@ -1646,13 +1650,11 @@ export default function App() {
         if (nextQ === cur) return;
         commitQueueState(nextQ, false);
         if (android && nativeReady.current && requestGeneration === pendingPlayback.current && nativeReady.current === seed.id) {
-          nativeWrites.current = nativeWrites.current
-            .catch(() => {})
-            .then(() => {
-              if (requestGeneration !== pendingPlayback.current || nativeReady.current !== seed.id) return;
-              return backend.startPlayer(nextQ.playQueue, seed.id, true);
-            })
-            .catch(() => {});
+          void enqueueNativePlaybackWrite(async () => {
+            if (requestGeneration !== pendingPlayback.current || nativeReady.current !== seed.id ||
+                playbackSourceRef.current !== "music") return;
+            await backend.startPlayer(nextQ.playQueue, seed.id, true);
+          }).catch(() => {});
         }
       })
       .catch(() => {})
@@ -2279,7 +2281,7 @@ export default function App() {
       const playlist = shouldStartRadio ? [track] : nextQueueState.playQueue;
       nativeReady.current = "";
       nativeStarting.current = true;
-      nativeWrites.current = nativeWrites.current.catch(() => {}).then(async () => {
+      void enqueueNativePlaybackWrite(async () => {
         if (request !== pendingPlayback.current) return;
         try {
           await backend.startPlayer(playlist, track.id);
@@ -2292,7 +2294,9 @@ export default function App() {
             repeatMode: nextQueueState.repeatMode,
             autoRadio: nextQueueState.autoRadio,
           });
+          if (request !== pendingPlayback.current) return;
           await backend.player("volume", { volume });
+          if (request !== pendingPlayback.current) return;
           await backend.player("equalizer", eqBands);
         } catch (e) { if (request === pendingPlayback.current) showNotice(backendMessage(e)); }
         finally { if (request === pendingPlayback.current) nativeStarting.current = false; }

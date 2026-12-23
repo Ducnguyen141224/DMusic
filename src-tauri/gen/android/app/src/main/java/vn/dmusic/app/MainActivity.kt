@@ -61,6 +61,8 @@ class MainActivity : TauriActivity() {
     private set
   private var inlineCornerRadiusPx: Float = 0f
   private var inlineActiveId: String = ""
+  var inlineVideoForeground: Boolean = false
+    private set
 
   companion object {
     @Volatile var instance: MainActivity? = null
@@ -255,6 +257,7 @@ class MainActivity : TauriActivity() {
 
   override fun onStart() {
     super.onStart()
+    inlineVideoForeground = true
     val player = PlaybackService.instance?.currentPlayer()
     if (inlineSurfaceActive && player != null && player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true) {
       if (inlineActiveId.isEmpty() || player.currentMediaItem?.mediaId == inlineActiveId) {
@@ -269,6 +272,8 @@ class MainActivity : TauriActivity() {
 
   override fun onStop() {
     super.onStop()
+    inlineVideoForeground = false
+    inlineVideoSlot?.visibility = View.GONE
     inlinePlayerView?.player = null
     val player = PlaybackService.instance?.currentPlayer()
     if (player != null && player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true) {
@@ -323,18 +328,17 @@ class MainActivity : TauriActivity() {
   fun setInlineVideoSurface(spec: InlineSurfaceSpec) {
     runOnUiThread {
       if (isFinishing || isDestroyed) return@runOnUiThread
+      if (!spec.visible) {
+        inlineSurfaceActive = false
+        inlineActiveId = ""
+        inlineVideoSlot?.visibility = View.GONE
+        inlinePlayerView?.player = null
+        return@runOnUiThread
+      }
       val host = ensureInlineVideoHost() ?: return@runOnUiThread
       val (slot, pv) = host
       val content = findViewById<ViewGroup>(android.R.id.content) ?: return@runOnUiThread
       val web = findWebView(content) ?: return@runOnUiThread
-
-      if (!spec.visible) {
-        inlineSurfaceActive = false
-        inlineActiveId = ""
-        slot.visibility = View.GONE
-        pv.player = null
-        return@runOnUiThread
-      }
 
       val density = resources.displayMetrics.density.coerceAtLeast(1f)
       val scaleX = if (spec.viewportWidth > 1f && web.width > 0) web.width / spec.viewportWidth else density
@@ -407,6 +411,8 @@ class MainActivity : TauriActivity() {
         pv.scaleY = zoom
       }
 
+      if (!inlineVideoForeground) return@runOnUiThread
+
       val player = PlaybackService.instance?.currentPlayer()
       val matchesVideo = player != null &&
         player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true &&
@@ -429,7 +435,7 @@ class MainActivity : TauriActivity() {
       if (isFinishing || isDestroyed) return@runOnUiThread
       val player = PlaybackService.instance?.currentPlayer() ?: return@runOnUiThread
       if (player.mediaMetadata.extras?.getBoolean("youtubeVideo") != true) return@runOnUiThread
-      if (!inlineSurfaceActive) return@runOnUiThread
+      if (!inlineVideoForeground || !inlineSurfaceActive) return@runOnUiThread
       if (inlineActiveId.isNotEmpty() && mediaId != inlineActiveId) return@runOnUiThread
       val (slot, pv) = ensureInlineVideoHost() ?: return@runOnUiThread
       player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
