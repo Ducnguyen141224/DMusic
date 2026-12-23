@@ -9,7 +9,10 @@ const built = await build({
   define: { "process.env.NODE_ENV": JSON.stringify("production") },
   plugins: [{
     name: "artwork-test-harness",
-    resolveId(id) { if (id === virtual || id.endsWith("/" + virtual)) return "\0" + virtual; },
+    resolveId(id) {
+      const normalized = id.replace(/\\/g, "/");
+      if (normalized === virtual || normalized.endsWith("/" + virtual)) return "\0" + virtual;
+    },
     load(id) {
       if (id !== "\0" + virtual) return;
       return `

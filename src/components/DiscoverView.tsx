@@ -384,6 +384,7 @@ export function DiscoverView({
   const detailEpoch = useRef(0);
   const saveEpoch = useRef(0);
   const recEpoch = useRef(0);
+  const resetRefreshPending = useRef(false);
   const detailHeading = useRef<HTMLHeadingElement>(null);
   const returnFocus = useRef<string | null>(null);
   const browse = useRef<HTMLDivElement>(null);
@@ -404,6 +405,8 @@ export function DiscoverView({
       }
     } catch {
       // Charts and local history still power dynamic mixes offline.
+    } finally {
+      if (request === recEpoch.current) resetRefreshPending.current = false;
     }
   }, [canLoad, onHomeRec, homeRecResetKey]);
 
@@ -411,11 +414,16 @@ export function DiscoverView({
     if (lastResetKeyRef.current !== homeRecResetKey) {
       lastResetKeyRef.current = homeRecResetKey;
       recEpoch.current++;
+      resetRefreshPending.current = canLoad;
       setLocalHomeRec(null);
       if (canLoad) void loadHomeRec(true);
       return;
     }
-    if (canLoad && !homeRec && !localHomeRec) {
+    if (!canLoad) {
+      resetRefreshPending.current = false;
+      return;
+    }
+    if (!homeRec && !localHomeRec && !resetRefreshPending.current) {
       void loadHomeRec(false);
     }
   }, [canLoad, homeRec, localHomeRec, loadHomeRec, homeRecResetKey]);

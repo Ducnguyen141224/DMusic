@@ -55,7 +55,7 @@ try {
       if (pendingKind === "refresh") {
         await page.locator(".hero-actions").getByRole("button", { name: "Làm mới đề xuất", exact: true }).click();
       }
-      await expect.poll(() => page.evaluate(() => window.historyRace.pending.length)).toBeGreaterThan(0);
+      await page.waitForFunction(() => window.historyRace.pending.length > 0, null, { polling: 100, timeout: 20000 });
       await page.getByRole("button", { name: "Xem tất cả playlist", exact: true }).click();
       await page.getByRole("button", { name: "Lịch sử nghe", exact: true }).click();
       const clear = page.getByRole("button", { name: "Xóa lịch sử", exact: true });

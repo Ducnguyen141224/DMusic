@@ -72,6 +72,7 @@ impl Backup {
             || self.library.playlists.len() > 500
             || self.library.favorites.len() > 10_000
             || self.library.tracks.len() > 10_000
+            || self.subscriptions.len() > 2000
         {
             return Err(AppError::InvalidInput);
         }
@@ -94,8 +95,11 @@ impl Backup {
             validate_name(&playlist.name)?;
         }
         for sub in &self.subscriptions {
+            let handle = sub.handle.trim();
             if !valid_channel_id(&sub.channel_id)
                 || (!sub.avatar.is_empty() && (sub.avatar.len() > 2048 || !safe_artwork(&sub.avatar)))
+                || handle.chars().count() > 80
+                || handle.chars().any(char::is_control)
             {
                 return Err(AppError::InvalidInput);
             }
@@ -526,7 +530,7 @@ impl Store {
             }
             let mut owned = Vec::new();
             for sub in subs {
-                if !valid_channel_id(&sub.channel_id) || (!sub.avatar.is_empty() && !safe_artwork(&sub.avatar)) { return Err(AppError::InvalidInput); }
+                if !valid_channel_id(&sub.channel_id) || (!sub.avatar.is_empty() && (sub.avatar.len() > 2048 || !safe_artwork(&sub.avatar))) { return Err(AppError::InvalidInput); }
                 let name = validate_name(&sub.name)?;
                 let existed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM subscriptions WHERE channel_id=?1)", [&sub.channel_id], |r| r.get(0))?;
                 if !existed || previous.contains(&sub.channel_id) { owned.push(sub.channel_id.clone()); }
@@ -845,7 +849,7 @@ impl Store {
         let tx = db.transaction()?;
         tx.execute("DELETE FROM history", [])?;
         tx.execute("DELETE FROM play_events", [])?;
-        tx.execute("DELETE FROM search_cache WHERE key LIKE 'home_rec:%'", [])?;
+        tx.execute("DELETE FROM search_cache WHERE key GLOB 'home_rec:*'", [])?;
         // Commit the invalidation and the deletes together, or neither on failure.
         tx.execute(
             "INSERT INTO settings(key,value_json) VALUES('history_revision','1') ON CONFLICT(key) DO UPDATE SET value_json=CAST(value_json AS INTEGER)+1",
@@ -909,9 +913,10 @@ impl Store {
         }
         for sub in &backup.subscriptions {
             let name = sub.name.trim();
+            let handle = sub.handle.trim();
             tx.execute(
                 "INSERT OR IGNORE INTO subscriptions(channel_id, name, avatar, handle) VALUES(?1, ?2, ?3, ?4)",
-                params![sub.channel_id, name, sub.avatar, sub.handle],
+                params![sub.channel_id, name, sub.avatar, handle],
             )?;
         }
         let library = snapshot(&tx)?;

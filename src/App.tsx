@@ -2144,6 +2144,7 @@ export default function App() {
 
     const oldEl = getActiveAudio();
     const request = ++pendingPlayback.current;
+    const intent = desktopPlayIntent.current;
     activeDeckRef.current = pre.deck;
     preloadedNextRef.current = null;
     preloadingForIdRef.current = null;
@@ -2176,7 +2177,7 @@ export default function App() {
     playbackTimeStore.setTime(0, dur);
     void ctx?.resume().catch(() => {});
     void targetEl.play().catch(() => {
-      if (request === pendingPlayback.current) {
+      if (request === pendingPlayback.current && intent === desktopPlayIntent.current) {
         setPlaying(false);
         showNotice("Chưa phát được bài tiếp theo. Hãy bấm Phát để thử lại.");
       }

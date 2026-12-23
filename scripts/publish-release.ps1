@@ -56,9 +56,6 @@ function Register-ApkEntry([string]$FileName, [string]$Sha256, [string[]]$Requir
 if (-not $androidManifest.url) {
     throw "Android manifest is missing top-level 'url' required by legacy updaters."
 }
-if (-not $androidManifest.url.StartsWith($expectedUrlPrefix)) {
-    throw "Android manifest URL does not match release tag ${tag}: $($androidManifest.url)"
-}
 $primaryPath = ([Uri]$androidManifest.url).AbsolutePath
 $isUniversalPrimary = $primaryPath.EndsWith('_universal.apk')
 if (-not $AllowSingleAbiPrimary -and -not $isUniversalPrimary) {
@@ -69,6 +66,9 @@ if ($primaryHash -notmatch '^[0-9a-f]{64}$') {
     throw "Invalid primary SHA-256 in Android manifest: '$($androidManifest.sha256)'."
 }
 $primaryFileName = [System.IO.Path]::GetFileName($primaryPath)
+if ($androidManifest.url -cne "${expectedUrlPrefix}${primaryFileName}") {
+    throw "Android manifest URL does not match release tag ${tag}: $($androidManifest.url)"
+}
 if ($isUniversalPrimary) {
     if ($primaryFileName -cne "DMusic_${version}_universal.apk") { throw "Unexpected universal APK name '$primaryFileName'." }
     Register-ApkEntry $primaryFileName $primaryHash @('arm64-v8a', 'x86_64')
@@ -87,7 +87,7 @@ if ($androidManifest.PSObject.Properties['artifacts'] -and $androidManifest.arti
             throw "Duplicate artifact ABI entry '$abi' in Android manifest."
         }
         $seenArtifactAbis[$abi] = $true
-        if (-not $prop.Value.url -or -not $prop.Value.url.StartsWith($expectedUrlPrefix)) {
+        if (-not $prop.Value.url) {
             throw "Android artifact URL for '$abi' does not match release tag ${tag}: $($prop.Value.url)"
         }
         $artifactHash = ([string]$prop.Value.sha256).ToLowerInvariant()
@@ -97,6 +97,9 @@ if ($androidManifest.PSObject.Properties['artifacts'] -and $androidManifest.arti
         $name = [System.IO.Path]::GetFileName(([Uri]$prop.Value.url).AbsolutePath)
         if (@('arm64-v8a', 'x86_64', 'armeabi-v7a', 'x86') -cnotcontains $abi -or $name -cne "DMusic_${version}_${abi}.apk") {
             throw "Unexpected APK name or ABI for split '$abi': '$name'."
+        }
+        if ($prop.Value.url -cne "${expectedUrlPrefix}${name}") {
+            throw "Android artifact URL for '$abi' does not match release tag ${tag}: $($prop.Value.url)"
         }
         Register-ApkEntry $name $artifactHash @($abi) -ExactAbi
     }
@@ -136,6 +139,8 @@ if ($ValidateOnly) {
 
 # Create only. Never edit release notes, replace old updater manifests, or
 # overwrite an existing version's binaries. A concurrent create must fail.
+Get-Command gh -ErrorAction Stop | Out-Null
+$global:LASTEXITCODE = 1
 $ErrorActionPreference = 'Continue'
 & gh release view $tag --repo $Repo *> $null
 $releaseExists = ($LASTEXITCODE -eq 0)

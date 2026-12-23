@@ -13,7 +13,7 @@ try {
     localStorage.setItem("dmusic-reduced-effects", "true");
     localStorage.setItem("dmusic-playlists", JSON.stringify([{ id: "back-test", name: "Back Test", ids: ["demo-1"] }]));
   });
-  await page.goto("http://127.0.0.1:1420");
+  await page.goto(process.env.DMUSIC_BASE_URL || "http://127.0.0.1:1420");
   const nav = page.locator(".mobile-nav");
   const back = async () => {
     assert.equal(await page.evaluate(() => window.dispatchEvent(new CustomEvent("dmusic-back", { cancelable: true }))), false);

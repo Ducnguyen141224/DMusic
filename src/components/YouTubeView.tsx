@@ -480,7 +480,7 @@ export const YouTubeView = memo(function YouTubeView({
         if (tv) setTvStatus(tv);
       }
     } catch (e) {
-      onNotify(backendMessage(e));
+      if (tvAccountEpochRef.current === accountEpoch) onNotify(backendMessage(e));
     }
   }, [onNotify]);
 
@@ -641,7 +641,7 @@ export const YouTubeView = memo(function YouTubeView({
     } catch (e) {
       if (tvAccountEpochRef.current === accountEpoch) onNotify(backendMessage(e));
     } finally {
-      setOauthSyncing(false);
+      if (tvAccountEpochRef.current === accountEpoch) setOauthSyncing(false);
     }
   }, [onNotify]);
 
@@ -786,7 +786,7 @@ export const YouTubeView = memo(function YouTubeView({
       appliedSubSyncRevision.current = visibleSubSyncRevision;
       void loadSubsFeed(refresh || synced);
     }
-  }, [tab, searchQuery, searchKind, tvAccountRevision, visibleSubSyncRevision, loadTrending, loadSubsFeed, loadMusicFeed, runSearch, subscriptions.map(s => s.channelId).join(",")]);
+  }, [tab, searchQuery, searchKind, tvAccountRevision, visibleSubSyncRevision, loadTrending, loadSubsFeed, loadMusicFeed, runSearch]);
 
   useEffect(() => {
     if (
@@ -859,6 +859,9 @@ export const YouTubeView = memo(function YouTubeView({
           });
       if (tvAccountEpochRef.current !== accountEpoch) return;
       setSubscriptions(next);
+      if (tab === "subscriptions" && !searchQuery) {
+        setSubscriptionSyncRevision((revision) => revision + 1);
+      }
       if (tvStatus?.connected) {
         try {
           await backend.ytTvSubscribeChannel(channel.channelId, !isSub);
@@ -981,6 +984,7 @@ export const YouTubeView = memo(function YouTubeView({
     }
     setWatching(video);
     setMinimized(false);
+    setSuggestOpen(false);
     setWatchDetail((prev) => (prev?.id === video.id ? prev : null));
     setRydVotes(null);
     voteReqRef.current++;
@@ -1580,6 +1584,7 @@ export const YouTubeView = memo(function YouTubeView({
         setSuggestOpen(false);
         if (fromWatch) {
           if (!trimmed) return;
+          closeChannel();
           setSearchQuery(trimmed);
           setMinimized(true);
           return;
@@ -1612,7 +1617,10 @@ export const YouTubeView = memo(function YouTubeView({
                 setSearchInput(s);
                 setSearchQuery(s);
                 setSuggestOpen(false);
-                if (fromWatch) setMinimized(true);
+                if (fromWatch) {
+                  closeChannel();
+                  setMinimized(true);
+                }
               }}
             >
               <Search size={13} /> <span>{s}</span>
@@ -1654,7 +1662,7 @@ export const YouTubeView = memo(function YouTubeView({
 
     pageContent = (
       <div className="yt-watch-page">
-        <div className="yt-watch-topbar">
+        <div className={`yt-watch-topbar${android ? "" : " is-desktop"}`}>
           <button
             type="button"
             className="back-link"
@@ -3566,7 +3574,7 @@ function ShakaVideoPlayer({
       try {
         // This response may belong to an epoch newer than the tap: use it only
         // to inspect the player, never to upgrade this request's intent.
-        const existing = await backend.player("state");
+        const existing = await backend.player("state").catch(() => null);
         if (stale()) return;
         if (opts?.allowReuse) {
           if (
@@ -4634,8 +4642,16 @@ function ShakaVideoPlayer({
       }
       onPauseAudioRef.current();
       if (nativeMedia) {
+        const epochAtTap = androidSleepFence.capture();
+        const targetId = `yt:${video.id}`;
+        const tapPauseSignal = pauseSignalRef.current;
         setPlaying(true);
-        void backend.player("video_control", { id: `yt:${video.id}`, command: "play" }).catch(() => {});
+        void backend.player("video_control", { id: targetId, command: "play" }).then((st) => {
+          if (st && typeof st.sleepEpoch === "number" && st.sleepEpoch > epochAtTap && !st.playing && nativeMountedRef.current && video.id === videoIdRef.current && pauseSignalRef.current === tapPauseSignal) {
+            setPlaying(false);
+            onNotifyRef.current("Hẹn giờ đã hết. Nhấn Phát để phát lại.");
+          }
+        }).catch(() => {});
       } else {
         void videoRef.current?.play().catch(() => {});
       }
@@ -5338,9 +5354,17 @@ function ShakaVideoPlayer({
                       onClick={() => {
                         livePausedRef.current = false;
                         if (nativeMedia) {
+                          const epochAtTap = androidSleepFence.capture();
+                          const tapPauseSignal = pauseSignalRef.current;
                           setPlaying(true);
                           void backend
                             .player("video_control", { id: `yt:${video.id}`, command: "live_edge" })
+                            .then((st) => {
+                              if (st && typeof st.sleepEpoch === "number" && st.sleepEpoch > epochAtTap && !st.playing && nativeMountedRef.current && video.id === videoIdRef.current && pauseSignalRef.current === tapPauseSignal) {
+                                setPlaying(false);
+                                onNotifyRef.current("Hẹn giờ đã hết. Nhấn Phát để phát lại.");
+                              }
+                            })
                             .catch(() => {});
                         } else {
                           seekTo(hlsRef.current?.liveSyncPosition ?? liveWindow.end - 12);

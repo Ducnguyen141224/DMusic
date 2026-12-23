@@ -10,7 +10,9 @@ const page = cdp
   ? browser
       .contexts()[0]
       .pages()
-      .find((p) => p.url().includes(":1420"))
+      .find((p) => {
+        try { return new URL(p.url()).host === new URL(base).host; } catch { return false; }
+      })
   : await browser.newPage();
 if (!page) throw new Error("Không tìm thấy WebView DMusic.");
 const track = "DMusic local test";

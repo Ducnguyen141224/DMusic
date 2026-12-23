@@ -1,5 +1,6 @@
 # Offline test; no SDK, signing keys, gh binary, repository, or network access required.
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression
 . (Join-Path $PSScriptRoot 'apk-abi.ps1')
 $publish = Join-Path $PSScriptRoot 'publish-release.ps1'
 $version = (Get-Content (Join-Path $PSScriptRoot '../src-tauri/tauri.conf.json') -Raw | ConvertFrom-Json).version
@@ -91,6 +92,27 @@ try {
     Write-Apk $arm @($x64Core)
     Write-Manifest $arm @{}
     Check 'wrong-architecture explicit split primary' { & $publish @common -AllowSingleAbiPrimary -ValidateOnly } 'missing lib/arm64-v8a/libdmusic_core'
+    Write-Apk $universal @($armCore, $x64Core)
+    foreach ($badUrl in @(
+        "https://github.com/$repo/releases/download/v$version/../v0.5.5/$universal",
+        "https://github.com/$repo/releases/download/v$version/evil/$universal",
+        "https://github.com/$repo/releases/download/v$version/${universal}?x=1"
+    )) {
+        $badManifest = @{ version = $version; url = $badUrl; sha256 = (Entry $universal).sha256 }
+        [IO.File]::WriteAllText($manifest, ($badManifest | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false)))
+        Check "reject crafted URL $badUrl" { & $publish @common -ValidateOnly } 'does not match release tag'
+    }
+    $zeroPath = Join-Path $testDir $universal
+    $zStream = [IO.File]::Open($zeroPath, [IO.FileMode]::Create)
+    try {
+        $zip = New-Object IO.Compression.ZipArchive($zStream, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            $e1 = $zip.CreateEntry($armCore); $s1 = $e1.Open(); try { $s1.WriteByte(1) } finally { $s1.Dispose() }
+            $e2 = $zip.CreateEntry($x64Core); $s2 = $e2.Open(); $s2.Dispose()
+        } finally { $zip.Dispose() }
+    } finally { $zStream.Dispose() }
+    Write-Manifest $universal @{}
+    Check 'zero-byte core rejected' { & $publish @common -ValidateOnly } 'empty or duplicate'
     Write-Output "$script:passed offline packaging checks passed."
 } finally {
     Pop-Location

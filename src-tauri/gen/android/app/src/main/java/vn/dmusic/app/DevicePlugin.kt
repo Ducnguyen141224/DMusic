@@ -162,7 +162,7 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                 .setDataAndType(uri, "application/vnd.android.package-archive")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             activity.startActivity(intent)
-            invoke.resolve(JSObject().put("started", true).put("sleepEpoch", PlaybackService.sleepEpoch))
+            invoke.resolve(JSObject().put("started", true))
         } catch (_: Exception) {
             invoke.reject("media_unavailable")
         }
