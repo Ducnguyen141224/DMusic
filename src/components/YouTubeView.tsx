@@ -5,6 +5,7 @@ import {
   resolveWatchIsLive,
 } from "../youtubeSubscriptionVideos";
 import { AndroidYouTubePlayer } from "./AndroidYouTubePlayer";
+import { createYouTubeWatchRequests } from "../youtubeWatchRequests";
 import { useBackHandler } from "../backNavigation";
 import { youtubeTimeStore } from "../playbackTime";
 import type { YouTubePlaybackControls, YouTubePlaybackState } from "../youtubePlayback";
@@ -367,7 +368,8 @@ export const YouTubeView = memo(function YouTubeView({
 
   const feedReqRef = useRef(0);
   const liveEvidenceRequest = useRef(0);
-  const watchReqRef = useRef(0);
+  const [watchRequests] = useState(createYouTubeWatchRequests);
+  useEffect(() => () => watchRequests.close(), [watchRequests]);
   const channelReqRef = useRef(0);
   const watchHistoryRef = useRef<YtVideo[]>([]);
   const [hasPrevVideo, setHasPrevVideo] = useState(false);
@@ -719,7 +721,7 @@ export const YouTubeView = memo(function YouTubeView({
     setMinimized(false);
     setWatchDetail((prev) => (prev?.id === video.id ? prev : null));
     setDescExpanded(false);
-    const req = ++watchReqRef.current;
+    const req = watchRequests.open(video.id);
     if (!native) {
       setWatchDetail({
         id: video.id,
@@ -743,7 +745,7 @@ export const YouTubeView = memo(function YouTubeView({
     void backend
       .ytWatch(video.id, false)
       .then((detail) => {
-        if (watchReqRef.current === req) setWatchDetail(detail);
+        if (watchRequests.accept(req, detail)) setWatchDetail(detail);
       })
       .catch(() => {});
   }
@@ -759,12 +761,13 @@ export const YouTubeView = memo(function YouTubeView({
   const refreshActiveView = useCallback(async () => {
     if (watching) {
       if (!native) return;
-      const req = ++watchReqRef.current;
+      const req = watchRequests.refresh(watching.id);
+      if (!req) return;
       try {
         const detail = await backend.ytWatch(watching.id, true);
-        if (watchReqRef.current === req) setWatchDetail(detail);
+        if (watchRequests.accept(req, detail)) setWatchDetail(detail);
       } catch (e) {
-        onNotify(backendMessage(e));
+        if (watchRequests.shouldReportError(req)) onNotify(backendMessage(e));
       }
       return;
     }
@@ -811,6 +814,7 @@ export const YouTubeView = memo(function YouTubeView({
     }
   }, [
     watching,
+    watchRequests,
     channelPage,
     searchQuery,
     searchKind,
@@ -842,7 +846,7 @@ export const YouTubeView = memo(function YouTubeView({
     playerCtrlRef.current = null;
     onPlaybackChange?.(null);
     youtubeTimeStore.setTime(0, 0);
-    watchReqRef.current++;
+    watchRequests.close();
     setWatching(null);
     setMinimized(false);
     setPlayerFullscreen(false);
