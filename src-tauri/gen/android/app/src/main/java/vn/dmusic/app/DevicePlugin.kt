@@ -76,21 +76,25 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
             invoke.resolve()
             return
         }
+        fun optFiniteFloat(name: String, fallback: Float = 0f): Float {
+            val v = args.optDouble(name, fallback.toDouble())
+            return if (v.isFinite()) v.toFloat() else fallback
+        }
         val spec = MainActivity.InlineSurfaceSpec(
             visible = args.optBoolean("visible", false),
             id = args.optString("id", ""),
-            x = args.optDouble("x", 0.0).toFloat(),
-            y = args.optDouble("y", 0.0).toFloat(),
-            width = args.optDouble("width", 0.0).toFloat(),
-            height = args.optDouble("height", 0.0).toFloat(),
-            stageX = args.optDouble("stageX", 0.0).toFloat(),
-            stageY = args.optDouble("stageY", 0.0).toFloat(),
-            stageWidth = args.optDouble("stageWidth", 0.0).toFloat(),
-            stageHeight = args.optDouble("stageHeight", 0.0).toFloat(),
-            viewportWidth = args.optDouble("viewportWidth", 0.0).toFloat(),
-            viewportHeight = args.optDouble("viewportHeight", 0.0).toFloat(),
-            cornerRadius = args.optDouble("cornerRadius", 0.0).toFloat(),
-            zoomScale = args.optDouble("zoomScale", 1.0).toFloat(),
+            x = optFiniteFloat("x"),
+            y = optFiniteFloat("y"),
+            width = optFiniteFloat("width"),
+            height = optFiniteFloat("height"),
+            stageX = optFiniteFloat("stageX"),
+            stageY = optFiniteFloat("stageY"),
+            stageWidth = optFiniteFloat("stageWidth"),
+            stageHeight = optFiniteFloat("stageHeight"),
+            viewportWidth = optFiniteFloat("viewportWidth"),
+            viewportHeight = optFiniteFloat("viewportHeight"),
+            cornerRadius = optFiniteFloat("cornerRadius"),
+            zoomScale = optFiniteFloat("zoomScale", 1f).coerceIn(0.5f, 4f),
             fillZoom = args.optBoolean("fillZoom", false)
         )
         main.runOnUiThread {
@@ -230,7 +234,7 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
             PlaybackService.instance?.applyRepeatMode("off")
             val main = MainActivity.instance ?: (activity as? MainActivity)
             targetPlayer.trackSelectionParameters = targetPlayer.trackSelectionParameters.buildUpon()
-                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, main?.inlineVideoForeground == false)
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, main?.inlineVideoForeground != true)
                 .build()
             targetPlayer.setPlaybackSpeed(1.0f)
             targetPlayer.volume = 1.0f
@@ -260,7 +264,8 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
             MediaItem.Builder().setMediaId(t.getString("id")).setUri(t.getString("url"))
                 .setMediaMetadata(meta.build()).build()
         }
-        withPlayer(invoke) { player ->
+        withPlayer(invoke) { controller ->
+            val player: Player = PlaybackService.instance?.currentPlayer() ?: controller
             PlaybackService.lastError = ""
             val update = args.optBoolean("update", false)
             val target = if (update) player.currentMediaItem?.mediaId ?: id else id

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, ArrowUpRight, Check, Compass, Disc3, ListMusic, Play, Plus, RefreshCw, Sparkles } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, Check, Disc3, ListMusic, Play, Plus, RefreshCw, Sparkles } from "lucide-react";
 import {
   backend, backendMessage, decorate, native,
   type CatalogDetail, type CatalogEntry, type CatalogResults, type CatalogSource, type HomeRecommendations,
@@ -385,7 +385,6 @@ export function DiscoverView({
   const saveEpoch = useRef(0);
   const recEpoch = useRef(0);
   const detailHeading = useRef<HTMLHeadingElement>(null);
-  const shelfHeading = useRef<HTMLHeadingElement>(null);
   const returnFocus = useRef<string | null>(null);
   const browse = useRef<HTMLDivElement>(null);
   useEffect(() => () => {
@@ -500,7 +499,7 @@ export function DiscoverView({
       const cards = browse.current?.querySelectorAll<HTMLButtonElement>("[data-discover-key]");
       const card = [...(cards ?? [])].find((button) => button.dataset.discoverKey === returnFocus.current);
       if (card) card.focus();
-      else shelfHeading.current?.focus({ preventScroll: true });
+      else browse.current?.focus({ preventScroll: true });
       returnFocus.current = null;
     }
   }, [detailOpen]);
@@ -601,15 +600,7 @@ export function DiscoverView({
   }
 
   return (
-    <div className="discover-page" ref={browse}>
-      <header className="discover-hero">
-        <div className="discover-hero-copy">
-          <span className="discover-kicker"><Compass size={13} aria-hidden="true" /> DMUSIC / KHÁM PHÁ</span>
-          <h1 ref={shelfHeading} tabIndex={-1}>Tìm giai điệu của bạn</h1>
-          <p>Album từ nhiều nghệ sĩ bạn nghe và các mix xáo trộn mỗi lần làm mới.</p>
-        </div>
-        <div className="discover-hero-orbit" aria-hidden="true"><Disc3 size={88} strokeWidth={0.7} /></div>
-      </header>
+    <div className="discover-page" ref={browse} tabIndex={-1}>
       <div className="discover-toolbar">
         <div className="discover-filters" role="group" aria-label="Lọc nội dung Khám phá">
           {FILTERS.map(({ value, label }) => (

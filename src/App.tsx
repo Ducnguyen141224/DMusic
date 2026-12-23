@@ -659,12 +659,49 @@ export default function App() {
     requestAnimationFrame(reset);
   }, []);
   const discoverRefreshRef = useRef<(() => Promise<void>) | null>(null);
+  const scRefreshRef = useRef<(() => Promise<void>) | null>(null);
+  const searchRefreshRef = useRef<{
+    scLink: (() => Promise<void>) | null;
+    online: (() => Promise<void>) | null;
+    sc: (() => Promise<void>) | null;
+    audius: (() => Promise<void>) | null;
+  }>({ scLink: null, online: null, sc: null, audius: null });
   const registerDiscoverRefresh = useCallback((refresh: (() => Promise<void>) | null) => {
     discoverRefreshRef.current = refresh;
   }, []);
   const registerYtRefresh = useCallback(
     (fn: (() => Promise<void>) | null) => {
       ytRefreshRef.current = fn;
+    },
+    [],
+  );
+  const registerScRefresh = useCallback(
+    (fn: (() => Promise<void>) | null) => {
+      scRefreshRef.current = fn;
+    },
+    [],
+  );
+  const registerScLinkRefresh = useCallback(
+    (fn: (() => Promise<void>) | null) => {
+      searchRefreshRef.current.scLink = fn;
+    },
+    [],
+  );
+  const registerOnlineSearchRefresh = useCallback(
+    (fn: (() => Promise<void>) | null) => {
+      searchRefreshRef.current.online = fn;
+    },
+    [],
+  );
+  const registerScSearchRefresh = useCallback(
+    (fn: (() => Promise<void>) | null) => {
+      searchRefreshRef.current.sc = fn;
+    },
+    [],
+  );
+  const registerAudiusRefresh = useCallback(
+    (fn: (() => Promise<void>) | null) => {
+      searchRefreshRef.current.audius = fn;
     },
     [],
   );
@@ -1389,11 +1426,14 @@ export default function App() {
     };
   }, []);
   useEffect(() => {
-    document.documentElement.classList.toggle("yt-suppress-native-surface", fullPlayer);
+    document.documentElement.classList.toggle(
+      "yt-suppress-native-surface",
+      fullPlayer || (android && rightTab === "queue"),
+    );
     return () => {
       document.documentElement.classList.remove("yt-suppress-native-surface");
     };
-  }, [fullPlayer]);
+  }, [fullPlayer, rightTab]);
 
   useEffect(() => {
     if (!fullPlayer) return;
@@ -1809,8 +1849,25 @@ export default function App() {
   }, [homeRecLoading, showNotice]);
 
   const handlePullToRefresh = useCallback(async () => {
+    if (query.trim()) {
+      const tasks: Promise<void>[] = [];
+      for (const fn of [
+        searchRefreshRef.current.scLink,
+        searchRefreshRef.current.online,
+        searchRefreshRef.current.sc,
+        searchRefreshRef.current.audius,
+      ]) {
+        if (fn) tasks.push(fn());
+      }
+      await Promise.all(tasks);
+      return;
+    }
     if (page === "youtube") {
       await ytRefreshRef.current?.();
+      return;
+    }
+    if (page === "soundcloud") {
+      await scRefreshRef.current?.();
       return;
     }
     if (page === "search") {
@@ -1820,7 +1877,7 @@ export default function App() {
     if (page === "home") {
       await refreshHomeRecommendations();
     }
-  }, [page, refreshHomeRecommendations]);
+  }, [page, query, refreshHomeRecommendations]);
 
   function handleCheckUpdate() {
     if (!native) {
@@ -3583,6 +3640,7 @@ export default function App() {
             url={trimmedQuery}
             onPlayTrack={(track, list) => choose(track, list)}
             onOpenPlaylist={openSoundCloudPlaylist}
+            onRegisterRefresh={registerScLinkRefresh}
           />
         </>
       );
@@ -3591,24 +3649,32 @@ export default function App() {
       const savedMatches = matching.filter((track) => !track.id.startsWith("demo-"));
       return (
         <>
-          <GlassTabs
-            aria-label="Nguồn nhạc"
-            value={searchSource}
-            onValueChange={setSearchSource}
-            options={[
-              { value: "all", label: "Tất cả" },
-              { value: "youtube", label: "YouTube Music & YT" },
-              { value: "soundcloud", label: "SoundCloud" },
-              { value: "audius", label: "Audius" },
-            ]}
-          />
+          <div className="search-tabs-wrap">
+            <GlassTabs
+              aria-label="Nguồn nhạc"
+              className="content-tabs"
+              highlightClassName="bg-[#f3eef1]"
+              value={searchSource}
+              onValueChange={setSearchSource}
+              options={[
+                { value: "all", label: "Tất cả" },
+                { value: "youtube", label: "YouTube Music & YT" },
+                { value: "soundcloud", label: "SoundCloud" },
+                { value: "audius", label: "Audius" },
+              ]}
+            />
+          </div>
           {searchSource === "audius" ? (
             <>
               <div className="page-title">
                 <h1>Kết quả tìm kiếm</h1>
                 <p>{trimmedQuery}</p>
               </div>
-              <AudiusCatalog query={trimmedQuery} renderTracks={trackRows} />
+              <AudiusCatalog
+                query={trimmedQuery}
+                renderTracks={trackRows}
+                onRegisterRefresh={registerAudiusRefresh}
+              />
               {savedMatches.length > 0 && (
                 <section className="catalog-section">
                   <div className="section-heading"><h2>Trong thư viện của bạn</h2></div>
@@ -3626,6 +3692,7 @@ export default function App() {
                 query={trimmedQuery}
                 renderTracks={trackRows}
                 onOpenPlaylist={openSoundCloudPlaylist}
+                onRegisterRefresh={registerScSearchRefresh}
               />
               {savedMatches.length > 0 && (
                 <section className="catalog-section">
@@ -3641,12 +3708,14 @@ export default function App() {
                 enabled={providerEnabled}
                 local={savedMatches}
                 renderTracks={trackRows}
+                onRegisterRefresh={registerOnlineSearchRefresh}
               />
               <SoundCloudCatalog
                 query={trimmedQuery}
                 compact
                 renderTracks={trackRows}
                 onOpenPlaylist={openSoundCloudPlaylist}
+                onRegisterRefresh={registerScSearchRefresh}
               />
             </>
           ) : (
@@ -3655,6 +3724,7 @@ export default function App() {
               enabled={providerEnabled}
               local={savedMatches}
               renderTracks={trackRows}
+              onRegisterRefresh={registerOnlineSearchRefresh}
             />
           )}
         </>
@@ -3716,6 +3786,7 @@ export default function App() {
           onPlayPlaylist={(list) => list[0] && choose(list[0], list, { radio: false })}
           initialPlaylist={pendingScPlaylist}
           onClearInitialPlaylist={() => setPendingScPlaylist(null)}
+          onRegisterRefresh={registerScRefresh}
         />
       );
     }
@@ -5160,7 +5231,14 @@ export default function App() {
           <main className="main-content" id="main-content" ref={scroll}>
             <PullToRefresh
               scrollRef={scroll}
-              enabled={(page === "youtube" && !ytWatchOpen) || page === "home" || (page === "search" && native && discoverReady && providerEnabled && !query.trim())}
+              enabled={
+                Boolean(query.trim())
+                  ? native || isSoundCloudUrl(query.trim())
+                  : (page === "youtube" && !ytWatchOpen) ||
+                    page === "home" ||
+                    page === "soundcloud" ||
+                    (page === "search" && native && discoverReady && providerEnabled)
+              }
               onRefresh={handlePullToRefresh}
             />
             {updateInfo?.available && !updateDismissed && (

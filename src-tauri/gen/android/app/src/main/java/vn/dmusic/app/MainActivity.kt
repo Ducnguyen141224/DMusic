@@ -24,7 +24,6 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.C
-import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -61,7 +60,7 @@ class MainActivity : TauriActivity() {
     private set
   private var inlineCornerRadiusPx: Float = 0f
   private var inlineActiveId: String = ""
-  var inlineVideoForeground: Boolean = false
+  @Volatile var inlineVideoForeground: Boolean = false
     private set
 
   companion object {
@@ -259,13 +258,21 @@ class MainActivity : TauriActivity() {
     super.onStart()
     inlineVideoForeground = true
     val player = PlaybackService.instance?.currentPlayer()
-    if (inlineSurfaceActive && player != null && player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true) {
-      if (inlineActiveId.isEmpty() || player.currentMediaItem?.mediaId == inlineActiveId) {
+    if (inlineSurfaceActive) {
+      val matches = player != null &&
+        player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true &&
+        (inlineActiveId.isEmpty() || player.currentMediaItem?.mediaId == inlineActiveId)
+      if (matches && player != null) {
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
           .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
           .build()
         inlinePlayerView?.let { pv -> if (pv.player !== player) pv.player = player }
         inlineVideoSlot?.visibility = View.VISIBLE
+      } else {
+        inlineSurfaceActive = false
+        inlineActiveId = ""
+        inlinePlayerView?.player = null
+        inlineVideoSlot?.visibility = View.GONE
       }
     }
   }
@@ -341,8 +348,15 @@ class MainActivity : TauriActivity() {
       val web = findWebView(content) ?: return@runOnUiThread
 
       val density = resources.displayMetrics.density.coerceAtLeast(1f)
-      val scaleX = if (spec.viewportWidth > 1f && web.width > 0) web.width / spec.viewportWidth else density
-      val scaleY = if (spec.viewportHeight > 1f && web.height > 0) web.height / spec.viewportHeight else density
+      val scaleX = if (spec.viewportWidth.isFinite() && spec.viewportWidth > 1f && web.width > 0) web.width / spec.viewportWidth else density
+      val scaleY = if (spec.viewportHeight.isFinite() && spec.viewportHeight > 1f && web.height > 0) web.height / spec.viewportHeight else density
+      if (!scaleX.isFinite() || !scaleY.isFinite() || !spec.x.isFinite() || !spec.y.isFinite() || !spec.width.isFinite() || !spec.height.isFinite()) {
+        inlineSurfaceActive = false
+        inlineActiveId = ""
+        slot.visibility = View.GONE
+        pv.player = null
+        return@runOnUiThread
+      }
 
       val webLoc = IntArray(2)
       val contentLoc = IntArray(2)

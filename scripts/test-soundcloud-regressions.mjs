@@ -29,15 +29,26 @@ function makeSilentWav(seconds = 3, sampleRate = 8000) {
 
 const base = process.env.DMUSIC_BASE_URL || "http://127.0.0.1:1420";
 const browser = await chromium.launch({
-  channel: process.env.DMUSIC_BROWSER || "chrome",
+  ...(process.env.DMUSIC_BROWSER_PATH
+    ? { executablePath: process.env.DMUSIC_BROWSER_PATH }
+    : { channel: process.env.DMUSIC_BROWSER || "chrome" }),
   headless: true,
   args: ["--autoplay-policy=no-user-gesture-required"],
 });
 
+async function newMockPage(options) {
+  const page = await browser.newPage(options);
+  const origin = new URL(base).origin;
+  await page.route("**/*", (route) =>
+    new URL(route.request().url()).origin === origin ? route.continue() : route.abort(),
+  );
+  return page;
+}
+
 try {
   // 2. Verify Bug 1: Opening a SoundCloud playlist from global search must NOT be cancelled by loadHome
   {
-    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const page = await newMockPage({ viewport: { width: 1440, height: 900 } });
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
     await page.addInitScript(() => {
@@ -112,7 +123,7 @@ try {
   // 3. Verify Bug 2: Slow hls.js dynamic import must NOT overwrite a newer track after rapid switch
   {
     const wav = makeSilentWav(3);
-    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const page = await newMockPage({ viewport: { width: 1440, height: 900 } });
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
     await page.route("**/__slow_track_b.wav", (route) =>
@@ -183,6 +194,291 @@ try {
     console.log("PASS Bug 2: slow hls.js import cannot overwrite newly selected track");
     await page.close();
   }
+
+  // 4. Exercise real page actions with controllable, offline backend responses.
+  {
+    const page = await newMockPage({ viewport: { width: 1280, height: 820 } });
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.route("**/__local_b.wav", (route) =>
+      route.fulfill({ status: 200, contentType: "audio/wav", body: makeSilentWav(5) }),
+    );
+    await page.addInitScript(() => {
+      window.isTauri = true;
+      window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+      window.__scRace = { failSearch: false, calls: [] };
+      let cb = 0;
+      const track = { id: "sc:123", title: "Kết quả cũ A", artist: "Artist", image: "/dmusic-icon.png", duration: 180, album: "SoundCloud" };
+      const local = { ...track, id: "local:456", title: "Nhạc thiết bị B", album: "Thiết bị" };
+      const pl = {
+        id: "999", title: "Playlist Kiểm Tra Back", subtitle: "Artist · 1 bài",
+        image: "/dmusic-icon.png", trackCount: 1, permalinkUrl: "https://soundcloud.com/test/sets/fixture",
+      };
+      window.__TAURI_INTERNALS__ = {
+        metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+        transformCallback: () => ++cb,
+        async invoke(cmd, args = {}) {
+          window.__scRace.calls.push({ cmd, args });
+          if (cmd === "plugin:event|listen") return ++cb;
+          if (cmd === "get_library") return { favorites: [], playlists: [], tracks: [local] };
+          if (cmd === "get_history" || cmd === "list_subscriptions") return [];
+          if (cmd === "get_preferences") return { reduced: true, volume: 1 };
+          if (cmd === "get_provider_enabled") return true;
+          if (cmd === "get_app_version") return "0.6.0";
+          if (cmd === "get_pinned_widgets") return { pinned: [], locked: {}, desktopMode: {} };
+          if (cmd === "check_app_update") return { available: false };
+          if (cmd === "system_insets") return { top: 0, bottom: 0 };
+          if (cmd === "soundcloud_home") {
+            return { sections: [{ id: "s1", title: "Gợi ý", playlists: [pl], tracks: [] }], tracks: [], source: "live" };
+          }
+          if (cmd === "soundcloud_playlist") {
+            const detail = { playlist: pl, tracks: [track], source: "live" };
+            if (!args.refresh) return detail;
+            return new Promise((resolve) => {
+              window.__scRace.releaseRefresh = () => resolve(detail);
+            });
+          }
+          if (cmd === "soundcloud_search") {
+            if (window.__scRace.failSearch) throw "network";
+            return { tracks: [track], playlists: [], source: "live" };
+          }
+          if (cmd === "soundcloud_resolve_url") {
+            return new Promise((resolve) => {
+              window.__scRace.releaseLink = () => resolve({ kind: "track", track });
+            });
+          }
+          if (cmd === "request_playback") return { kind: "stream", url: location.origin + "/__local_b.wav" };
+          if (cmd === "get_home_recommendations") return { greeting: "Hi", subtitle: "", shortcuts: [], discover: [], newReleases: [], source: "live" };
+          return null;
+        },
+      };
+    });
+
+    await page.goto(base, { waitUntil: "domcontentloaded" });
+    const nav = page.locator(".main-nav");
+    await nav.getByRole("button", { name: "SoundCloud", exact: true }).click();
+    await page.getByText("Playlist Kiểm Tra Back", { exact: true }).click();
+    const hero = page.locator(".sc-page .collection-hero");
+    await expect(hero).toBeVisible();
+
+    // The app must actually send a refresh while playlist detail is open.
+    await page.locator("#main-content").evaluate((main) => {
+      main.scrollTop = 0;
+      for (let i = 0; i < 6; i++) {
+        main.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
+      }
+    });
+    await page.waitForFunction(() => typeof window.__scRace.releaseRefresh === "function");
+    await page.getByRole("button", { name: "Quay lại SoundCloud" }).click();
+    await expect(hero).toHaveCount(0);
+    await page.evaluate(() => window.__scRace.releaseRefresh());
+    await expect(page.locator(".ptr-indicator")).toHaveAttribute("data-ptr-state", "idle");
+    await expect(hero).toHaveCount(0);
+    console.log("PASS: Back ignores an in-flight SoundCloud playlist refresh");
+
+    const input = page.getByRole("textbox", { name: "Tìm nhạc hoặc dán link SoundCloud" });
+    await input.fill("Từ khóa A");
+    await input.press("Enter");
+    await expect(page.getByRole("heading", { name: "Kết quả cho “Từ khóa A”" })).toBeVisible();
+    await expect(page.getByText("Kết quả cũ A", { exact: true })).toBeVisible();
+    await page.evaluate(() => { window.__scRace.failSearch = true; });
+    await input.fill("Từ khóa B");
+    await input.press("Enter");
+    await expect(page.locator(".sc-page").getByRole("alert")).toBeVisible();
+    await expect(page.getByText("Kết quả cũ A", { exact: true })).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Kết quả cho “Từ khóa B”" })).toHaveCount(0);
+    console.log("PASS: a failed new search does not show another query’s tracks");
+
+    await input.fill("https://soundcloud.com/test/fixture");
+    await input.press("Enter");
+    await page.waitForFunction(() => typeof window.__scRace.releaseLink === "function");
+    await nav.getByRole("button", { name: "Nhạc trên thiết bị", exact: true }).click();
+    await expect(page.locator(".sc-page")).toHaveCount(0);
+    await page.locator("#main-content").getByText("Nhạc thiết bị B", { exact: true }).click();
+    const playerTrack = page.locator("footer.player .player-track-info strong");
+    await expect(playerTrack).toHaveText("Nhạc thiết bị B");
+    await page.evaluate(async () => {
+      window.__scRace.releaseLink();
+      await new Promise(requestAnimationFrame);
+      await new Promise(requestAnimationFrame);
+    });
+    await expect(playerTrack).toHaveText("Nhạc thiết bị B");
+    assert.equal(await page.evaluate(() => window.__scRace.calls.some(
+      ({ cmd, args }) => cmd === "request_playback" && args.id === "sc:123",
+    )), false);
+    assert.deepEqual(errors, []);
+    console.log("PASS: a resolved link cannot replace playback after leaving SoundCloud");
+    await page.close();
+  }
+
+  // 5. Verify Mobile Search Source Tabs (360x800, reduced true & false), clean SoundCloud heading, and PullToRefresh
+  for (const reduced of [true, false]) {
+    const page = await newMockPage({ viewport: { width: 360, height: 800 }, isMobile: true, hasTouch: true });
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.addInitScript((red) => {
+      window.isTauri = true;
+      window.__scCalls = [];
+      localStorage.setItem("dmusic-reduced-effects", JSON.stringify(red));
+      let cb = 0;
+      const scTrack = {
+        id: "sc:555111",
+        title: "Nhac Remix TikTok",
+        artist: "Hoang V Bao Viet",
+        image: "/dmusic-icon.png",
+        duration: 210,
+        album: "SoundCloud",
+      };
+      window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+      window.__TAURI_INTERNALS__ = {
+        metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+        transformCallback() { return ++cb; },
+        async invoke(cmd, args = {}) {
+          window.__scCalls.push({ cmd, args });
+          if (cmd === "plugin:event|listen") return ++cb;
+          if (cmd === "get_library") return { tracks: [], favorites: [], playlists: [] };
+          if (cmd === "get_app_version") return "0.6.0";
+          if (cmd === "get_preferences") return { reduced: red, volume: 1 };
+          if (cmd === "get_pinned_widgets") return { pinned: [], locked: {}, desktopMode: {} };
+          if (cmd === "get_provider_enabled") return true;
+          if (cmd === "check_app_update") return { available: false };
+          if (cmd === "get_home_recommendations") return { greeting: "Test", subtitle: "", shortcuts: [], discover: [], newReleases: [], source: "live" };
+          if (["get_history", "list_subscriptions", "catalog_radio"].includes(cmd)) return [];
+          if (cmd === "search_catalog") return { tracks: [], entries: [], nextCursor: null, source: "cache" };
+          if (cmd === "soundcloud_search") return { tracks: [scTrack], playlists: [], source: "cache" };
+          if (cmd === "soundcloud_home") {
+            return {
+              sections: [{ id: "home", title: "Bảng xếp hạng SC", playlists: [], tracks: [scTrack] }],
+              tracks: [scTrack],
+              source: "cache",
+            };
+          }
+          if (cmd === "list_audius") return { tracks: [], source: "live" };
+          return null;
+        },
+      };
+    }, reduced);
+
+    await page.goto(base, { waitUntil: "domcontentloaded" });
+    await page.getByRole("textbox", { name: "Tìm bài hát, nghệ sĩ" }).fill("Remix");
+    const scTab = page.getByRole("radio", { name: "SoundCloud", exact: true });
+    await scTab.click();
+    await expect(page.locator("section[aria-label='Kết quả SoundCloud'] .track-title strong")).toHaveText("Nhac Remix TikTok");
+
+    const scSection = page.locator("section[aria-label='Kết quả SoundCloud']");
+    await expect(scSection).not.toContainText("Đã lưu tạm");
+    await expect(scSection).not.toContainText("Remix, Lofi");
+    await expect(scSection.getByRole("button", { name: "Làm mới" })).toHaveCount(0);
+
+    const metrics = await page.evaluate(() => {
+      const main = document.querySelector("main").getBoundingClientRect();
+      const wrap = document.querySelector(".search-tabs-wrap");
+      const wrapRect = wrap.getBoundingClientRect();
+      const rg = wrap.querySelector("[role='radiogroup']");
+      const rgRect = rg.getBoundingClientRect();
+      const h1Rect = document.querySelector("main h1").getBoundingClientRect();
+      const radios = [...rg.querySelectorAll("[role='radio']")].map((el) => {
+        const r = el.getBoundingClientRect();
+        return {
+          text: el.textContent?.trim(),
+          height: r.height,
+          whiteSpace: getComputedStyle(el).whiteSpace,
+        };
+      });
+      return {
+        mainWidth: main.width,
+        wrapWidth: wrapRect.width,
+        wrapRight: wrapRect.right,
+        mainRight: main.right,
+        rgBottom: rgRect.bottom,
+        h1Top: h1Rect.top,
+        docOverflow: document.documentElement.scrollWidth > window.innerWidth,
+        radios,
+      };
+    });
+
+    assert.equal(metrics.docOverflow, false, `Document overflow must be false (reduced=${reduced})`);
+    assert.ok(metrics.wrapRight <= metrics.mainRight + 1, `Tabs wrapper must fit inside main (reduced=${reduced}): ${JSON.stringify(metrics)}`);
+    assert.ok(metrics.rgBottom <= metrics.h1Top, `Tabs must never overlap Kết quả tìm kiếm heading (reduced=${reduced}): ${JSON.stringify(metrics)}`);
+    for (const r of metrics.radios) {
+      assert.equal(r.whiteSpace, "nowrap", `Tab "${r.text}" must not wrap (reduced=${reduced})`);
+      assert.ok(r.height <= 42, `Tab "${r.text}" stayed single-line height (${r.height}px, reduced=${reduced})`);
+    }
+
+    // Trigger PullToRefresh on SoundCloud search results via wheel overscroll at top
+    await page.evaluate(() => {
+      const main = document.querySelector("#main-content");
+      main.scrollTop = 0;
+      for (let i = 0; i < 6; i++) {
+        main.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }));
+      }
+    });
+    await expect(page.locator(".ptr-indicator")).toHaveAttribute("data-ptr-state", /ready|refreshing/);
+    await expect(page.locator(".ptr-indicator")).toHaveAttribute("data-ptr-state", "idle", { timeout: 4000 });
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          window.__scCalls.some((c) => c.cmd === "soundcloud_search" && c.args.refresh === true),
+        ),
+      )
+      .toBe(true);
+
+    // Clicking rightmost Audius tab scrolls smoothly within .search-tabs-wrap without page overflow
+    await page.getByRole("radio", { name: "Audius", exact: true }).click();
+    await expect(page.locator("#nghe-truc-tiep")).toBeVisible();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false);
+
+    // Clear search and test PullToRefresh on dedicated SoundCloud page
+    await page.getByRole("textbox", { name: "Tìm bài hát, nghệ sĩ" }).fill("");
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.locator(".main-nav").getByRole("button", { name: /SoundCloud/ }).click();
+    await expect(page.locator(".sc-page")).toBeVisible();
+    await expect(page.locator(".sc-hero")).toHaveCount(0);
+    await expect(page.locator(".sc-refresh-btn")).toHaveCount(0);
+    await page.evaluate(() => {
+      const main = document.querySelector("#main-content");
+      main.scrollTop = 0;
+      for (let i = 0; i < 6; i++) {
+        main.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }));
+      }
+    });
+    await expect(page.locator(".ptr-indicator")).toHaveAttribute("data-ptr-state", /ready|refreshing/);
+    await expect(page.locator(".ptr-indicator")).toHaveAttribute("data-ptr-state", "idle", { timeout: 4000 });
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          window.__scCalls.some((c) => c.cmd === "soundcloud_home" && c.args.refresh === true),
+        ),
+      )
+      .toBe(true);
+
+    if (reduced) {
+      // Freeze the debounce clock to start a real refresh while the queued search is pending.
+      await page.clock.install();
+      await page.clock.pauseAt(Date.now() + 1000);
+      const pendingQuery = "Kiểm tra debounce";
+      await page.getByRole("textbox", { name: "Tìm bài hát, nghệ sĩ" }).fill(pendingQuery);
+      await page.getByRole("radio", { name: "SoundCloud", exact: true }).evaluate((el) => el.click());
+      await expect(page.locator("section[aria-label='Kết quả SoundCloud']")).toBeVisible();
+      await page.locator("#main-content").evaluate((main) => {
+        main.scrollTop = 0;
+        const touch = (y) => new Touch({ identifier: 1, target: main, clientX: 100, clientY: y });
+        main.dispatchEvent(new TouchEvent("touchstart", { touches: [touch(10)], bubbles: true }));
+        main.dispatchEvent(new TouchEvent("touchmove", { touches: [touch(170)], bubbles: true, cancelable: true }));
+        main.dispatchEvent(new TouchEvent("touchend", { touches: [], bubbles: true }));
+      });
+      await page.clock.runFor(500);
+      const matchingCalls = await page.evaluate((query) => window.__scCalls
+        .filter(({ cmd, args }) => cmd === "soundcloud_search" && args.query === query)
+        .map(({ args }) => args.refresh), pendingQuery);
+      assert.deepEqual(matchingCalls, [true]);
+      console.log("PASS: a global search refresh cancels its queued debounced request");
+    }
+
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+  console.log("PASS Bug 5 & 6: mobile search tabs single-line/scrollable, clean SoundCloud UI, PullToRefresh refreshes SoundCloud search & home");
 } finally {
   await browser.close();
 }

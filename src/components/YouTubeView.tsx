@@ -4,6 +4,7 @@ import {
   mergeSubscriptionChannelVideos,
   resolveWatchIsLive,
 } from "../youtubeSubscriptionVideos";
+import { createYouTubeWatchRequests } from "../youtubeWatchRequests";
 import { useBackHandler } from "../backNavigation";
 import { youtubeTimeStore } from "../playbackTime";
 import type { YouTubePlaybackControls, YouTubePlaybackState } from "../youtubePlayback";
@@ -370,7 +371,8 @@ export const YouTubeView = memo(function YouTubeView({
 
   const feedReqRef = useRef(0);
   const liveEvidenceRequest = useRef(0);
-  const watchReqRef = useRef(0);
+  const [watchRequests] = useState(createYouTubeWatchRequests);
+  useEffect(() => () => watchRequests.close(), [watchRequests]);
   const channelReqRef = useRef(0);
   const watchHistoryRef = useRef<YtVideo[]>([]);
   const [hasPrevVideo, setHasPrevVideo] = useState(false);
@@ -722,7 +724,7 @@ export const YouTubeView = memo(function YouTubeView({
     setMinimized(false);
     setWatchDetail((prev) => (prev?.id === video.id ? prev : null));
     setDescExpanded(false);
-    const req = ++watchReqRef.current;
+    const req = watchRequests.open(video.id);
     if (!native) {
       setWatchDetail({
         id: video.id,
@@ -746,7 +748,7 @@ export const YouTubeView = memo(function YouTubeView({
     void backend
       .ytWatch(video.id, false)
       .then((detail) => {
-        if (watchReqRef.current === req) setWatchDetail(detail);
+        if (watchRequests.accept(req, detail)) setWatchDetail(detail);
       })
       .catch(() => {});
   }
@@ -762,12 +764,13 @@ export const YouTubeView = memo(function YouTubeView({
   const refreshActiveView = useCallback(async () => {
     if (watching) {
       if (!native) return;
-      const req = ++watchReqRef.current;
+      const req = watchRequests.refresh(watching.id);
+      if (!req) return;
       try {
         const detail = await backend.ytWatch(watching.id, true);
-        if (watchReqRef.current === req) setWatchDetail(detail);
+        if (watchRequests.accept(req, detail)) setWatchDetail(detail);
       } catch (e) {
-        onNotify(backendMessage(e));
+        if (watchRequests.shouldReportError(req)) onNotify(backendMessage(e));
       }
       return;
     }
@@ -814,6 +817,7 @@ export const YouTubeView = memo(function YouTubeView({
     }
   }, [
     watching,
+    watchRequests,
     channelPage,
     searchQuery,
     searchKind,
@@ -845,7 +849,7 @@ export const YouTubeView = memo(function YouTubeView({
     playerCtrlRef.current = null;
     onPlaybackChange?.(null);
     youtubeTimeStore.setTime(0, 0);
-    watchReqRef.current++;
+    watchRequests.close();
     setWatching(null);
     setMinimized(false);
     setPlayerFullscreen(false);
@@ -2083,8 +2087,6 @@ function ShakaVideoPlayer({
   const nativePausedWhileLoadingRef = useRef(false);
   const nativePlaybackRef = useRef<VideoPlayback | null>(null);
   const nativeMountedRef = useRef(true);
-  const surfaceDisposedRef = useRef(false);
-  const syncNativeSurfaceRef = useRef<() => void>(() => {});
   const videoIdRef = useRef(video.id);
   videoIdRef.current = video.id;
   const currentTimeRef = useRef(0);
@@ -2662,10 +2664,25 @@ function ShakaVideoPlayer({
       } else if (e.key.toLowerCase() === "m") {
         const next = !mutedRef.current;
         mutedRef.current = next;
+        let targetVol = volumeRef.current;
+        if (!next && targetVol === 0) {
+          const restored = lastVolumeRef.current > 0 ? lastVolumeRef.current : 0.8;
+          targetVol = restored;
+          volumeRef.current = restored;
+          setVolume(restored);
+          try {
+            localStorage.setItem("dmusic-yt-volume", String(restored));
+          } catch {
+            // ignore
+          }
+        }
         setMuted(next);
         if (nativeMedia) {
-          void backend.player("video_control", { id: `yt:${videoIdRef.current}`, command: "volume", volume: next ? 0 : volumeRef.current }).catch(() => {});
-        } else if (el) el.muted = next;
+          void backend.player("video_control", { id: `yt:${videoIdRef.current}`, command: "volume", volume: next ? 0 : targetVol }).catch(() => {});
+        } else if (el) {
+          el.muted = next;
+          if (!next) el.volume = targetVol;
+        }
         showZoomToast(next ? "Đã tắt tiếng" : "Đã bật tiếng");
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
@@ -2832,8 +2849,8 @@ function ShakaVideoPlayer({
               nativeOwnedRef.current = false;
               nativeStartedRef.current = false;
               loadingRef.current = false;
-              await backend.player("video_control", { id: targetId, command: "pause" }).catch(() => {});
             }
+            await backend.player("video_control", { id: targetId, command: "pause" }).catch(() => {});
             return;
           }
           nativeStartedRef.current = true;
@@ -2974,6 +2991,7 @@ function ShakaVideoPlayer({
         if (s.source !== "youtube-video" || s.id !== targetId) {
           if (nativeOwnedRef.current || nativeStartedRef.current) {
             nativeOwnedRef.current = false;
+            nativeStartedRef.current = false;
             setPlaying(false);
             setBuffering(false);
           }
@@ -2981,12 +2999,13 @@ function ShakaVideoPlayer({
           nativeStartedRef.current = true;
           nativeOwnedRef.current = true;
           if (s.error) {
+            nativePlaybackRef.current = null;
             setError(
               s.error === "stream_unavailable"
                 ? "Chưa lấy được luồng video YouTube. Hãy thử lại hoặc mở trình phát YouTube."
                 : s.error,
             );
-          } else {
+          } else if (!loadingRef.current) {
             setError((prev) => (prev ? "" : prev));
           }
           const isBufferingNow = Boolean(s.buffering);
@@ -3150,7 +3169,6 @@ function ShakaVideoPlayer({
   }, [nativeMedia, video.id, isFullscreen, minimized, isPinching, zoomScale, fillScale]);
 
   useLayoutEffect(() => {
-    syncNativeSurfaceRef.current = syncNativeSurfaceNow;
     syncNativeSurfaceNow();
   }, [syncNativeSurfaceNow, swipeDragY, isSwipingDown, hasVideoFrame, loading, error]);
 
@@ -3218,9 +3236,7 @@ function ShakaVideoPlayer({
 
   useEffect(() => {
     if (!nativeMedia) return;
-    surfaceDisposedRef.current = false;
     return () => {
-      surfaceDisposedRef.current = true;
       clearHoleCutouts();
       inlineVideoSurface.release(surfaceOwnerRef.current);
     };
@@ -3778,6 +3794,9 @@ function ShakaVideoPlayer({
       if (nativeMedia) {
         nativePausedWhileLoadingRef.current = true;
         nativeReqRef.current++;
+        nativeOwnedRef.current = false;
+        nativeStartedRef.current = false;
+        loadingRef.current = false;
         setLoading(false);
         setBuffering(false);
         setPlaying(false);
@@ -3789,6 +3808,7 @@ function ShakaVideoPlayer({
     setVolume: (value) => {
       const next = Math.max(0, Math.min(1, value));
       if (next <= 0) {
+        mutedRef.current = true;
         setMuted(true);
         if (nativeMedia) {
           void backend.player("video_control", { id: `yt:${video.id}`, command: "volume", volume: 0 }).catch(() => {});
@@ -3798,6 +3818,8 @@ function ShakaVideoPlayer({
         return;
       }
       lastVolumeRef.current = next;
+      volumeRef.current = next;
+      mutedRef.current = false;
       setVolume(next);
       setMuted(false);
       if (nativeMedia) {
