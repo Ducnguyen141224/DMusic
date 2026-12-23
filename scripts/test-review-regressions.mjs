@@ -3,7 +3,9 @@ import { chromium, expect } from "@playwright/test";
 
 const base = process.env.DMUSIC_BASE_URL || "http://127.0.0.1:1420";
 const browser = await chromium.launch({
-  channel: process.env.DMUSIC_BROWSER || "chrome",
+  ...(process.env.DMUSIC_BROWSER_EXECUTABLE
+    ? { executablePath: process.env.DMUSIC_BROWSER_EXECUTABLE }
+    : { channel: process.env.DMUSIC_BROWSER || "chrome" }),
   headless: true,
   args: ["--autoplay-policy=no-user-gesture-required"],
 });
@@ -44,9 +46,13 @@ try {
         duration: 180,
         album: "Test",
       };
+      const musicC = { ...musicB, id: "audius:musicC01", title: "Nhạc C Chọn Sau" };
       const state = window.__ytRace = {
         calls: [],
         delayVideoMs: 650,
+        holdNextStart: false,
+        releaseVideoStart: null,
+        inlineAttached: false,
         nativeState: {
           id: "",
           title: "",
@@ -68,13 +74,13 @@ try {
         async invoke(cmd, args = {}) {
           state.calls.push({ cmd, args });
           if (cmd === "plugin:event|listen") return ++cb;
-          if (cmd === "get_library") return { tracks: [musicB], favorites: [], playlists: [] };
+          if (cmd === "get_library") return { tracks: [musicB, musicC], favorites: [], playlists: [] };
           if (cmd === "get_app_version") return "0.6.0";
           if (cmd === "get_preferences") return { reduced: true, volume: 1 };
           if (cmd === "get_pinned_widgets") return { pinned: [], locked: {}, desktopMode: {} };
           if (cmd === "get_provider_enabled") return true;
           if (cmd === "check_app_update") return { available: false };
-          if (cmd === "get_home_recommendations") return { greeting: "Test", subtitle: "", shortcuts: [musicB], discover: [musicB], newReleases: [], source: "live" };
+          if (cmd === "get_home_recommendations") return { greeting: "Test", subtitle: "", shortcuts: [musicB, musicC], discover: [musicB, musicC], newReleases: [], source: "live" };
           if (["get_history", "list_subscriptions", "catalog_radio", "youtube_sponsor_segments"].includes(cmd)) return [];
           if (["youtube_home", "youtube_trending", "youtube_search", "youtube_subscriptions_feed"].includes(cmd)) return { videos: [videoA], channels: [], source: "live" };
           if (cmd === "youtube_watch") return { ...videoA, description: "Test", chapters: [], recommended: [], source: "live" };
@@ -84,7 +90,17 @@ try {
             }
             return { kind: "direct", url: "http://127.0.0.1:51234/video-direct/aqz-KE-bpKQ", subtitles: [] };
           }
+          if (cmd === "set_video_surface") {
+            state.inlineAttached = args.surface.visible &&
+              state.nativeState.source === "youtube-video" && state.nativeState.id === args.surface.id;
+            return null;
+          }
           if (cmd === "start_native_video") {
+            if (state.holdNextStart) {
+              state.holdNextStart = false;
+              await new Promise(resolve => { state.releaseVideoStart = resolve; });
+              state.releaseVideoStart = null;
+            }
             state.nativeState = {
               ...state.nativeState,
               id: args.track.id,
@@ -97,6 +113,7 @@ try {
             return null;
           }
           if (cmd === "start_native_playback") {
+            state.inlineAttached = false;
             const first = args.tracks.find((t) => t.id === args.id) || args.tracks[0];
             state.nativeState = {
               ...state.nativeState,
@@ -148,20 +165,38 @@ try {
     assert.equal(await page.evaluate(() => window.__ytRace.nativeState.id), "audius:musicB01");
     assert.equal(await page.evaluate(() => window.__ytRace.nativeState.playing), true);
 
-    // Reverse scenario: now tap Play on old mini-player A after B took over -> A MUST restart via start_native_video (not leave both stopped!)
-    await page.evaluate(() => { window.__ytRace.delayVideoMs = 0; });
-    await page.locator(".yt-player-portal-host.is-minimized button[aria-label='Phát video thu nhỏ']").click();
-    await expect.poll(() =>
-      page.evaluate(() => window.__ytRace.calls.filter((c) => c.cmd === "start_native_video").length),
-    ).toBe(1);
+    // Mini-player A dispatches start, but its native side effect is deliberately delayed.
+    await page.evaluate(() => {
+      window.__ytRace.delayVideoMs = 0;
+      window.__ytRace.holdNextStart = true;
+    });
+    const miniPlay = page.locator(".yt-player-portal-host.is-minimized button[aria-label='Phát video thu nhỏ']");
+    await miniPlay.click();
+    await expect.poll(() => page.evaluate(() => Boolean(window.__ytRace.releaseVideoStart))).toBe(true);
+    const countMusicStarts = () => page.evaluate(
+      () => window.__ytRace.calls.filter((call) => call.cmd === "start_native_playback").length,
+    );
+    assert.equal(await countMusicStarts(), 1);
+    await page.locator("main").getByText("Nhạc C Chọn Sau", { exact: true }).first().click();
+    await expect(page.locator("footer.player .player-track-info strong")).toHaveText("Nhạc C Chọn Sau");
+    // C is selected in the UI but must wait for A's already-sent native mutation.
+    assert.equal(await countMusicStarts(), 1);
+    await page.evaluate(() => window.__ytRace.releaseVideoStart());
+    await expect.poll(() => page.evaluate(() => window.__ytRace.nativeState.id)).toBe("audius:musicC01");
+    assert.equal(await page.evaluate(() => window.__ytRace.nativeState.playing), true);
+
+    // Replay A intentionally, with the same mini-player bounds. Music detached the native view.
+    assert.equal(await page.evaluate(() => window.__ytRace.inlineAttached), false);
+    await miniPlay.click();
+    await expect.poll(() => page.evaluate(() => window.__ytRace.nativeState.id)).toBe("yt:aqz-KE-bpKQ");
+    await expect.poll(() => page.evaluate(() => window.__ytRace.inlineAttached)).toBe(true);
     const lastStartVideo = await page.evaluate(
       () => window.__ytRace.calls.filter((c) => c.cmd === "start_native_video").at(-1),
     );
-    assert.equal(lastStartVideo.args.track.id, "yt:aqz-KE-bpKQ");
     assert.equal(lastStartVideo.args.show, false);
     assert.equal(await page.evaluate(() => window.__ytRace.nativeState.playing), true);
     assert.deepEqual(errors, []);
-    console.log("PASS Android inline YouTube A->B cancel race & reverse mini-player Play after B took over");
+    console.log("PASS Android inline: cancel delayed lookup, order in-flight IPC, replay and rebind mini-player");
     await page.close();
   }
 
