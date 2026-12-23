@@ -51,3 +51,13 @@ test("navigation rejects old requests and a mismatched detail", () => {
   assert.equal(requests.accept(current, detail("a")), false);
   assert.equal(requests.accept(current, detail("b")), true);
 });
+
+test("reopening the same open video prevents stale_cache from overwriting live detail", () => {
+  const requests = createYouTubeWatchRequests();
+  const first = requests.open("a");
+  assert.equal(requests.accept(first, detail("a", "live")), true);
+  const reopened = requests.open("a");
+  assert.equal(requests.accept(first, detail("a", "live")), false);
+  assert.equal(requests.accept(reopened, detail("a", "stale_cache")), false);
+  assert.equal(requests.accept(reopened, detail("a", "live")), true);
+});

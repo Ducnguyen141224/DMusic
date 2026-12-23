@@ -469,7 +469,11 @@ impl Catalog {
                     }
                     // A failed continuation must not become a successful first-page-only
                     // snapshot: refresh_detail falls back to the existing SQLite entry.
-                    self.request(playlist.tracks.extend(&q)).await?;
+                    if !self.request(playlist.tracks.extend(&q)).await?
+                        || playlist.tracks.items.is_empty()
+                    {
+                        break;
+                    }
                     collected.append(&mut playlist.tracks.items);
                 }
                 collected.truncate(MAX_PLAYLIST_DETAIL_TRACKS);

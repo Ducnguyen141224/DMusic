@@ -26,7 +26,11 @@ export function createYouTubeWatchRequests() {
 
   return {
     open(id: string) {
+      const priorShown = videoId === id ? shown : null;
       reset(id);
+      if (priorShown) {
+        shown = { sequence: 0, stale: priorShown.stale };
+      }
       return start(id);
     },
     refresh(id: string) {
