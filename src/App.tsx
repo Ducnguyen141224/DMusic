@@ -489,7 +489,7 @@ export default function App() {
   const acceptDiscoverRecommendations = useCallback((rec: HomeRecommendations) => {
     if (historyRevision.current === homeRecResetKey) setHomeRec(rec);
   }, [homeRecResetKey]);
-  const [appVersion, setAppVersion] = useState("0.6.2");
+  const [appVersion, setAppVersion] = useState("0.6.3");
   const [ytMiniActive, setYtMiniActive] = useState(false);
   const [ytWatchOpen, setYtWatchOpen] = useState(false);
   const showRightPanel = rightOpen && (page !== "youtube" || Boolean(query.trim()));

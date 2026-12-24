@@ -17,8 +17,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ducnguyen141224/DMusic/releases/download/v0.6.2/DMusic_0.6.2_x64-setup.exe"><img src="docs/assets/badges/download-windows.svg" alt="Tải DMusic 0.6.2 cho Windows x64"></a>
-  <a href="https://github.com/Ducnguyen141224/DMusic/releases/download/v0.6.2/DMusic_0.6.2_universal.apk"><img src="docs/assets/badges/download-android.svg" alt="Tải APK DMusic 0.6.2 cho Android"></a>
+  <a href="https://github.com/Ducnguyen141224/DMusic/releases/download/v0.6.3/DMusic_0.6.3_x64-setup.exe"><img src="docs/assets/badges/download-windows.svg" alt="Tải DMusic 0.6.3 cho Windows x64"></a>
+  <a href="https://github.com/Ducnguyen141224/DMusic/releases/download/v0.6.3/DMusic_0.6.3_universal.apk"><img src="docs/assets/badges/download-android.svg" alt="Tải APK DMusic 0.6.3 cho Android"></a>
 </p>
 
 <p align="center">Windows x64 · Android 7.0 trở lên · APK split ARM64 / x86_64 &amp; universal</p>
@@ -78,21 +78,21 @@ Nội dung trực tuyến phụ thuộc nhà cung cấp, kết nối mạng, vù
   <tr>
     <td width="33%" align="center"><img src="docs/assets/icons/speed.svg" width="36" height="36" alt="Tốc độ"><br><strong>Xử lý native</strong><br><sub>Lõi Rust biên dịch thành mã máy. Tác vụ mạng chạy bất đồng bộ; cache tái sử dụng kết quả thay vì tải lại mỗi lần.</sub></td>
     <td width="33%" align="center"><img src="docs/assets/icons/memory.svg" width="36" height="36" alt="Bộ nhớ"><br><strong>Chủ động bộ nhớ</strong><br><sub>Ownership quản lý vòng đời dữ liệu trong mã Rust, giải phóng khi hết phạm vi sử dụng và hỗ trợ ngăn lỗi truy cập bộ nhớ ngay khi biên dịch.</sub></td>
-    <td width="33%" align="center"><img src="docs/assets/icons/package.svg" width="36" height="36" alt="Dung lượng"><br><strong>Bộ cài Windows ~9,9 MB</strong><br><sub>Tauri dùng WebView của hệ điều hành. Bản Windows x64 0.6.1 khoảng 9,9 MB; APK Android split ~42,1 MB mỗi kiến trúc (universal ~78,9 MB gồm ARM64 và x86_64).</sub></td>
+    <td width="33%" align="center"><img src="docs/assets/icons/package.svg" width="36" height="36" alt="Dung lượng"><br><strong>Bộ cài Windows ~9,9 MB</strong><br><sub>Tauri dùng WebView của hệ điều hành. Bản Windows x64 0.6.3 khoảng 9,9 MB; APK Android split ~42,2 MB mỗi kiến trúc (universal ~79,2 MB gồm ARM64 và x86_64).</sub></td>
   </tr>
 </table>
 
 Rust đảm nhiệm xử lý dữ liệu, cache và thư viện SQLite; React hiển thị giao diện, Android dùng thêm Kotlin và Media3 để phát nhạc native. Tìm hiểu [kiến trúc Tauri](https://v2.tauri.app/concept/architecture/), [ownership của Rust](https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html) hoặc xem [phần cache trong DMusic](src-tauri/src/catalog.rs).
 
-<sub>Dung lượng tính theo bộ cài phát hành 0.6.1 (MB thập phân), không phải lượng RAM sử dụng. RAM và tốc độ thực tế còn phụ thuộc WebView, hiệu ứng kính, nội dung phát và thiết bị; dự án chưa công bố benchmark so sánh RAM/CPU.</sub>
+<sub>Dung lượng tính theo bộ cài phát hành 0.6.3 (MB thập phân), không phải lượng RAM sử dụng. RAM và tốc độ thực tế còn phụ thuộc WebView, hiệu ứng kính, nội dung phát và thiết bị; dự án chưa công bố benchmark so sánh RAM/CPU.</sub>
 
 ## Khởi động nhanh
 
 ### Cài ứng dụng
 
 1. Mở [DMusic Releases](https://github.com/Ducnguyen141224/DMusic/releases/latest).
-2. **Windows:** tải `DMusic_0.6.2_x64-setup.exe`, chạy bộ cài rồi mở DMusic.
-3. **Android:** tải `DMusic_0.6.2_universal.apk` (hoặc bản split `arm64-v8a` / `x86_64` phù hợp thiết bị), mở trên điện thoại và xác nhận cài đặt. Hệ thống có thể yêu cầu cho phép ứng dụng đang mở APK cài từ nguồn này.
+2. **Windows:** tải `DMusic_0.6.3_x64-setup.exe`, chạy bộ cài rồi mở DMusic.
+3. **Android:** tải `DMusic_0.6.3_universal.apk` (hoặc bản split `arm64-v8a` / `x86_64` phù hợp thiết bị), mở trên điện thoại và xác nhận cài đặt. Hệ thống có thể yêu cầu cho phép ứng dụng đang mở APK cài từ nguồn này.
 
 Từ **0.4.8**, nguồn tự cập nhật nằm ngay trong repo này. Nếu đang dùng bản cũ còn trỏ tới kho `dmusic-releases` đã không còn truy cập được, hãy cài bản mới từ trang Releases một lần. Bộ cài tiếp tục dùng khóa ký hiện có; không cần gỡ ứng dụng để cập nhật.
 
