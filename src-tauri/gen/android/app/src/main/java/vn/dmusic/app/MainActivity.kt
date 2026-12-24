@@ -24,6 +24,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.C
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -61,6 +62,8 @@ class MainActivity : TauriActivity() {
   private var inlineCornerRadiusPx: Float = 0f
   private var inlineActiveId: String = ""
   @Volatile var inlineVideoForeground: Boolean = false
+    private set
+  @Volatile var inlineVideoKeepScreenOn: Boolean = false
     private set
 
   companion object {
@@ -208,6 +211,28 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  fun syncKeepScreenOn() {
+    runOnUiThread {
+      if (isFinishing || isDestroyed) return@runOnUiThread
+      val player = PlaybackService.instance?.currentPlayer()
+      val videoActive = player != null &&
+        player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true &&
+        player.playWhenReady &&
+        player.playbackState in intArrayOf(Player.STATE_BUFFERING, Player.STATE_READY)
+      val shouldKeep = inlineVideoForeground && (videoFullscreen || (inlineVideoKeepScreenOn && videoActive))
+      if (shouldKeep) {
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+      } else {
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+      }
+    }
+  }
+
+  fun setInlineKeepScreenOn(enabled: Boolean) {
+    inlineVideoKeepScreenOn = enabled
+    syncKeepScreenOn()
+  }
+
   fun setVideoFullscreen(enabled: Boolean) {
     runOnUiThread {
       videoFullscreen = enabled
@@ -216,13 +241,12 @@ class MainActivity : TauriActivity() {
       if (enabled) {
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.systemBars())
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
       } else {
         controller.show(WindowInsetsCompat.Type.systemBars())
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
       }
+      syncKeepScreenOn()
     }
   }
 
@@ -275,11 +299,13 @@ class MainActivity : TauriActivity() {
         inlineVideoSlot?.visibility = View.GONE
       }
     }
+    syncKeepScreenOn()
   }
 
   override fun onStop() {
     super.onStop()
     inlineVideoForeground = false
+    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     inlineVideoSlot?.visibility = View.GONE
     inlinePlayerView?.player = null
     val player = PlaybackService.instance?.currentPlayer()
@@ -461,6 +487,7 @@ class MainActivity : TauriActivity() {
         .build()
       if (pv.player !== player) pv.player = player
       slot.visibility = View.VISIBLE
+      syncKeepScreenOn()
     }
   }
 
@@ -468,8 +495,10 @@ class MainActivity : TauriActivity() {
     runOnUiThread {
       inlineSurfaceActive = false
       inlineActiveId = ""
+      inlineVideoKeepScreenOn = false
       inlinePlayerView?.player = null
       inlineVideoSlot?.visibility = View.GONE
+      syncKeepScreenOn()
     }
   }
 
@@ -489,7 +518,9 @@ class MainActivity : TauriActivity() {
     inlineVideoSlot = null
     inlineSurfaceActive = false
     if (instance === this) instance = null
+    inlineVideoKeepScreenOn = false
     videoFullscreen = false
+    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     super.onDestroy()
   }
 }

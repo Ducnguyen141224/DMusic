@@ -2946,8 +2946,9 @@ function ShakaVideoPlayer({
   const [stableVolume, setStableVolume] = useState(() =>
     readBoolPref("dmusic-yt-stable-volume", false),
   );
-  const [swipeDragY, setSwipeDragY] = useState(0);
-  const [isSwipingDown, setIsSwipingDown] = useState(false);
+  const [isCompactViewport, setIsCompactViewport] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth <= 760 : false,
+  );
   const minimizedRef = useRef(minimized);
   minimizedRef.current = minimized;
   const swipeRef = useRef<{
@@ -2955,8 +2956,24 @@ function ShakaVideoPlayer({
     dragging: boolean;
     startX: number;
     startY: number;
-    startTs: number;
-  }>({ active: false, dragging: false, startX: 0, startY: 0, startTs: 0 });
+    lastY: number;
+    lastTs: number;
+    velY: number;
+    dragY: number;
+    rafId: number;
+  }>({
+    active: false,
+    dragging: false,
+    startX: 0,
+    startY: 0,
+    lastY: 0,
+    lastTs: 0,
+    velY: 0,
+    dragY: 0,
+    rafId: 0,
+  });
+  const syncSurfaceNowRef = useRef<() => void>(() => {});
+  const scheduleSurfaceSyncRef = useRef<(ms?: number) => void>(() => {});
   const swipeEndTsRef = useRef(0);
   const ytAudioRef = useRef<{
     ctx: AudioContext;
@@ -3283,10 +3300,30 @@ function ShakaVideoPlayer({
     return () => mql.removeEventListener?.("change", onChange);
   }, [isFullscreen, applyFullscreen]);
 
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mql = window.matchMedia("(max-width: 760px)");
+    const sync = () => setIsCompactViewport(mql.matches);
+    sync();
+    mql.addEventListener?.("change", sync);
+    return () => mql.removeEventListener?.("change", sync);
+  }, []);
+
+  // Keep screen awake on Android while watching inline video or livestream
+  useEffect(() => {
+    if (!nativeMedia) return;
+    const shouldKeepAwake = (playing || isFullscreen) && !minimized && !error && visible;
+    void backend.setKeepScreenOn(shouldKeepAwake).catch(() => {});
+  }, [nativeMedia, playing, isFullscreen, minimized, error, visible]);
+
   // Guaranteed cleanup on unmount
   useEffect(() => {
     return () => {
       clearHideTimer();
+      if (swipeRef.current.rafId) {
+        cancelAnimationFrame(swipeRef.current.rafId);
+        swipeRef.current.rafId = 0;
+      }
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       if (rippleTimerRef.current) window.clearTimeout(rippleTimerRef.current);
       if (tapTimerRef.current) window.clearTimeout(tapTimerRef.current);
@@ -3295,7 +3332,10 @@ function ShakaVideoPlayer({
         ytAudioRef.current = null;
       }
       document.documentElement.classList.remove("yt-is-fullscreen");
-      if (android) void backend.setVideoFullscreen(false).catch(() => {});
+      if (android) {
+        void backend.setVideoFullscreen(false).catch(() => {});
+        void backend.setKeepScreenOn(false).catch(() => {});
+      }
     };
   }, [clearHideTimer]);
 
@@ -3320,15 +3360,33 @@ function ShakaVideoPlayer({
     }
   }, [pauseSignal, nativeMedia, video.id]);
 
+  const resetSwipeVisual = useCallback((animate = false) => {
+    const sw = swipeRef.current;
+    if (sw.rafId) {
+      cancelAnimationFrame(sw.rafId);
+      sw.rafId = 0;
+    }
+    sw.active = false;
+    sw.dragging = false;
+    sw.dragY = 0;
+    sw.velY = 0;
+    const el = stageRef.current;
+    if (el) {
+      el.classList.remove("is-swiping");
+      el.style.transform = "";
+    }
+    if (animate) scheduleSurfaceSyncRef.current(280);
+    else syncSurfaceNowRef.current();
+  }, []);
+
   useEffect(() => {
     if (minimized) {
       setMenuOpen(false);
       setMoreOpen(false);
-      setSwipeDragY(0);
-      setIsSwipingDown(false);
+      resetSwipeVisual(false);
       if (isFullscreen) applyFullscreen(false, true);
     }
-  }, [minimized, isFullscreen, applyFullscreen]);
+  }, [minimized, isFullscreen, applyFullscreen, resetSwipeVisual]);
 
   const applyStableVolumeNode = useCallback(() => {
     const nodes = ytAudioRef.current;
@@ -3628,6 +3686,16 @@ function ShakaVideoPlayer({
             } else if (existing.playing && !existing.buffering && (existing.position || 0) > 0.25) {
               setHasVideoFrame(true);
             }
+            if (Array.isArray(existing.qualities) && existing.qualities.length > 0) {
+              setQualities(
+                existing.qualities
+                  .filter((q) => q && q.height > 0)
+                  .map((q) => ({ id: q.height, height: q.height, bandwidth: q.bitrate || 0 })),
+              );
+            }
+            if (typeof existing.selectedQuality === "number") {
+              setSelectedQuality(existing.selectedQuality > 0 ? existing.selectedQuality : "auto");
+            }
             youtubeTimeStore.setTime(existing.position || 0, knownDur);
             loadingRef.current = false;
             setLoading(false);
@@ -3883,6 +3951,24 @@ function ShakaVideoPlayer({
           } else if (s.playing && !isBufferingNow && pos > 0.25) {
             setHasVideoFrame(true);
           }
+          if (Array.isArray(s.qualities) && s.qualities.length > 0) {
+            const nextQ = s.qualities
+              .filter((q) => q && q.height > 0)
+              .map((q) => ({ id: q.height, height: q.height, bandwidth: q.bitrate || 0 }));
+            setQualities((prev) => {
+              if (
+                prev.length === nextQ.length &&
+                prev.every((p, idx) => p.height === nextQ[idx].height && p.bandwidth === nextQ[idx].bandwidth)
+              ) {
+                return prev;
+              }
+              return nextQ;
+            });
+          }
+          if (typeof s.selectedQuality === "number") {
+            const nextSel: number | "auto" = s.selectedQuality > 0 ? s.selectedQuality : "auto";
+            setSelectedQuality((prev) => (prev === nextSel ? prev : nextSel));
+          }
           if (s.live && dur > 0) {
             setLiveWindow({ start: 0, end: dur });
           }
@@ -4038,9 +4124,11 @@ function ShakaVideoPlayer({
     });
   }, [nativeMedia, video.id, isFullscreen, minimized, isPinching, zoomScale, fillScale]);
 
+  syncSurfaceNowRef.current = syncNativeSurfaceNow;
+
   useLayoutEffect(() => {
     syncNativeSurfaceNow();
-  }, [syncNativeSurfaceNow, miniLayoutKey, swipeDragY, isSwipingDown, hasVideoFrame, loading, error]);
+  }, [syncNativeSurfaceNow, miniLayoutKey, hasVideoFrame, loading, error]);
 
   useEffect(() => {
     if (!nativeMedia) return;
@@ -4060,6 +4148,7 @@ function ShakaVideoPlayer({
       };
       rafId = requestAnimationFrame(tick);
     };
+    scheduleSurfaceSyncRef.current = scheduleAnimationSync;
 
     const onScrollOrResize = () => syncNativeSurfaceNow();
     const ro = new ResizeObserver(onScrollOrResize);
@@ -4483,6 +4572,19 @@ function ShakaVideoPlayer({
   }, [captionsOn, selectedSubLang, playback?.subtitles]);
 
   function handleQualityChange(val: string) {
+    if (nativeMedia) {
+      const nextHeight = val === "auto" ? 0 : Math.max(0, Number(val) || 0);
+      setSelectedQuality(nextHeight > 0 ? nextHeight : "auto");
+      void backend
+        .player("video_control", {
+          id: `yt:${video.id}`,
+          command: "quality",
+          height: nextHeight,
+        })
+        .catch(() => {});
+      showZoomToast(nextHeight > 0 ? `Chất lượng: ${nextHeight}p` : "Chất lượng: Tự động");
+      return;
+    }
     const hls = hlsRef.current;
     if (hls) {
       if (val === "auto") {
@@ -4736,13 +4838,82 @@ function ShakaVideoPlayer({
     }, 650);
   }
 
+  const applySwipeTransform = useCallback((rawDy: number) => {
+    const el = stageRef.current;
+    if (!el) return;
+    const clamped = rawDy <= 180 ? Math.max(0, rawDy) : 180 + (rawDy - 180) * 0.35;
+    const capped = Math.min(280, clamped);
+    const scale = Math.max(0.84, 1 - capped / 920);
+    swipeRef.current.dragY = capped;
+    el.style.transform = `translate3d(0, ${capped.toFixed(2)}px, 0) scale(${scale.toFixed(4)})`;
+    if (swipeRef.current.rafId) return;
+    swipeRef.current.rafId = requestAnimationFrame(() => {
+      swipeRef.current.rafId = 0;
+      syncSurfaceNowRef.current();
+    });
+  }, []);
+
+  const canSwipeDownRef = useRef(true);
+  canSwipeDownRef.current = !minimized && !menuOpen && !moreOpen && scrubTime === null && zoomScale <= 1.04;
+
+  // Non-passive native touchmove listener prevents WebView scroll/pull-to-refresh
+  // jitter while actively dragging the video down or pinching to zoom.
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const onNativeTouchMove = (ev: TouchEvent) => {
+      if (pinchRef.current.active && ev.touches.length === 2) {
+        ev.preventDefault();
+        return;
+      }
+      if (!swipeRef.current.active || ev.touches.length !== 1 || !canSwipeDownRef.current) return;
+      const touch = ev.touches[0];
+      const dx = touch.clientX - swipeRef.current.startX;
+      const dy = touch.clientY - swipeRef.current.startY;
+      if (!swipeRef.current.dragging) {
+        if (dy > 10 && Math.abs(dy) > Math.abs(dx) * 1.25) {
+          swipeRef.current.dragging = true;
+          swipeRef.current.lastY = touch.clientY;
+          swipeRef.current.lastTs = performance.now();
+          swipeRef.current.velY = 0;
+          el.classList.add("is-swiping");
+          if (tapTimerRef.current) {
+            window.clearTimeout(tapTimerRef.current);
+            tapTimerRef.current = null;
+          }
+        } else if (dy < -10 || Math.abs(dx) > Math.abs(dy) * 1.15) {
+          swipeRef.current.active = false;
+          return;
+        }
+      }
+      if (swipeRef.current.dragging) {
+        ev.preventDefault();
+        const now = performance.now();
+        const dt = now - swipeRef.current.lastTs;
+        if (dt >= 8) {
+          const inst = (touch.clientY - swipeRef.current.lastY) / dt;
+          swipeRef.current.velY = swipeRef.current.velY * 0.35 + inst * 0.65;
+          swipeRef.current.lastY = touch.clientY;
+          swipeRef.current.lastTs = now;
+        }
+        applySwipeTransform(dy);
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) resetSwipeVisual(false);
+    };
+    el.addEventListener("touchmove", onNativeTouchMove, { passive: false });
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      el.removeEventListener("touchmove", onNativeTouchMove);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [applySwipeTransform, resetSwipeVisual]);
+
   function handleSurfaceTouchStart(e: React.TouchEvent<HTMLDivElement>) {
     if (minimizedRef.current) return;
     if (e.touches.length === 2) {
-      swipeRef.current.active = false;
-      swipeRef.current.dragging = false;
-      setSwipeDragY(0);
-      setIsSwipingDown(false);
+      resetSwipeVisual(false);
       const dx = e.touches[0].clientX - e.touches[1].clientX;
       const dy = e.touches[0].clientY - e.touches[1].clientY;
       pinchRef.current = {
@@ -4759,14 +4930,20 @@ function ShakaVideoPlayer({
     }
     if (
       e.touches.length === 1 &&
+      canSwipeDownRef.current &&
       !(e.target as HTMLElement).closest(".yt-ctrl-interactive")
     ) {
+      const now = performance.now();
       swipeRef.current = {
         active: true,
         dragging: false,
         startX: e.touches[0].clientX,
         startY: e.touches[0].clientY,
-        startTs: Date.now(),
+        lastY: e.touches[0].clientY,
+        lastTs: now,
+        velY: 0,
+        dragY: 0,
+        rafId: swipeRef.current.rafId,
       };
     }
   }
@@ -4779,30 +4956,10 @@ function ShakaVideoPlayer({
       const ratio = dist / pinchRef.current.startDist;
       const next = Math.max(0.95, Math.min(3.0, pinchRef.current.startScale * ratio));
       setZoomScale(next);
-      return;
-    }
-    if (swipeRef.current.active && e.touches.length === 1 && !minimizedRef.current) {
-      const dx = e.touches[0].clientX - swipeRef.current.startX;
-      const dy = e.touches[0].clientY - swipeRef.current.startY;
-      if (!swipeRef.current.dragging) {
-        if (dy > 14 && Math.abs(dy) > Math.abs(dx) * 1.4) {
-          swipeRef.current.dragging = true;
-          setIsSwipingDown(true);
-          if (tapTimerRef.current) {
-            window.clearTimeout(tapTimerRef.current);
-            tapTimerRef.current = null;
-          }
-        } else if (dy < -12 || Math.abs(dx) > Math.abs(dy) * 1.2) {
-          swipeRef.current.active = false;
-        }
-      }
-      if (swipeRef.current.dragging) {
-        setSwipeDragY(Math.min(220, Math.max(0, dy)));
-      }
     }
   }
 
-  function handleSurfaceTouchEnd() {
+  function handleSurfaceTouchEnd(cancelled = false) {
     if (pinchRef.current.active) {
       pinchRef.current.active = false;
       setIsPinching(false);
@@ -4825,20 +4982,24 @@ function ShakaVideoPlayer({
         return cur;
       });
     }
-    if (swipeRef.current.active) {
-      const wasDragging = swipeRef.current.dragging;
-      const elapsed = Math.max(1, Date.now() - swipeRef.current.startTs);
-      swipeRef.current.active = false;
-      swipeRef.current.dragging = false;
-      setIsSwipingDown(false);
+    const sw = swipeRef.current;
+    if (sw.active) {
+      const wasDragging = sw.dragging;
+      const finalDy = sw.dragY;
+      const finalVel = sw.velY;
+      const staleDrag = performance.now() - sw.lastTs > 140;
+      const shouldMinimize =
+        !cancelled &&
+        wasDragging &&
+        (finalDy >= 72 || (!staleDrag && finalDy >= 28 && finalVel >= 0.42));
       if (wasDragging) {
         swipeEndTsRef.current = Date.now();
-        const vel = swipeDragY / elapsed;
-        setSwipeDragY(0);
-        if (swipeDragY >= 72 || vel >= 0.45) {
-          if (isFullscreen) applyFullscreen(false, true);
-          else onMinimizeRef.current();
-        }
+      }
+      resetSwipeVisual(!shouldMinimize && wasDragging);
+      if (shouldMinimize) {
+        if (isFullscreen) applyFullscreen(false, true);
+        else onMinimizeRef.current();
+        scheduleSurfaceSyncRef.current(300);
       }
     }
   }
@@ -4846,32 +5007,40 @@ function ShakaVideoPlayer({
   function handleSurfaceMouseDown(e: React.MouseEvent<HTMLDivElement>) {
     if (
       e.button !== 0 ||
-      minimizedRef.current ||
+      !canSwipeDownRef.current ||
       (e.target as HTMLElement).closest(".yt-ctrl-interactive")
     ) {
       return;
     }
     const startX = e.clientX;
     const startY = e.clientY;
-    const startTs = Date.now();
+    let lastY = startY;
+    let lastTs = performance.now();
+    let velY = 0;
     let dragging = false;
-    let latestDy = 0;
 
     const onMove = (ev: MouseEvent) => {
       const dx = ev.clientX - startX;
       const dy = ev.clientY - startY;
       if (!dragging) {
-        if (dy > 16 && Math.abs(dy) > Math.abs(dx) * 1.4) {
+        if (dy > 14 && Math.abs(dy) > Math.abs(dx) * 1.3) {
           dragging = true;
-          setIsSwipingDown(true);
+          stageRef.current?.classList.add("is-swiping");
         } else if (dy < -12 || Math.abs(dx) > Math.abs(dy) * 1.2) {
           cleanup();
           return;
         }
       }
       if (dragging) {
-        latestDy = Math.min(220, Math.max(0, dy));
-        setSwipeDragY(latestDy);
+        const now = performance.now();
+        const dt = now - lastTs;
+        if (dt >= 8) {
+          const inst = (ev.clientY - lastY) / dt;
+          velY = velY * 0.35 + inst * 0.65;
+          lastY = ev.clientY;
+          lastTs = now;
+        }
+        applySwipeTransform(dy);
       }
     };
     const cleanup = () => {
@@ -4882,12 +5051,13 @@ function ShakaVideoPlayer({
       cleanup();
       if (!dragging) return;
       swipeEndTsRef.current = Date.now();
-      const vel = latestDy / Math.max(1, Date.now() - startTs);
-      setIsSwipingDown(false);
-      setSwipeDragY(0);
-      if (latestDy >= 72 || vel >= 0.45) {
+      const finalDy = swipeRef.current.dragY;
+      const shouldMinimize = finalDy >= 72 || (performance.now() - lastTs <= 140 && finalDy >= 28 && velY >= 0.42);
+      resetSwipeVisual(!shouldMinimize);
+      if (shouldMinimize) {
         if (isFullscreen) applyFullscreen(false, true);
         else onMinimizeRef.current();
+        scheduleSurfaceSyncRef.current(300);
       }
     };
     window.addEventListener("mousemove", onMove);
@@ -4968,29 +5138,227 @@ function ShakaVideoPlayer({
     else onMinimizeRef.current();
   };
 
+  const useSettingsBottomSheet = !isFullscreen && (android || isCompactViewport);
+  const settingsMenuNode = menuOpen ? (
+              <div
+                className={`yt-player-menu yt-ctrl-interactive${useSettingsBottomSheet ? " is-sheet" : ""}`}
+                role={useSettingsBottomSheet ? "dialog" : undefined}
+                aria-modal={useSettingsBottomSheet ? true : undefined}
+                aria-label="Cài đặt phát"
+                onClick={(e) => e.stopPropagation()}
+              >
+                {useSettingsBottomSheet && <div className="yt-menu-grabber" aria-hidden="true" />}
+                <div className="yt-menu-head">
+                  <strong>Cài đặt phát</strong>
+                  <button
+                    type="button"
+                    className="yt-search-clear"
+                    aria-label="Đóng"
+                    onClick={() => setMenuOpen(false)}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+                {qualities.length > 0 && (
+                  <label>
+                    <span>Chất lượng</span>
+                    <select
+                      aria-label="Chất lượng video"
+                      value={String(selectedQuality)}
+                      onChange={(e) => handleQualityChange(e.target.value)}
+                    >
+                      <option value="auto">Tự động</option>
+                      {qualities.map((q) => (
+                        <option key={q.id} value={q.id}>
+                          {q.height}p
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <label>
+                  <span>Tốc độ</span>
+                  <select
+                    aria-label="Tốc độ phát"
+                    value={String(speed)}
+                    onChange={(e) => setSpeed(Number(e.target.value))}
+                  >
+                    {[0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map((r) => (
+                      <option key={r} value={r}>
+                        {r}x
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {audioTracks.length > 1 && (
+                  <label>
+                    <span>Âm thanh</span>
+                    <select
+                      aria-label="Ngôn ngữ âm thanh"
+                      value={String(selectedAudioTrack)}
+                      onChange={(e) => {
+                        const idx = Number(e.target.value);
+                        setSelectedAudioTrack(idx);
+                        if (hlsRef.current) {
+                          hlsRef.current.audioTrack = idx;
+                        }
+                      }}
+                    >
+                      {audioTracks.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                {playback && playback.subtitles.length > 0 && (
+                  <label>
+                    <span>Phụ đề</span>
+                    <select
+                      aria-label="Ngôn ngữ phụ đề"
+                      value={captionsOn ? selectedSubLang : "off"}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val === "off") {
+                          setCaptionsOn(false);
+                          setSelectedSubLang("off");
+                        } else {
+                          setSelectedSubLang(val);
+                          setCaptionsOn(true);
+                        }
+                      }}
+                    >
+                      <option value="off">Tắt</option>
+                      {playback.subtitles.map((s) => (
+                        <option key={s.url} value={s.lang}>
+                          {s.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                {fillScale > 1.03 && (
+                  <label>
+                    <span>Thu phóng lấp đầy</span>
+                    <input
+                      type="checkbox"
+                      checked={isZoomed}
+                      onChange={toggleZoomFill}
+                    />
+                  </label>
+                )}
+                <label>
+                  <span>Bỏ qua tài trợ</span>
+                  <input
+                    type="checkbox"
+                    checked={sponsorEnabled}
+                    onChange={(e) => setSponsorEnabled(e.target.checked)}
+                  />
+                </label>
+                {sponsorEnabled && (
+                  <details className="yt-sb-details">
+                    <summary>Tùy chỉnh SponsorBlock ({SPONSOR_CATEGORIES.length})</summary>
+                    <div className="yt-sb-grid">
+                      {SPONSOR_CATEGORIES.map((cat) => (
+                        <label key={cat.id} className="yt-sb-row">
+                          <span className="yt-sb-cat-label">
+                            <i
+                              className="yt-sb-dot"
+                              style={{ backgroundColor: cat.color }}
+                            />
+                            {cat.label}
+                          </span>
+                          <select
+                            value={sbModes[cat.id] ?? cat.defaultMode}
+                            onChange={(e) => {
+                              const next = {
+                                ...sbModes,
+                                [cat.id]: e.target.value as SponsorMode,
+                              };
+                              setSbModes(next);
+                              saveSponsorModes(next);
+                            }}
+                          >
+                            <option value="skip">Bỏ qua</option>
+                            <option value="ask">Hỏi</option>
+                            <option value="mark">Đánh dấu</option>
+                            <option value="off">Tắt</option>
+                          </select>
+                        </label>
+                      ))}
+                    </div>
+                  </details>
+                )}
+                <label>
+                  <span>DeArrow (tiêu đề sạch)</span>
+                  <input
+                    type="checkbox"
+                    checked={deArrowOn}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setDeArrowOn(next);
+                      saveDeArrowEnabled(next);
+                      window.dispatchEvent(
+                        new CustomEvent("dmusic-yt-dearrow-changed", {
+                          detail: next,
+                        }),
+                      );
+                    }}
+                  />
+                </label>
+                {native && !android && (
+                  <label>
+                    <span>Nguồn phát</span>
+                    <select
+                      aria-label="Ưu tiên nguồn phát"
+                      value={streamMode}
+                      onChange={(e) => {
+                        const next = e.target.value as StreamBackendMode;
+                        setStreamMode(next);
+                        void backend.ytSetStreamBackendMode(next).catch(() => {});
+                      }}
+                    >
+                      <option value="auto">Tự động (yt-dlp)</option>
+                      <option value="innertube_first">Nhanh (InnerTube)</option>
+                      <option value="ytdlp_first">Ưu tiên yt-dlp</option>
+                    </select>
+                  </label>
+                )}
+                {!nativeMedia && (
+                  <label>
+                    <span>Âm lượng ổn định</span>
+                    <input
+                      type="checkbox"
+                      checked={stableVolume}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setStableVolume(next);
+                        writeBoolPref("dmusic-yt-stable-volume", next);
+                        showZoomToast(
+                          next
+                            ? "Đã bật âm lượng ổn định"
+                            : "Đã tắt âm lượng ổn định",
+                        );
+                      }}
+                    />
+                  </label>
+                )}
+              </div>
+  ) : null;
+
   return (
     <div className={`yt-player-wrap ${minimized ? "is-minimized" : ""}`}>
       <div
         ref={stageRef}
-        className={`yt-player-stage ${isFullscreen ? "is-fullscreen" : ""} ${minimized ? "is-minimized" : ""} ${isSwipingDown ? "is-swiping" : ""} ${controlsVisible || menuOpen || moreOpen || error ? "controls-shown" : ""}`}
-        style={
-          isFullscreen
-            ? undefined
-            : {
-                borderColor: `${accent}26`,
-                ...(swipeDragY > 0
-                  ? {
-                      transform: `translateY(${swipeDragY}px) scale(${Math.max(0.86, 1 - swipeDragY / 900)})`,
-                    }
-                  : undefined),
-              }
-        }
+        className={`yt-player-stage ${isFullscreen ? "is-fullscreen" : ""} ${minimized ? "is-minimized" : ""} ${controlsVisible || menuOpen || moreOpen || error ? "controls-shown" : ""}`}
+        style={isFullscreen ? undefined : { borderColor: `${accent}26` }}
         onClick={handleSurfaceClick}
         onMouseDown={handleSurfaceMouseDown}
         onTouchStart={handleSurfaceTouchStart}
         onTouchMove={handleSurfaceTouchMove}
-        onTouchEnd={handleSurfaceTouchEnd}
-        onTouchCancel={handleSurfaceTouchEnd}
+        onTouchEnd={() => handleSurfaceTouchEnd(false)}
+        onTouchCancel={() => handleSurfaceTouchEnd(true)}
         onMouseMove={() => {
           if (!android && !minimized && !controlsVisible) setControlsVisible(true);
           else if (!android && !minimized) scheduleHideControls();
@@ -5696,210 +6064,8 @@ function ShakaVideoPlayer({
               )}
             </div>
 
-            {/* Settings Sheet inside player stage */}
-            {menuOpen && (
-              <div
-                className="yt-player-menu yt-ctrl-interactive"
-                onClick={(e) => e.stopPropagation()}
-              >
-                <div className="yt-menu-head">
-                  <strong>Cài đặt phát</strong>
-                  <button
-                    type="button"
-                    className="yt-search-clear"
-                    aria-label="Đóng"
-                    onClick={() => setMenuOpen(false)}
-                  >
-                    <X size={13} />
-                  </button>
-                </div>
-                {qualities.length > 0 && (
-                  <label>
-                    <span>Chất lượng</span>
-                    <select
-                      aria-label="Chất lượng video"
-                      value={String(selectedQuality)}
-                      onChange={(e) => handleQualityChange(e.target.value)}
-                    >
-                      <option value="auto">Tự động</option>
-                      {qualities.map((q) => (
-                        <option key={q.id} value={q.id}>
-                          {q.height}p
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-                <label>
-                  <span>Tốc độ</span>
-                  <select
-                    aria-label="Tốc độ phát"
-                    value={String(speed)}
-                    onChange={(e) => setSpeed(Number(e.target.value))}
-                  >
-                    {[0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map((r) => (
-                      <option key={r} value={r}>
-                        {r}x
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                {audioTracks.length > 1 && (
-                  <label>
-                    <span>Âm thanh</span>
-                    <select
-                      aria-label="Ngôn ngữ âm thanh"
-                      value={String(selectedAudioTrack)}
-                      onChange={(e) => {
-                        const idx = Number(e.target.value);
-                        setSelectedAudioTrack(idx);
-                        if (hlsRef.current) {
-                          hlsRef.current.audioTrack = idx;
-                        }
-                      }}
-                    >
-                      {audioTracks.map((a) => (
-                        <option key={a.id} value={a.id}>
-                          {a.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-                {playback && playback.subtitles.length > 0 && (
-                  <label>
-                    <span>Phụ đề</span>
-                    <select
-                      aria-label="Ngôn ngữ phụ đề"
-                      value={captionsOn ? selectedSubLang : "off"}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        if (val === "off") {
-                          setCaptionsOn(false);
-                          setSelectedSubLang("off");
-                        } else {
-                          setSelectedSubLang(val);
-                          setCaptionsOn(true);
-                        }
-                      }}
-                    >
-                      <option value="off">Tắt</option>
-                      {playback.subtitles.map((s) => (
-                        <option key={s.url} value={s.lang}>
-                          {s.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-                {fillScale > 1.03 && (
-                  <label>
-                    <span>Thu phóng lấp đầy</span>
-                    <input
-                      type="checkbox"
-                      checked={isZoomed}
-                      onChange={toggleZoomFill}
-                    />
-                  </label>
-                )}
-                <label>
-                  <span>Bỏ qua tài trợ</span>
-                  <input
-                    type="checkbox"
-                    checked={sponsorEnabled}
-                    onChange={(e) => setSponsorEnabled(e.target.checked)}
-                  />
-                </label>
-                {sponsorEnabled && (
-                  <details className="yt-sb-details">
-                    <summary>Tùy chỉnh SponsorBlock ({SPONSOR_CATEGORIES.length})</summary>
-                    <div className="yt-sb-grid">
-                      {SPONSOR_CATEGORIES.map((cat) => (
-                        <label key={cat.id} className="yt-sb-row">
-                          <span className="yt-sb-cat-label">
-                            <i
-                              className="yt-sb-dot"
-                              style={{ backgroundColor: cat.color }}
-                            />
-                            {cat.label}
-                          </span>
-                          <select
-                            value={sbModes[cat.id] ?? cat.defaultMode}
-                            onChange={(e) => {
-                              const next = {
-                                ...sbModes,
-                                [cat.id]: e.target.value as SponsorMode,
-                              };
-                              setSbModes(next);
-                              saveSponsorModes(next);
-                            }}
-                          >
-                            <option value="skip">Bỏ qua</option>
-                            <option value="ask">Hỏi</option>
-                            <option value="mark">Đánh dấu</option>
-                            <option value="off">Tắt</option>
-                          </select>
-                        </label>
-                      ))}
-                    </div>
-                  </details>
-                )}
-                <label>
-                  <span>DeArrow (tiêu đề sạch)</span>
-                  <input
-                    type="checkbox"
-                    checked={deArrowOn}
-                    onChange={(e) => {
-                      const next = e.target.checked;
-                      setDeArrowOn(next);
-                      saveDeArrowEnabled(next);
-                      window.dispatchEvent(
-                        new CustomEvent("dmusic-yt-dearrow-changed", {
-                          detail: next,
-                        }),
-                      );
-                    }}
-                  />
-                </label>
-                {native && !android && (
-                  <label>
-                    <span>Nguồn phát</span>
-                    <select
-                      aria-label="Ưu tiên nguồn phát"
-                      value={streamMode}
-                      onChange={(e) => {
-                        const next = e.target.value as StreamBackendMode;
-                        setStreamMode(next);
-                        void backend.ytSetStreamBackendMode(next).catch(() => {});
-                      }}
-                    >
-                      <option value="auto">Tự động (yt-dlp)</option>
-                      <option value="innertube_first">Nhanh (InnerTube)</option>
-                      <option value="ytdlp_first">Ưu tiên yt-dlp</option>
-                    </select>
-                  </label>
-                )}
-                {!nativeMedia && (
-                  <label>
-                    <span>Âm lượng ổn định</span>
-                    <input
-                      type="checkbox"
-                      checked={stableVolume}
-                      onChange={(e) => {
-                        const next = e.target.checked;
-                        setStableVolume(next);
-                        writeBoolPref("dmusic-yt-stable-volume", next);
-                        showZoomToast(
-                          next
-                            ? "Đã bật âm lượng ổn định"
-                            : "Đã tắt âm lượng ổn định",
-                        );
-                      }}
-                    />
-                  </label>
-                )}
-              </div>
-            )}
+            {/* Settings Sheet inside player stage (desktop / fullscreen only; mobile portrait renders via portal bottom sheet) */}
+            {!useSettingsBottomSheet && settingsMenuNode}
 
             {/* Horizontal "Video khác" Drawer inside Fullscreen */}
             {isFullscreen && moreOpen && upNext.length > 0 && (
@@ -5997,6 +6163,17 @@ function ShakaVideoPlayer({
           </div>
         )}
       </div>
+      {useSettingsBottomSheet && menuOpen && !minimized && !error &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            className="yt-player-menu-backdrop"
+            onClick={() => setMenuOpen(false)}
+          >
+            {settingsMenuNode}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

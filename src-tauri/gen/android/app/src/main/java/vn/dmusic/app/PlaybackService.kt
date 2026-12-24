@@ -52,6 +52,7 @@ class PlaybackService : MediaSessionService() {
         fun allowsVideoIntent(observedEpoch: Long): Boolean = observedEpoch == sleepEpoch
         var sleepUntil: Long = 0
         var lastError: String = ""
+        @Volatile var selectedVideoQualityHeight: Int = 0
     }
     override fun onCreate() {
         super.onCreate()
@@ -88,7 +89,11 @@ class PlaybackService : MediaSessionService() {
                     if (playbackState == Player.STATE_ENDED && repeatModeName == "off") {
                         cycleEnded = true
                     }
+                    MainActivity.instance?.syncKeepScreenOn()
                     DMusicWidget.updateAll(this@PlaybackService, this@apply)
+                }
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    MainActivity.instance?.syncKeepScreenOn()
                 }
                 override fun onEvents(player: Player, events: Player.Events) {
                     DMusicWidget.updateAll(this@PlaybackService, player)

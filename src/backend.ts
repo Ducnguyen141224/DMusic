@@ -53,6 +53,8 @@ export type NativePlayerState = {
   speed?: number;
   videoWidth?: number;
   videoHeight?: number;
+  qualities?: Array<{ height: number; bitrate: number }>;
+  selectedQuality?: number;
   sleepRemaining: number;
   sleepEpoch?: number;
   eqPreset?: EqPresetId;
@@ -533,6 +535,7 @@ export const backend = {
     invoke<void>("sync_android_widget_config", { config }),
   systemInsets: () => invoke<{ top: number; bottom: number }>("system_insets"),
   setVideoFullscreen: (enabled: boolean) => invoke<void>("set_video_fullscreen", { enabled }),
+  setKeepScreenOn: (enabled: boolean) => invoke<void>("set_keep_screen_on", { enabled }),
   setVideoSurface: (surface: NativeVideoSurface) => invoke<void>("set_video_surface", { surface }),
   openYouTube: (id: string, title: string, artist: string) => invoke<void>("open_youtube_player", { id, title, artist }),
   player: (action: string, payload?: object) => invoke<NativePlayerState>("native_player", {
