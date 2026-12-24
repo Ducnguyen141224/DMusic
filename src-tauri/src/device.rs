@@ -233,6 +233,25 @@ pub async fn set_video_fullscreen(app: AppHandle, enabled: bool) -> Result<()> {
     }
 }
 
+#[tauri::command]
+pub async fn set_keep_screen_on(app: AppHandle, enabled: bool) -> Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        call(
+            &app,
+            "setKeepScreenOn",
+            serde_json::json!({ "enabled": enabled }),
+        )
+        .await?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, enabled);
+        Ok(())
+    }
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeVideoSurfacePayload {

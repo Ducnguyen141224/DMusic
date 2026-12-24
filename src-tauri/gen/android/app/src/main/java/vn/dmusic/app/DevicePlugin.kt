@@ -21,6 +21,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import app.tauri.annotation.ActivityCallback
@@ -66,6 +67,13 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
         val enabled = invoke.getArgs().optBoolean("enabled", false)
         val main = MainActivity.instance ?: (activity as? MainActivity)
         main?.setVideoFullscreen(enabled)
+        invoke.resolve()
+    }
+    @Command
+    fun setKeepScreenOn(invoke: Invoke) {
+        val enabled = invoke.getArgs().optBoolean("enabled", false)
+        val main = MainActivity.instance ?: (activity as? MainActivity)
+        main?.setInlineKeepScreenOn(enabled)
         invoke.resolve()
     }
     @Command
@@ -239,7 +247,10 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
             PlaybackService.instance?.clearHistoryAndResetCycle(id)
             PlaybackService.instance?.applyRepeatMode("off")
             val main = MainActivity.instance ?: (activity as? MainActivity)
+            PlaybackService.selectedVideoQualityHeight = 0
             targetPlayer.trackSelectionParameters = targetPlayer.trackSelectionParameters.buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                .clearVideoSizeConstraints()
                 .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, main?.inlineVideoForeground != true)
                 .build()
             targetPlayer.setPlaybackSpeed(1.0f)
@@ -311,6 +322,11 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                 .apply()
             player.shuffleModeEnabled = false
             if (!update) {
+                PlaybackService.selectedVideoQualityHeight = 0
+                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                    .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                    .clearVideoSizeConstraints()
+                    .build()
                 PlaybackService.instance?.clearHistoryAndResetCycle(target)
             } else {
                 PlaybackService.instance?.cycleEnded = false
@@ -351,6 +367,40 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                             "speed" -> {
                                 val spd = payload.optDouble("speed", Double.NaN)
                                 if (spd.isFinite()) targetPlayer.setPlaybackSpeed(spd.toFloat().coerceIn(0.25f, 4.0f))
+                            }
+                            "quality" -> {
+                                val reqH = payload.optInt("height", 0).coerceAtLeast(0)
+                                val builder = targetPlayer.trackSelectionParameters.buildUpon()
+                                    .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                                if (reqH == 0) {
+                                    builder.clearVideoSizeConstraints()
+                                    PlaybackService.selectedVideoQualityHeight = 0
+                                } else {
+                                    var bestGroup: androidx.media3.common.Tracks.Group? = null
+                                    var bestTrackIdx = -1
+                                    var bestBitrate = -1
+                                    for (g in targetPlayer.currentTracks.groups) {
+                                        if (g.type != C.TRACK_TYPE_VIDEO) continue
+                                        for (i in 0 until g.length) {
+                                            if (!g.isTrackSupported(i)) continue
+                                            val fmt = g.getTrackFormat(i)
+                                            val h = if (fmt.width > 0 && fmt.height > 0) minOf(fmt.width, fmt.height) else fmt.height
+                                            if (h == reqH && fmt.bitrate >= bestBitrate) {
+                                                bestBitrate = fmt.bitrate
+                                                bestGroup = g
+                                                bestTrackIdx = i
+                                            }
+                                        }
+                                    }
+                                    if (bestGroup != null && bestTrackIdx >= 0) {
+                                        builder.clearVideoSizeConstraints()
+                                        builder.addOverride(TrackSelectionOverride(bestGroup.mediaTrackGroup, listOf(bestTrackIdx)))
+                                    } else {
+                                        builder.setMaxVideoSize(Int.MAX_VALUE, reqH)
+                                    }
+                                    PlaybackService.selectedVideoQualityHeight = reqH
+                                }
+                                targetPlayer.trackSelectionParameters = builder.build()
                             }
                             "show" -> {
                                 val showId = payload.optString("id")
@@ -402,10 +452,30 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
             }
             val statePlayer: Player = PlaybackService.instance?.currentPlayer() ?: player
             val cmd = if (action == "video_control") payload.optString("command") else ""
-            val skipWidget = action == "state" || (action == "video_control" && (cmd == "volume" || cmd == "seek" || cmd == "speed")) || action == "volume" || action == "seek"
+            val skipWidget = action == "state" || (action == "video_control" && (cmd == "volume" || cmd == "seek" || cmd == "speed" || cmd == "quality")) || action == "volume" || action == "seek"
             if (!skipWidget) DMusicWidget.updateAll(activity, statePlayer)
             val eqPreset = activity.getSharedPreferences("widget", android.content.Context.MODE_PRIVATE)
                 .getString("eqPreset", "original") ?: "original"
+            val qualityMap = LinkedHashMap<Int, Int>()
+            if (statePlayer.mediaMetadata.extras?.getBoolean("youtubeVideo") == true) {
+                for (g in statePlayer.currentTracks.groups) {
+                    if (g.type != C.TRACK_TYPE_VIDEO) continue
+                    for (i in 0 until g.length) {
+                        if (!g.isTrackSupported(i)) continue
+                        val fmt = g.getTrackFormat(i)
+                        val h = if (fmt.width > 0 && fmt.height > 0) minOf(fmt.width, fmt.height) else fmt.height
+                        if (h > 0) {
+                            val br = fmt.bitrate.coerceAtLeast(0)
+                            val prev = qualityMap[h] ?: -1
+                            if (br > prev) qualityMap[h] = br
+                        }
+                    }
+                }
+            }
+            val qualitiesArr = org.json.JSONArray()
+            qualityMap.entries.sortedByDescending { it.key }.forEach { (h, br) ->
+                qualitiesArr.put(org.json.JSONObject().put("height", h).put("bitrate", br))
+            }
             invoke.resolve(JSObject().put("id", statePlayer.currentMediaItem?.mediaId ?: "")
                 .put("title", statePlayer.mediaMetadata.title?.toString() ?: "")
                 .put("artist", statePlayer.mediaMetadata.artist?.toString() ?: "")
@@ -422,6 +492,8 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                 .put("speed", statePlayer.playbackParameters.speed.toDouble())
                 .put("videoWidth", statePlayer.videoSize.width)
                 .put("videoHeight", statePlayer.videoSize.height)
+                .put("qualities", qualitiesArr)
+                .put("selectedQuality", PlaybackService.selectedVideoQualityHeight)
                 .put("sleepEpoch", PlaybackService.sleepEpoch)
                 .put("sleepRemaining", ((PlaybackService.sleepUntil - SystemClock.elapsedRealtime()).coerceAtLeast(0) + 999) / 1000)
                 .put("eqPreset", eqPreset)

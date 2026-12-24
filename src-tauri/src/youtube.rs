@@ -2219,6 +2219,286 @@ impl YouTube {
         }
         videos
     }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CachedVideoOwner {
+    #[serde(default)]
+    channel_id: String,
+    #[serde(default)]
+    channel_name: String,
+    #[serde(default)]
+    channel_avatar: String,
+}
+
+const TV_AVATAR_MAP_KEY: &str = "yt:avatar_map";
+const TV_AVATAR_MAP_LIMIT: usize = 300;
+
+fn owner_lookup_key(v: &YtVideo) -> String {
+    let name = v.channel_name.trim().to_lowercase();
+    if !name.is_empty() && name != "youtube" {
+        format!("n:{name}")
+    } else {
+        format!("v:{}", v.id)
+    }
+}
+
+fn apply_cached_owners(
+    videos: &mut [YtVideo],
+    subs: &[Subscription],
+    owner_map: &HashMap<String, CachedVideoOwner>,
+) {
+    let sub_by_id: HashMap<&str, &Subscription> = subs
+        .iter()
+        .filter(|s| valid_channel_id(&s.channel_id))
+        .map(|s| (s.channel_id.as_str(), s))
+        .collect();
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    for s in subs {
+        let key = s.name.trim().to_lowercase();
+        if !key.is_empty() && key != "youtube" {
+            *name_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    let sub_by_name: HashMap<String, &Subscription> = subs
+        .iter()
+        .filter_map(|s| {
+            let key = s.name.trim().to_lowercase();
+            (name_counts.get(&key).copied() == Some(1)).then_some((key, s))
+        })
+        .collect();
+
+    for v in videos {
+        let sub_match = (!v.channel_id.is_empty())
+            .then(|| sub_by_id.get(v.channel_id.as_str()).copied())
+            .flatten()
+            .or_else(|| {
+                let key = v.channel_name.trim().to_lowercase();
+                if key.is_empty() || key == "youtube" {
+                    None
+                } else {
+                    sub_by_name.get(&key).copied()
+                }
+            });
+        if let Some(sub) = sub_match {
+            if v.channel_id.is_empty() && valid_channel_id(&sub.channel_id) {
+                v.channel_id = sub.channel_id.clone();
+            }
+            if (v.channel_name.is_empty() || v.channel_name == "YouTube") && !sub.name.is_empty() {
+                v.channel_name = sub.name.clone();
+            }
+            if v.channel_avatar.is_empty() && safe_artwork(&sub.avatar) {
+                v.channel_avatar = sub.avatar.clone();
+            }
+        }
+        if v.channel_avatar.is_empty() || v.channel_id.is_empty() || v.channel_name == "YouTube" {
+            let owner = (!v.channel_id.is_empty())
+                .then(|| owner_map.get(&format!("c:{}", v.channel_id)))
+                .flatten()
+                .or_else(|| owner_map.get(&owner_lookup_key(v)))
+                .or_else(|| owner_map.get(&format!("v:{}", v.id)));
+            if let Some(o) = owner {
+                if v.channel_id.is_empty() && valid_channel_id(&o.channel_id) {
+                    v.channel_id = o.channel_id.clone();
+                }
+                if (v.channel_name.is_empty() || v.channel_name == "YouTube")
+                    && !o.channel_name.is_empty()
+                    && o.channel_name != "YouTube"
+                {
+                    v.channel_name = o.channel_name.clone();
+                }
+                if v.channel_avatar.is_empty() && safe_artwork(&o.channel_avatar) {
+                    v.channel_avatar = o.channel_avatar.clone();
+                }
+            }
+        }
+    }
+}
+
+fn parse_next_video_owner(json: &serde_json::Value) -> Option<CachedVideoOwner> {
+    fn find_owner<'a>(v: &'a serde_json::Value) -> Option<&'a serde_json::Value> {
+        match v {
+            serde_json::Value::Object(map) => {
+                if let Some(o) = map.get("videoOwnerRenderer") {
+                    return Some(o);
+                }
+                for child in map.values() {
+                    if let Some(found) = find_owner(child) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            serde_json::Value::Array(arr) => {
+                for child in arr {
+                    if let Some(found) = find_owner(child) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+    let owner = find_owner(json)?;
+    let channel_name = owner
+        .pointer("/title/runs")
+        .and_then(serde_json::Value::as_array)
+        .map(|runs| {
+            runs.iter()
+                .filter_map(|r| r.get("text").and_then(serde_json::Value::as_str))
+                .collect::<String>()
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let channel_id = owner
+        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| valid_channel_id(id))
+        .unwrap_or_default()
+        .to_owned();
+    let channel_avatar = owner
+        .pointer("/thumbnail/thumbnails")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    let url = t.get("url").and_then(serde_json::Value::as_str)?;
+                    let fixed = if url.starts_with("//") {
+                        format!("https:{url}")
+                    } else {
+                        url.to_owned()
+                    };
+                    if fixed.len() > 2048 || !safe_artwork(&fixed) {
+                        return None;
+                    }
+                    let w = t.get("width").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                    Some((w, fixed))
+                })
+                .max_by_key(|(w, _)| *w)
+                .map(|(_, url)| url)
+        })
+        .unwrap_or_default();
+    if channel_id.is_empty() && channel_avatar.is_empty() && channel_name.is_empty() {
+        return None;
+    }
+    Some(CachedVideoOwner {
+        channel_id,
+        channel_name,
+        channel_avatar,
+    })
+}
+
+impl YouTube {
+    async fn enrich_tv_videos(&self, store: &Store, videos: &mut [YtVideo]) {
+        if videos.is_empty() {
+            return;
+        }
+        let subs = store.list_subscriptions().unwrap_or_default();
+        let mut owner_map: HashMap<String, CachedVideoOwner> = store
+            .cache_get(TV_AVATAR_MAP_KEY)
+            .ok()
+            .flatten()
+            .and_then(|(raw, _)| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+
+        apply_cached_owners(videos, &subs, &owner_map);
+
+        let mut seen_keys = HashSet::new();
+        let mut targets: Vec<(String, String)> = Vec::new();
+        for v in videos.iter() {
+            let needs = v.channel_avatar.is_empty()
+                || v.channel_id.is_empty()
+                || v.channel_name == "YouTube"
+                || v.channel_name.is_empty();
+            if !needs || !valid_video_id(&v.id) {
+                continue;
+            }
+            let key = owner_lookup_key(v);
+            if seen_keys.insert(key.clone()) {
+                targets.push((key, v.id.clone()));
+                if targets.len() >= 24 {
+                    break;
+                }
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+
+        let sem = Arc::new(Semaphore::new(8));
+        let mut set = tokio::task::JoinSet::new();
+        for (key, vid) in targets {
+            let sem = sem.clone();
+            let http = self.http.clone();
+            set.spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return (key, vid, None);
+                };
+                let body = serde_json::json!({
+                    "context": {
+                        "client": {
+                            "clientName": "WEB",
+                            "clientVersion": "2.20260101.00.00",
+                            "hl": "vi",
+                            "gl": "VN"
+                        }
+                    },
+                    "videoId": vid
+                });
+                let owner = match http
+                    .post(NEXT_API_URL)
+                    .timeout(Duration::from_secs(5))
+                    .header("Content-Type", "application/json")
+                    .header("Origin", "https://www.youtube.com")
+                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => r
+                        .json::<serde_json::Value>()
+                        .await
+                        .ok()
+                        .and_then(|j| parse_next_video_owner(&j)),
+                    _ => None,
+                };
+                (key, vid, owner)
+            });
+        }
+
+        let mut updated = false;
+        while let Some(Ok((key, vid, Some(owner)))) = set.join_next().await {
+            if !owner.channel_avatar.is_empty() || !owner.channel_id.is_empty() {
+                if !owner.channel_id.is_empty() {
+                    owner_map.insert(format!("c:{}", owner.channel_id), owner.clone());
+                }
+                if !owner.channel_name.is_empty() && owner.channel_name != "YouTube" {
+                    owner_map.insert(
+                        format!("n:{}", owner.channel_name.trim().to_lowercase()),
+                        owner.clone(),
+                    );
+                }
+                owner_map.insert(key, owner.clone());
+                owner_map.insert(format!("v:{vid}"), owner);
+                updated = true;
+            }
+        }
+        if updated {
+            apply_cached_owners(videos, &subs, &owner_map);
+            if owner_map.len() > TV_AVATAR_MAP_LIMIT {
+                let excess = owner_map.len() - TV_AVATAR_MAP_LIMIT;
+                let drop_keys: Vec<String> = owner_map.keys().take(excess).cloned().collect();
+                for k in drop_keys {
+                    owner_map.remove(&k);
+                }
+            }
+            if let Ok(raw) = serde_json::to_string(&owner_map) {
+                let _ = store.cache_put_raw(TV_AVATAR_MAP_KEY, &raw);
+            }
+        }
+    }
 
     pub async fn home_feed(
         &self,
@@ -2228,7 +2508,7 @@ impl YouTube {
     ) -> Result<YtFeedResult> {
         let tv_connected = yt_tv::is_connected(store);
         if tv_connected {
-            let tv_key = "yt:home:tv";
+            let tv_key = "yt:home:tv:v2";
             let tv_cache = cached::<YtFeedResult>(store, tv_key)?;
             if let Some((mut cached, true)) = tv_cache
                 .as_ref()
@@ -2239,7 +2519,8 @@ impl YouTube {
                 return Ok(cached);
             }
             match yt_tv::tv_home(&self.http, store, None).await {
-                Ok(res) if !res.videos.is_empty() => {
+                Ok(mut res) if !res.videos.is_empty() => {
+                    self.enrich_tv_videos(store, &mut res.videos).await;
                     let _ = store.cache_put_raw(
                         tv_key,
                         &serde_json::to_string(&res).map_err(|_| AppError::Storage)?,
@@ -2631,7 +2912,7 @@ impl YouTube {
         include_shorts: bool,
     ) -> Result<YtFeedResult> {
         if yt_tv::is_connected(store) {
-            let tv_key = "yt:subs:tv";
+            let tv_key = "yt:subs:tv:v2";
             let tv_cache = cached::<YtFeedResult>(store, tv_key)?;
             if let Some((mut cached, true)) = tv_cache
                 .as_ref()
@@ -2642,7 +2923,8 @@ impl YouTube {
                 return Ok(cached);
             }
             match yt_tv::tv_subscriptions(&self.http, store, None, 3).await {
-                Ok(res) if !res.videos.is_empty() => {
+                Ok(mut res) if !res.videos.is_empty() => {
+                    self.enrich_tv_videos(store, &mut res.videos).await;
                     let _ = store.cache_put_raw(
                         tv_key,
                         &serde_json::to_string(&res).map_err(|_| AppError::Storage)?,
@@ -3265,16 +3547,18 @@ impl YouTube {
         if tok.is_empty() || tok.len() > 2048 {
             return Err(AppError::InvalidInput);
         }
-        match kind {
+        let mut res = match kind {
             "home" => yt_tv::tv_home(&self.http, store, Some(tok)).await,
             "subscriptions" => yt_tv::tv_subscriptions(&self.http, store, Some(tok), 1).await,
             "music" => yt_tv::tv_music(&self.http, store, Some(tok)).await,
-            _ => Err(AppError::InvalidInput),
-        }
+            _ => return Err(AppError::InvalidInput),
+        }?;
+        self.enrich_tv_videos(store, &mut res.videos).await;
+        Ok(res)
     }
 
     pub async fn music_feed(&self, store: &Store, refresh: bool) -> Result<YtFeedResult> {
-        let key = "yt:music:tv";
+        let key = "yt:music:tv:v2";
         let cache = cached::<YtFeedResult>(store, key)?;
         if let Some((mut cached, true)) = cache
             .as_ref()
@@ -3285,7 +3569,8 @@ impl YouTube {
             return Ok(cached);
         }
         match yt_tv::tv_music(&self.http, store, None).await {
-            Ok(res) if !res.videos.is_empty() => {
+            Ok(mut res) if !res.videos.is_empty() => {
+                self.enrich_tv_videos(store, &mut res.videos).await;
                 let _ = store.cache_put_raw(
                     key,
                     &serde_json::to_string(&res).map_err(|_| AppError::Storage)?,
@@ -3806,6 +4091,70 @@ mod tests {
         assert_eq!(merged[0].published_at, Some(500));
         assert_eq!(merged[0].channel_avatar, "https://yt3.ggpht.com/bo");
         assert_eq!(merged[1].id, "stream00002");
+    }
+
+    #[test]
+    fn enriches_tv_videos_from_subscriptions_and_owner_cache() {
+        let subs = vec![
+            Subscription {
+                channel_id: "UCW286kAYFB3vJU_zdjGUKMw".into(),
+                name: "Dev Nguyen".into(),
+                avatar: "https://yt3.ggpht.com/dev=s88".into(),
+                handle: "@dev".into(),
+                subscribed_at: 1,
+            },
+            Subscription {
+                channel_id: "UC_DUP_1_000000000000000".into(),
+                name: "DupName".into(),
+                avatar: "https://yt3.ggpht.com/dup1=s88".into(),
+                handle: "".into(),
+                subscribed_at: 1,
+            },
+            Subscription {
+                channel_id: "UC_DUP_2_000000000000000".into(),
+                name: "DupName".into(),
+                avatar: "https://yt3.ggpht.com/dup2=s88".into(),
+                handle: "".into(),
+                subscribed_at: 1,
+            },
+        ];
+        let mut owner_map = HashMap::new();
+        owner_map.insert(
+            "n:min official".to_owned(),
+            CachedVideoOwner {
+                channel_id: "UCLFOZcEUPlwdc02FHkOpqkA".into(),
+                channel_name: "MIN OFFICIAL".into(),
+                channel_avatar: "https://yt3.ggpht.com/min=s88".into(),
+            },
+        );
+        owner_map.insert(
+            "v:aFeoi-wtGiE".to_owned(),
+            CachedVideoOwner {
+                channel_id: "UCFF85Rdo1MqYCFxfmByBOdw".into(),
+                channel_name: "Đỗ Kim Phúc".into(),
+                channel_avatar: "https://yt3.ggpht.com/dkp=s88".into(),
+            },
+        );
+        let mut v_sub = test_video("57sUPKFm6YU", "");
+        v_sub.channel_name = "dev nguyen".into();
+        let mut v_dup = test_video("dup00000001", "");
+        v_dup.channel_name = "DupName".into();
+        let mut v_cached_name = test_video("s0OMNH-N5D8", "");
+        v_cached_name.channel_name = "MIN OFFICIAL".into();
+        let mut v_generic = test_video("aFeoi-wtGiE", "");
+        v_generic.channel_name = "YouTube".into();
+
+        let mut list = vec![v_sub, v_dup, v_cached_name, v_generic];
+        apply_cached_owners(&mut list, &subs, &owner_map);
+
+        assert_eq!(list[0].channel_id, "UCW286kAYFB3vJU_zdjGUKMw");
+        assert_eq!(list[0].channel_avatar, "https://yt3.ggpht.com/dev=s88");
+        assert!(list[1].channel_avatar.is_empty());
+        assert_eq!(list[2].channel_id, "UCLFOZcEUPlwdc02FHkOpqkA");
+        assert_eq!(list[2].channel_avatar, "https://yt3.ggpht.com/min=s88");
+        assert_eq!(list[3].channel_id, "UCFF85Rdo1MqYCFxfmByBOdw");
+        assert_eq!(list[3].channel_name, "Đỗ Kim Phúc");
+        assert_eq!(list[3].channel_avatar, "https://yt3.ggpht.com/dkp=s88");
     }
 
     #[test]

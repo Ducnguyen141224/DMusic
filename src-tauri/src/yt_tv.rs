@@ -124,7 +124,15 @@ fn load_session(store: &Store) -> Option<StoredTvSession> {
 }
 
 fn clear_tv_feed_cache(store: &Store) {
-    for key in ["yt:home:tv", "yt:subs:tv", "yt:music:tv"] {
+    for key in [
+        "yt:home:tv",
+        "yt:subs:tv",
+        "yt:music:tv",
+        "yt:home:tv:v2",
+        "yt:subs:tv:v2",
+        "yt:music:tv:v2",
+        "yt:avatar_map",
+    ] {
         let _ = store.cache_delete(key);
     }
 }
@@ -1041,6 +1049,36 @@ fn parse_video_renderer(r: &Value) -> Option<YtVideo> {
     })
 }
 
+fn find_uc_browse_id(v: &Value) -> Option<String> {
+    match v {
+        Value::Object(map) => {
+            if let Some(id) = map
+                .get("browseEndpoint")
+                .and_then(|ep| ep.get("browseId"))
+                .and_then(Value::as_str)
+                .filter(|b| valid_channel_id(b))
+            {
+                return Some(id.to_owned());
+            }
+            for child in map.values() {
+                if let Some(found) = find_uc_browse_id(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                if let Some(found) = find_uc_browse_id(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn parse_tile_renderer(t: &Value) -> Option<YtVideo> {
     let id = t
         .get("contentId")
@@ -1064,17 +1102,35 @@ fn parse_tile_renderer(t: &Value) -> Option<YtVideo> {
         .pointer("/lines/1/lineRenderer/items")
         .and_then(Value::as_array);
     let channel_name = line0
-        .and_then(|items| items.first())
-        .and_then(|i| i.pointer("/lineItemRenderer/text"))
-        .map(extract_text)
-        .filter(|s| !s.is_empty())
+        .and_then(|items| {
+            items.iter().find_map(|i| {
+                let s = i
+                    .pointer("/lineItemRenderer/text")
+                    .or_else(|| i.pointer("/lineItemRenderer/badge/metadataBadgeRenderer/label"))
+                    .map(extract_text)
+                    .unwrap_or_default();
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
+        })
         .unwrap_or_else(|| "YouTube".to_owned());
     let channel_id = t
         .pointer("/onSelectCommand/browseEndpoint/browseId")
         .and_then(Value::as_str)
-        .filter(|b| b.starts_with("UC"))
-        .unwrap_or_default()
-        .to_owned();
+        .filter(|b| valid_channel_id(b))
+        .map(str::to_owned)
+        .or_else(|| t.get("onLongPressCommand").and_then(find_uc_browse_id))
+        .or_else(|| t.get("menu").and_then(find_uc_browse_id))
+        .or_else(|| t.get("metadata").and_then(find_uc_browse_id))
+        .or_else(|| t.get("onSelectCommand").and_then(find_uc_browse_id))
+        .unwrap_or_default();
+    let channel_avatar = t
+        .pointer("/header/tileHeaderRenderer/channelThumbnail")
+        .or_else(|| t.pointer("/metadata/tileMetadataRenderer/channelThumbnail"))
+        .or_else(|| t.get("channelThumbnail"))
+        .or_else(|| t.get("avatar"))
+        .and_then(best_json_thumb)
+        .unwrap_or_default();
     let stats_line = line1
         .map(|items| {
             items
@@ -1112,7 +1168,7 @@ fn parse_tile_renderer(t: &Value) -> Option<YtVideo> {
         title,
         channel_id,
         channel_name,
-        channel_avatar: String::new(),
+        channel_avatar,
         channel_verified: false,
         thumbnail: header_thumb,
         duration: if is_live { 0 } else { duration },
@@ -1466,5 +1522,42 @@ mod tests {
         assert_eq!(classify_poll_error("access_denied"), "denied");
         assert_eq!(classify_poll_error("unsupported_grant_type"), "error");
         assert_eq!(classify_poll_error("invalid_client"), "error");
+    }
+
+    #[test]
+    fn tile_renderer_extracts_nested_channel_id_and_avatar() {
+        let payload = json!({
+            "tileRenderer": {
+                "contentId": "s0OMNH-N5D8",
+                "header": {
+                    "tileHeaderRenderer": {
+                        "channelThumbnail": {
+                            "thumbnails": [{ "url": "https://yt3.ggpht.com/min=s88", "width": 88 }]
+                        }
+                    }
+                },
+                "metadata": {
+                    "tileMetadataRenderer": {
+                        "title": { "simpleText": "MV Moi" },
+                        "lines": [
+                            { "lineRenderer": { "items": [{ "lineItemRenderer": { "text": { "simpleText": "MIN OFFICIAL" } } }] } }
+                        ]
+                    }
+                },
+                "onSelectCommand": { "watchEndpoint": { "videoId": "s0OMNH-N5D8" } },
+                "menu": {
+                    "menuRenderer": {
+                        "items": [
+                            { "menuNavigationItemRenderer": { "navigationEndpoint": { "browseEndpoint": { "browseId": "UCLFOZcEUPlwdc02FHkOpqkA" } } } }
+                        ]
+                    }
+                }
+            }
+        });
+        let (vids, _) = parse_tv_page(&payload);
+        assert_eq!(vids.len(), 1);
+        assert_eq!(vids[0].channel_id, "UCLFOZcEUPlwdc02FHkOpqkA");
+        assert_eq!(vids[0].channel_avatar, "https://yt3.ggpht.com/min=s88");
+        assert_eq!(vids[0].channel_name, "MIN OFFICIAL");
     }
 }
