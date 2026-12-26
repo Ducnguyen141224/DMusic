@@ -151,16 +151,24 @@ export function PullToRefresh({
       finishPull();
     };
 
+    const onTouchCancel = () => {
+      if (!touchActive) return;
+      touchActive = false;
+      if (stateRef.current !== "refreshing") {
+        setPull(0, "idle");
+      }
+    };
+
     el.addEventListener("touchstart", onTouchStart, { passive: true });
     el.addEventListener("touchmove", onTouchMove, { passive: false });
     el.addEventListener("touchend", onTouchEnd, { passive: true });
-    el.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    el.addEventListener("touchcancel", onTouchCancel, { passive: true });
 
     return () => {
       el.removeEventListener("touchstart", onTouchStart);
       el.removeEventListener("touchmove", onTouchMove);
       el.removeEventListener("touchend", onTouchEnd);
-      el.removeEventListener("touchcancel", onTouchEnd);
+      el.removeEventListener("touchcancel", onTouchCancel);
     };
   }, [scrollRef, isTouchMobile]);
 

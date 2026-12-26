@@ -215,20 +215,24 @@ pub async fn system_insets(app: AppHandle) -> Result<serde_json::Value> {
 }
 
 #[tauri::command]
-pub async fn set_video_fullscreen(app: AppHandle, enabled: bool) -> Result<()> {
+pub async fn set_video_fullscreen(
+    app: AppHandle,
+    enabled: bool,
+    manual: Option<bool>,
+) -> Result<()> {
     #[cfg(target_os = "android")]
     {
         call(
             &app,
             "setVideoFullscreen",
-            serde_json::json!({ "enabled": enabled }),
+            serde_json::json!({ "enabled": enabled, "manual": manual.unwrap_or(true) }),
         )
         .await?;
         Ok(())
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (app, enabled);
+        let _ = (app, enabled, manual);
         Ok(())
     }
 }
@@ -259,6 +263,7 @@ pub async fn set_pip_state(
     playing: bool,
     aspect_width: u32,
     aspect_height: u32,
+    video_id: Option<String>,
 ) -> Result<()> {
     #[cfg(target_os = "android")]
     {
@@ -270,6 +275,7 @@ pub async fn set_pip_state(
                 "playing": playing,
                 "aspectWidth": aspect_width,
                 "aspectHeight": aspect_height,
+                "videoId": video_id.unwrap_or_default(),
             }),
         )
         .await?;
@@ -277,7 +283,7 @@ pub async fn set_pip_state(
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (app, active, playing, aspect_width, aspect_height);
+        let _ = (app, active, playing, aspect_width, aspect_height, video_id);
         Ok(())
     }
 }

@@ -39,9 +39,37 @@ import com.google.android.gms.common.api.Scope
 class DevicePlugin(private val activity: Activity) : Plugin(activity) {
     private val executor = ContextCompat.getMainExecutor(activity)
     private var controllerFuture: com.google.common.util.concurrent.ListenableFuture<MediaController>? = null
+    private var lastTracksRef: androidx.media3.common.Tracks? = null
+    private var lastTracksIsVideo: Boolean = false
+    private var lastQualitiesArr: org.json.JSONArray = org.json.JSONArray()
+
+    private fun releaseFailedController(target: com.google.common.util.concurrent.ListenableFuture<MediaController>?) {
+        if (target == null) return
+        if (controllerFuture === target) controllerFuture = null
+        runCatching { MediaController.releaseFuture(target) }
+    }
+
     private fun withPlayer(invoke: Invoke, action: (MediaController) -> Unit) {
-        val future = controllerFuture ?: MediaController.Builder(activity, SessionToken(activity, ComponentName(activity, PlaybackService::class.java))).buildAsync().also { controllerFuture = it }
-        future.addListener({ try { action(future.get()) } catch (_: Exception) { invoke.reject("media_unavailable") } }, executor)
+        var existing = controllerFuture
+        if (existing != null && existing.isCancelled) {
+            releaseFailedController(existing)
+            existing = null
+        } else if (existing != null && existing.isDone) {
+            val ctrl = runCatching { existing.get() }.getOrNull()
+            if (ctrl == null || !ctrl.isConnected) {
+                releaseFailedController(existing)
+                existing = null
+            }
+        }
+        val future = existing ?: MediaController.Builder(activity, SessionToken(activity, ComponentName(activity, PlaybackService::class.java))).buildAsync().also { controllerFuture = it }
+        future.addListener({
+            try {
+                action(future.get())
+            } catch (_: Exception) {
+                releaseFailedController(future)
+                invoke.reject("media_unavailable")
+            }
+        }, executor)
     }
     @Command
     fun systemInsets(invoke: Invoke) {
@@ -64,9 +92,11 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
     }
     @Command
     fun setVideoFullscreen(invoke: Invoke) {
-        val enabled = invoke.getArgs().optBoolean("enabled", false)
+        val args = invoke.getArgs()
+        val enabled = args.optBoolean("enabled", false)
+        val manual = args.optBoolean("manual", true)
         val main = MainActivity.instance ?: (activity as? MainActivity)
-        main?.setVideoFullscreen(enabled)
+        main?.setVideoFullscreen(enabled, manual)
         invoke.resolve()
     }
     @Command
@@ -84,7 +114,8 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
             active = args.optBoolean("active", false),
             playing = args.optBoolean("playing", false),
             aspectWidth = args.optInt("aspectWidth", 16),
-            aspectHeight = args.optInt("aspectHeight", 9)
+            aspectHeight = args.optInt("aspectHeight", 9),
+            videoId = args.optString("videoId", "")
         )
         invoke.resolve()
     }
@@ -486,26 +517,34 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
             if (!skipWidget) DMusicWidget.updateAll(activity, statePlayer)
             val eqPreset = activity.getSharedPreferences("widget", android.content.Context.MODE_PRIVATE)
                 .getString("eqPreset", "original") ?: "original"
-            val qualityMap = LinkedHashMap<Int, Int>()
-            if (statePlayer.mediaMetadata.extras?.getBoolean("youtubeVideo") == true) {
-                for (g in statePlayer.currentTracks.groups) {
-                    if (g.type != C.TRACK_TYPE_VIDEO) continue
-                    for (i in 0 until g.length) {
-                        if (!g.isTrackSupported(i)) continue
-                        val fmt = g.getTrackFormat(i)
-                        val h = if (fmt.width > 0 && fmt.height > 0) minOf(fmt.width, fmt.height) else fmt.height
-                        if (h > 0) {
-                            val br = fmt.bitrate.coerceAtLeast(0)
-                            val prev = qualityMap[h] ?: -1
-                            if (br > prev) qualityMap[h] = br
+            val isYtVideo = statePlayer.mediaMetadata.extras?.getBoolean("youtubeVideo") == true
+            val curTracks = statePlayer.currentTracks
+            if (curTracks !== lastTracksRef || isYtVideo != lastTracksIsVideo) {
+                lastTracksRef = curTracks
+                lastTracksIsVideo = isYtVideo
+                val qualityMap = LinkedHashMap<Int, Int>()
+                if (isYtVideo) {
+                    for (g in curTracks.groups) {
+                        if (g.type != C.TRACK_TYPE_VIDEO) continue
+                        for (i in 0 until g.length) {
+                            if (!g.isTrackSupported(i)) continue
+                            val fmt = g.getTrackFormat(i)
+                            val h = if (fmt.width > 0 && fmt.height > 0) minOf(fmt.width, fmt.height) else fmt.height
+                            if (h > 0) {
+                                val br = fmt.bitrate.coerceAtLeast(0)
+                                val prev = qualityMap[h] ?: -1
+                                if (br > prev) qualityMap[h] = br
+                            }
                         }
                     }
                 }
+                val rebuilt = org.json.JSONArray()
+                qualityMap.entries.sortedByDescending { it.key }.forEach { (h, br) ->
+                    rebuilt.put(org.json.JSONObject().put("height", h).put("bitrate", br))
+                }
+                lastQualitiesArr = rebuilt
             }
-            val qualitiesArr = org.json.JSONArray()
-            qualityMap.entries.sortedByDescending { it.key }.forEach { (h, br) ->
-                qualitiesArr.put(org.json.JSONObject().put("height", h).put("bitrate", br))
-            }
+            val qualitiesArr = lastQualitiesArr
             invoke.resolve(JSObject().put("id", statePlayer.currentMediaItem?.mediaId ?: "")
                 .put("title", statePlayer.mediaMetadata.title?.toString() ?: "")
                 .put("artist", statePlayer.mediaMetadata.artist?.toString() ?: "")

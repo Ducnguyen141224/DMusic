@@ -88,6 +88,7 @@ import {
   MAX_YT_TABS,
   navigateActiveTab,
   parseYouTubeUrlInput,
+  retreatPlayingVideo,
   saveVideoPosition,
   selectTab,
   setPlayingTab,
@@ -125,6 +126,26 @@ import { YouTubeWatchView } from "./youtube/YouTubeWatchView";
 import { YouTubeLiveChat } from "./YouTubeLiveChat";
 
 const DEFAULT_YT_AUTOPLAY = true;
+
+function putBoundedRecord<T>(
+  prev: Record<string, T>,
+  entries: Array<[string, T]>,
+  max: number,
+): Record<string, T> {
+  if (!entries.length) return prev;
+  const next: Record<string, T> = { ...prev };
+  for (const [k, v] of entries) {
+    if (Object.prototype.hasOwnProperty.call(next, k)) delete next[k];
+    next[k] = v;
+  }
+  const keys = Object.keys(next);
+  if (keys.length > max) {
+    for (let i = 0; i < keys.length - max; i++) {
+      delete next[keys[i]];
+    }
+  }
+  return next;
+}
 
 function isPhoneViewport(): boolean {
   if (typeof window === "undefined") return false;
@@ -245,7 +266,15 @@ export const YouTubeView = memo(function YouTubeView({
     route.kind === "watch" &&
     route.video.id === watching?.id;
   const [legacyOAuthPresent, setLegacyOAuthPresent] = useState(false);
-  const channelInFlightRef = useRef<Set<string>>(new Set());
+  const channelInFlightMapRef = useRef(new Map<string, Promise<YtChannelPage>>());
+  const activeChannelIdRef = useRef<string | null>(null);
+  activeChannelIdRef.current = activeRouteChannelId;
+  const tabScrollTopsRef = useRef(new Map<string, number>());
+  const tvLoginEpochRef = useRef<number | null>(null);
+  const closeAnimTimerRef = useRef<number | null>(null);
+  const miniEnterTimerRef = useRef<number | null>(null);
+  const [closingMini, setClosingMini] = useState(false);
+  const [minimizingEnter, setMinimizingEnter] = useState(false);
 
   const [isMobile, setIsMobile] = useState(() => isPhoneViewport());
   const [sidebarOpen, setSidebarOpen] = useState(() =>
@@ -317,6 +346,7 @@ export const YouTubeView = memo(function YouTubeView({
     height: number;
     clipTop: number;
     clipBottom: number;
+    offscreen?: boolean;
   } | null>(null);
   const [drawerBounds, setDrawerBounds] = useState<{
     left: number;
@@ -330,6 +360,7 @@ export const YouTubeView = memo(function YouTubeView({
   const miniPortalHostRef = useRef<HTMLDivElement>(null);
   const miniSurfaceTickRef = useRef<() => void>(() => {});
   const miniSurfaceAnimRef = useRef<(ms?: number) => void>(() => {});
+  const miniSurfaceReleaseRef = useRef<() => void>(() => {});
   const miniSnapTimerRef = useRef<number | null>(null);
   const playerSlotRef = useRef<HTMLDivElement>(null);
   const chromeRef = useRef<HTMLDivElement>(null);
@@ -568,7 +599,59 @@ export const YouTubeView = memo(function YouTubeView({
     setTvPolling(false);
   }, []);
 
-  useEffect(() => () => stopTvPoll(), [stopTvPoll]);
+  const cancelTvLogin = useCallback(() => {
+    stopTvPoll();
+    tvLoginEpochRef.current = null;
+    setTvLoginCode(null);
+    if (native) {
+      void backend.ytTvCancelLogin().catch(() => {});
+    }
+  }, [stopTvPoll]);
+
+  const enterMinimizedSmooth = useCallback(() => {
+    setMinimized((wasMinimized) => {
+      if (!wasMinimized) {
+        if (miniEnterTimerRef.current) window.clearTimeout(miniEnterTimerRef.current);
+        setMinimizingEnter(true);
+        miniEnterTimerRef.current = window.setTimeout(() => {
+          miniEnterTimerRef.current = null;
+          setMinimizingEnter(false);
+        }, 210);
+      }
+      return true;
+    });
+    setSlotRect(null);
+  }, []);
+
+  const saveCurrentTabScroll = useCallback(() => {
+    const mainEl = document.getElementById("main-content");
+    if (!mainEl) return;
+    tabScrollTopsRef.current.set(tabsStateRef.current.activeTabId, mainEl.scrollTop);
+  }, []);
+
+  const restoreTabScroll = useCallback(
+    (tabId: string) => {
+      const target = tabScrollTopsRef.current.get(tabId) ?? 0;
+      if (target <= 0) {
+        onScrollToTop();
+        return;
+      }
+      requestAnimationFrame(() => {
+        const mainEl = document.getElementById("main-content");
+        if (mainEl) mainEl.scrollTop = target;
+      });
+    },
+    [onScrollToTop],
+  );
+
+  useEffect(
+    () => () => {
+      stopTvPoll();
+      if (closeAnimTimerRef.current) window.clearTimeout(closeAnimTimerRef.current);
+      if (miniEnterTimerRef.current) window.clearTimeout(miniEnterTimerRef.current);
+    },
+    [stopTvPoll],
+  );
   useEffect(
     () => () => {
       if (hoverPrefetchTimerRef.current) {
@@ -674,7 +757,11 @@ export const YouTubeView = memo(function YouTubeView({
     try {
       const gen = tvPollGenRef.current;
       const code = await backend.ytTvStartLogin();
-      if (tvPollGenRef.current !== gen) return;
+      if (tvPollGenRef.current !== gen) {
+        void backend.ytTvCancelLogin().catch(() => {});
+        return;
+      }
+      tvLoginEpochRef.current = code.loginEpoch || null;
       setTvLoginCode(code);
       setTvPolling(true);
       void backend.openExternalUrl(code.verificationUrl).catch(() => {
@@ -684,10 +771,20 @@ export const YouTubeView = memo(function YouTubeView({
       const pollOnce = async () => {
         if (tvPollGenRef.current !== gen) return;
         try {
-          const res = await backend.ytTvPollLogin(code.deviceCode);
+          const res = await backend.ytTvPollLogin(
+            code.deviceCode,
+            tvLoginEpochRef.current ?? undefined,
+          );
           if (tvPollGenRef.current !== gen) return;
+          if (res.status === "cancelled") {
+            stopTvPoll();
+            tvLoginEpochRef.current = null;
+            setTvLoginCode(null);
+            return;
+          }
           if (res.status === "approved") {
             stopTvPoll();
+            tvLoginEpochRef.current = null;
             setTvLoginCode(null);
             const loginGen = tvPollGenRef.current;
             const nextStatus = await backend.ytTvStatus();
@@ -960,13 +1057,11 @@ export const YouTubeView = memo(function YouTubeView({
     async (channelIdOrUrl: string, refresh = false) => {
       if (!channelIdOrUrl) return;
       const inflightKey = `${channelIdOrUrl}:${refresh ? "1" : "0"}`;
-      if (!refresh && channelInFlightRef.current.has(inflightKey)) return;
-      channelInFlightRef.current.add(inflightKey);
-      const request = ++channelReqRef.current;
-      setChannelError("");
-      setChannelLoading(true);
+      if (activeChannelIdRef.current === channelIdOrUrl) {
+        setChannelError("");
+        setChannelLoading(true);
+      }
       if (!native) {
-        channelInFlightRef.current.delete(inflightKey);
         const match =
           DEMO_VIDEOS.find((v) => v.channelId === channelIdOrUrl) ??
           DEMO_VIDEOS[0];
@@ -985,30 +1080,52 @@ export const YouTubeView = memo(function YouTubeView({
           videos: DEMO_VIDEOS.filter((v) => v.channelId === match.channelId),
           source: "live",
         };
-        setChannelPages((prev) => ({
-          ...prev,
-          [channelIdOrUrl]: demoPage,
-          [demoPage.channel.id]: demoPage,
-        }));
-        setChannelLoading(false);
+        setChannelPages((prev) =>
+          putBoundedRecord(
+            prev,
+            [
+              [channelIdOrUrl, demoPage],
+              [demoPage.channel.id, demoPage],
+            ],
+            16,
+          ),
+        );
+        if (activeChannelIdRef.current === channelIdOrUrl) setChannelLoading(false);
         return;
       }
+
+      let promise = channelInFlightMapRef.current.get(inflightKey);
       const liveRequest = ++liveEvidenceRequest.current;
+      if (!promise) {
+        promise = backend.ytChannel(channelIdOrUrl, refresh);
+        channelInFlightMapRef.current.set(inflightKey, promise);
+      }
       try {
-        const page = await backend.ytChannel(channelIdOrUrl, refresh);
-        if (request === channelReqRef.current) {
-          setChannelPages((prev) => ({
-            ...prev,
-            [channelIdOrUrl]: page,
-            [page.channel.id]: page,
-          }));
-          cacheChannelPill(page, liveRequest);
+        const page = await promise;
+        setChannelPages((prev) =>
+          putBoundedRecord(
+            prev,
+            [
+              [channelIdOrUrl, page],
+              [page.channel.id, page],
+            ],
+            16,
+          ),
+        );
+        cacheChannelPill(page, liveRequest);
+        if (activeChannelIdRef.current === channelIdOrUrl) {
+          setChannelError("");
+          setChannelLoading(false);
         }
       } catch (e) {
-        if (request === channelReqRef.current) setChannelError(backendMessage(e));
+        if (activeChannelIdRef.current === channelIdOrUrl) {
+          setChannelError(backendMessage(e));
+          setChannelLoading(false);
+        }
       } finally {
-        channelInFlightRef.current.delete(inflightKey);
-        if (request === channelReqRef.current) setChannelLoading(false);
+        if (channelInFlightMapRef.current.get(inflightKey) === promise) {
+          channelInFlightMapRef.current.delete(inflightKey);
+        }
       }
     },
     [cacheChannelPill],
@@ -1227,6 +1344,13 @@ export const YouTubeView = memo(function YouTubeView({
     video: YtVideo,
     opts?: { fromHistory?: boolean; inNewTab?: boolean },
   ) {
+    if (closeAnimTimerRef.current) {
+      window.clearTimeout(closeAnimTimerRef.current);
+      closeAnimTimerRef.current = null;
+    }
+    setClosingMini(false);
+    setMinimizingEnter(false);
+    saveCurrentTabScroll();
     openVideoEpoch.current = androidSleepFence.capture();
     onPauseAudio();
     onScrollToTop();
@@ -1294,36 +1418,45 @@ export const YouTubeView = memo(function YouTubeView({
 
   function openChannel(channelIdOrUrl: string, name?: string, inNewTab = false) {
     if (!channelIdOrUrl) return;
-    onScrollToTop();
-    setWatchDrawerOpen(false);
+    saveCurrentTabScroll();
     const nextRoute: YtTabRoute = {
       kind: "channel",
       channelId: channelIdOrUrl,
       channelName: name,
     };
-    if (watching && !minimized && !inNewTab) {
-      setMinimized(true);
-      setSlotRect(null);
-    }
     if (inNewTab) {
-      if (watching && !minimized) {
-        setMinimized(true);
-        setSlotRect(null);
+      const res = tryAddTab(withSavedResumeTime(tabsStateRef.current), nextRoute, true);
+      if (!res.added) {
+        onNotify(`Đã đạt giới hạn ${MAX_YT_TABS} tab YouTube.`);
+        return;
       }
-      setTabsState((prev) => addTab(withSavedResumeTime(prev), nextRoute, true));
-    } else {
-      setTabsState((prev) => navigateActiveTab(withSavedResumeTime(prev), nextRoute));
+      onScrollToTop();
+      setWatchDrawerOpen(false);
+      activeChannelIdRef.current = channelIdOrUrl;
+      if (watching && !minimized) {
+        enterMinimizedSmooth();
+      }
+      setTabsState(res.state);
+      void fetchChannelIntoState(channelIdOrUrl, false);
+      return;
     }
+    onScrollToTop();
+    setWatchDrawerOpen(false);
+    activeChannelIdRef.current = channelIdOrUrl;
+    if (watching && !minimized) {
+      enterMinimizedSmooth();
+    }
+    setTabsState((prev) => navigateActiveTab(withSavedResumeTime(prev), nextRoute));
     void fetchChannelIntoState(channelIdOrUrl, false);
   }
 
   function navigateToSection(section: YtSection, category?: string) {
+    saveCurrentTabScroll();
     onScrollToTop();
     setWatchDrawerOpen(false);
     setSelectedChannelId(null);
     if (watching && !minimized) {
-      setMinimized(true);
-      setSlotRect(null);
+      enterMinimizedSmooth();
     }
     setTabsState((prev) =>
       navigateActiveTab(withSavedResumeTime(prev), {
@@ -1362,9 +1495,9 @@ export const YouTubeView = memo(function YouTubeView({
       return;
     }
     recordLocalSearch(trimmed);
+    saveCurrentTabScroll();
     if (watching && !minimized) {
-      setMinimized(true);
-      setSlotRect(null);
+      enterMinimizedSmooth();
     }
     onScrollToTop();
     setTabsState((prev) =>
@@ -1383,10 +1516,10 @@ export const YouTubeView = memo(function YouTubeView({
       onNotify(`Đã đạt giới hạn ${MAX_YT_TABS} tab YouTube.`);
       return;
     }
+    saveCurrentTabScroll();
     if (watching && !minimized) {
       persistCurrentPlayingWatchProgress();
-      setMinimized(true);
-      setSlotRect(null);
+      enterMinimizedSmooth();
     }
     setTabsState((prev) =>
       addTab(
@@ -1401,12 +1534,13 @@ export const YouTubeView = memo(function YouTubeView({
   function handleSelectTab(tabId: string) {
     const target = tabsStateRef.current.tabs.find((t) => t.id === tabId);
     if (!target) return;
+    saveCurrentTabScroll();
     setWatchDrawerOpen(false);
     if (target.route.kind === "watch") {
       if (target.id === tabsStateRef.current.playingTabId) {
         setTabsState((prev) => selectTab(prev, tabId));
         setMinimized(false);
-        onScrollToTop();
+        restoreTabScroll(tabId);
       } else {
         openVideoEpoch.current = androidSleepFence.capture();
         persistCurrentPlayingWatchProgress();
@@ -1423,14 +1557,19 @@ export const YouTubeView = memo(function YouTubeView({
     }
     persistCurrentPlayingWatchProgress();
     if (watching && !minimized) {
-      setMinimized(true);
-      setSlotRect(null);
+      enterMinimizedSmooth();
     }
     setTabsState((prev) => selectTab(withSavedResumeTime(prev), tabId));
-    onScrollToTop();
+    restoreTabScroll(tabId);
   }
 
   const restorePlayingVideo = useCallback(() => {
+    if (closeAnimTimerRef.current) {
+      window.clearTimeout(closeAnimTimerRef.current);
+      closeAnimTimerRef.current = null;
+    }
+    setClosingMini(false);
+    setMinimizingEnter(false);
     setTabsState((prev) => {
       const pv = prev.playingVideo;
       if (!pv) return prev;
@@ -1451,8 +1590,19 @@ export const YouTubeView = memo(function YouTubeView({
     onScrollToTop();
   }, [onRestoreTab, onScrollToTop, withSavedResumeTime]);
 
-  function closeWatch() {
-    persistCurrentPlayingWatchProgress();
+  function finalizeCloseWatch(snapshotPos?: number, snapshotVideoId?: string) {
+    if (closeAnimTimerRef.current) {
+      window.clearTimeout(closeAnimTimerRef.current);
+      closeAnimTimerRef.current = null;
+    }
+    setClosingMini(false);
+    setMinimizingEnter(false);
+    const snapBefore = tabsStateRef.current;
+    const savedPos =
+      typeof snapshotPos === "number"
+        ? snapshotPos
+        : youtubeTimeStore.getSnapshot().position;
+    const savedVidId = snapshotVideoId ?? snapBefore.playingVideo?.id ?? "";
     playerCtrlRef.current?.pause();
     playerCtrlRef.current = null;
     onPlaybackChange?.(null);
@@ -1468,27 +1618,64 @@ export const YouTubeView = memo(function YouTubeView({
     setPlayerFullscreen(false);
     setSlotRect(null);
     if (miniPortalHostRef.current) {
-      miniPortalHostRef.current.classList.remove("is-dragging", "is-snapping");
+      miniPortalHostRef.current.classList.remove("is-dragging", "is-snapping", "is-closing", "is-minimizing-enter");
       miniPortalHostRef.current.style.transform = "";
     }
     setWatchDetail(null);
     watchHistoryRef.current = [];
     setHasPrevVideo(false);
     lastWatchSyncRef.current = "";
-    setTabsState((prev) => setPlayingTab(withSavedResumeTime(prev), null));
+    setTabsState((prev) => {
+      const saved =
+        savedVidId && savedPos > 2 && Number.isFinite(savedPos)
+          ? saveVideoPosition(prev, savedVidId, savedPos)
+          : prev;
+      return setPlayingTab(saved, null);
+    });
+    clearHoleCutouts();
     document.documentElement.classList.remove("yt-is-fullscreen", "yt-native-hole");
     if (android) {
       void backend.setVideoFullscreen(false).catch(() => {});
-      void backend.setPipState(false, false, 16, 9).catch(() => {});
+      void backend.setPipState(false, false, 16, 9, "").catch(() => {});
     }
   }
 
+  function closeWatch() {
+    persistCurrentPlayingWatchProgress();
+    const savedPos = youtubeTimeStore.getSnapshot().position;
+    const savedVidId = tabsStateRef.current.playingVideo?.id ?? "";
+    playerCtrlRef.current?.pause();
+    clearHoleCutouts();
+    if (android && minimized) {
+      miniSurfaceReleaseRef.current();
+      void backend.setPipState(false, false, 16, 9, "").catch(() => {});
+      setClosingMini(true);
+      if (closeAnimTimerRef.current) window.clearTimeout(closeAnimTimerRef.current);
+      closeAnimTimerRef.current = window.setTimeout(() => {
+        finalizeCloseWatch(savedPos, savedVidId);
+      }, 135);
+      return;
+    }
+    finalizeCloseWatch(savedPos, savedVidId);
+  }
+
   function handleCloseTab(tabId: string) {
+    if (closeAnimTimerRef.current) {
+      window.clearTimeout(closeAnimTimerRef.current);
+      closeAnimTimerRef.current = null;
+    }
+    setClosingMini(false);
+    tabScrollTopsRef.current.delete(tabId);
     const willClosePlaying = tabsStateRef.current.playingTabId === tabId;
+    const savedPos = youtubeTimeStore.getSnapshot().position;
+    const savedVidId = tabsStateRef.current.playingVideo?.id ?? "";
     if (willClosePlaying) {
       persistCurrentPlayingWatchProgress();
     }
-    const baseState = withSavedResumeTime(tabsStateRef.current);
+    const baseState =
+      willClosePlaying && savedVidId && savedPos > 2 && Number.isFinite(savedPos)
+        ? saveVideoPosition(tabsStateRef.current, savedVidId, savedPos)
+        : withSavedResumeTime(tabsStateRef.current);
     const { state: next, closedPlayingTab } = closeTab(baseState, tabId);
     if (closedPlayingTab) {
       playerCtrlRef.current?.pause();
@@ -1506,17 +1693,18 @@ export const YouTubeView = memo(function YouTubeView({
       setPlayerFullscreen(false);
       setSlotRect(null);
       if (miniPortalHostRef.current) {
-        miniPortalHostRef.current.classList.remove("is-dragging", "is-snapping");
+        miniPortalHostRef.current.classList.remove("is-dragging", "is-snapping", "is-closing", "is-minimizing-enter");
         miniPortalHostRef.current.style.transform = "";
       }
       setWatchDetail(null);
       watchHistoryRef.current = [];
       setHasPrevVideo(false);
       lastWatchSyncRef.current = "";
+      clearHoleCutouts();
       document.documentElement.classList.remove("yt-is-fullscreen", "yt-native-hole");
       if (android) {
         void backend.setVideoFullscreen(false).catch(() => {});
-        void backend.setPipState(false, false, 16, 9).catch(() => {});
+        void backend.setPipState(false, false, 16, 9, "").catch(() => {});
       }
     } else {
       const nextActive = next.tabs.find((t) => t.id === next.activeTabId);
@@ -1528,6 +1716,7 @@ export const YouTubeView = memo(function YouTubeView({
   }
 
   function handleHistoryBack() {
+    saveCurrentTabScroll();
     const saved = withSavedResumeTime(tabsStateRef.current);
     const next = goBackInActiveTab(saved);
     if (next === saved) return;
@@ -1536,13 +1725,13 @@ export const YouTubeView = memo(function YouTubeView({
     if (nextActive?.route.kind === "watch" && nextActive.id === next.playingTabId) {
       setMinimized(false);
     } else if (watching && !minimized) {
-      setMinimized(true);
-      setSlotRect(null);
+      enterMinimizedSmooth();
     }
-    onScrollToTop();
+    restoreTabScroll(next.activeTabId);
   }
 
   function handleHistoryForward() {
+    saveCurrentTabScroll();
     const saved = withSavedResumeTime(tabsStateRef.current);
     const next = goForwardInActiveTab(saved);
     if (next === saved) return;
@@ -1551,10 +1740,9 @@ export const YouTubeView = memo(function YouTubeView({
     if (nextActive?.route.kind === "watch" && nextActive.id === next.playingTabId) {
       setMinimized(false);
     } else if (watching && !minimized) {
-      setMinimized(true);
-      setSlotRect(null);
+      enterMinimizedSmooth();
     }
-    onScrollToTop();
+    restoreTabScroll(next.activeTabId);
   }
 
   useEffect(() => {
@@ -1636,9 +1824,15 @@ export const YouTubeView = memo(function YouTubeView({
   function playPreviousVideo() {
     const prev = watchHistoryRef.current.pop();
     setHasPrevVideo(watchHistoryRef.current.length > 0);
-    if (prev) {
+    if (!prev) return;
+    if (watchingOnActiveTab && !minimized) {
       openWatch(prev, { fromHistory: true });
+      return;
     }
+    openVideoEpoch.current = androidSleepFence.capture();
+    persistCurrentPlayingWatchProgress();
+    setTabsState((state) => retreatPlayingVideo(withSavedResumeTime(state), prev));
+    recordLocalWatch(prev, 0);
   }
 
   useEffect(() => {
@@ -1657,10 +1851,9 @@ export const YouTubeView = memo(function YouTubeView({
 
   useEffect(() => {
     if ((!activeTab || !watchingOnActiveTab) && watching && !minimized) {
-      setMinimized(true);
-      setSlotRect(null);
+      enterMinimizedSmooth();
     }
-  }, [activeTab, watchingOnActiveTab, watching, minimized]);
+  }, [activeTab, watchingOnActiveTab, watching, minimized, enterMinimizedSmooth]);
 
   useEffect(() => {
     return () => {
@@ -1684,11 +1877,22 @@ export const YouTubeView = memo(function YouTubeView({
         ?.getBoundingClientRect();
       const chromeRect = chromeRef.current?.getBoundingClientRect();
       const topBound = Math.max(mainRect?.top ?? 0, chromeRect?.bottom ?? 0);
-      const clipTop = Math.max(0, topBound - r.top);
-      const clipBottom = mainRect ? Math.max(0, r.bottom - mainRect.bottom) : 0;
+      const bottomBound = mainRect?.bottom ?? window.innerHeight;
+      const offscreen = r.bottom <= topBound || r.top >= bottomBound;
+      if (offscreen) {
+        setSlotRect((prev) =>
+          prev?.offscreen
+            ? prev
+            : { left: 0, top: 0, width: 0, height: 0, clipTop: 0, clipBottom: 0, offscreen: true },
+        );
+        return;
+      }
+      const clipTop = Math.min(r.height, Math.max(0, topBound - r.top));
+      const clipBottom = mainRect ? Math.min(r.height, Math.max(0, r.bottom - mainRect.bottom)) : 0;
       setSlotRect((prev) => {
         if (
           prev &&
+          !prev.offscreen &&
           Math.abs(prev.left - r.left) < 0.5 &&
           Math.abs(prev.top - r.top) < 0.5 &&
           Math.abs(prev.width - r.width) < 0.5 &&
@@ -1705,6 +1909,7 @@ export const YouTubeView = memo(function YouTubeView({
           height: r.height,
           clipTop,
           clipBottom,
+          offscreen: false,
         };
       });
     };
@@ -1753,8 +1958,7 @@ export const YouTubeView = memo(function YouTubeView({
     if (!tvLoginCode) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        stopTvPoll();
-        setTvLoginCode(null);
+        cancelTvLogin();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -1762,7 +1966,7 @@ export const YouTubeView = memo(function YouTubeView({
       window.removeEventListener("keydown", onKeyDown);
       document.documentElement.classList.remove("yt-suppress-tv-modal");
     };
-  }, [tvLoginCode, stopTvPoll]);
+  }, [tvLoginCode, cancelTvLogin]);
 
   useBackHandler(() => {
     if (!activeTab) return false;
@@ -1771,14 +1975,12 @@ export const YouTubeView = memo(function YouTubeView({
       return true;
     }
     if (tvLoginCode) {
-      stopTvPoll();
-      setTvLoginCode(null);
+      cancelTvLogin();
       return true;
     }
     if (watching && watchingOnActiveTab && !minimized) {
       persistCurrentPlayingWatchProgress();
-      setMinimized(true);
-      setSlotRect(null);
+      enterMinimizedSmooth();
       setTabsState((prev) => {
         let next = withSavedResumeTime(prev);
         for (let i = 0; i < 24; i++) {
@@ -1882,7 +2084,9 @@ export const YouTubeView = memo(function YouTubeView({
           return;
         }
         if (batch && Object.keys(batch).length > 0) {
-          setDeArrowMap((prev) => ({ ...prev, ...batch }));
+          setDeArrowMap((prev) =>
+            putBoundedRecord(prev, Object.entries(batch), 200),
+          );
         }
       })
       .catch(() => {
@@ -2501,7 +2705,7 @@ export const YouTubeView = memo(function YouTubeView({
     ? {}
     : minimized
       ? {}
-      : slotRect
+      : slotRect && !slotRect.offscreen
         ? {
             left: `${slotRect.left}px`,
             top: `${slotRect.top}px`,
@@ -2605,8 +2809,7 @@ export const YouTubeView = memo(function YouTubeView({
             role="presentation"
             onClick={(e) => {
               if (e.target === e.currentTarget) {
-                stopTvPoll();
-                setTvLoginCode(null);
+                cancelTvLogin();
               }
             }}
           >
@@ -2622,10 +2825,7 @@ export const YouTubeView = memo(function YouTubeView({
                   type="button"
                   className="yt-st-icon-btn"
                   aria-label="Hủy kết nối YouTube TV"
-                  onClick={() => {
-                    stopTvPoll();
-                    setTvLoginCode(null);
-                  }}
+                  onClick={cancelTvLogin}
                 >
                   <X size={15} />
                 </button>
@@ -2746,7 +2946,7 @@ export const YouTubeView = memo(function YouTubeView({
         createPortal(
           <div
             ref={miniPortalHostRef}
-            className={`yt-player-portal-host is-st-watch ${minimized ? "is-minimized" : "is-full"} ${playerFullscreen ? "is-fs" : ""}`}
+            className={`yt-player-portal-host is-st-watch ${minimized ? "is-minimized" : "is-full"} ${minimized && minimizingEnter ? "is-minimizing-enter" : ""} ${closingMini ? "is-closing" : ""} ${playerFullscreen ? "is-fs" : ""}`}
             data-corner={minimized ? miniCorner : undefined}
             style={portalStyle}
             onClick={
@@ -2912,6 +3112,7 @@ export const YouTubeView = memo(function YouTubeView({
               onSignIn={() => void startTvLogin()}
               miniSurfaceTickRef={miniSurfaceTickRef}
               miniSurfaceAnimRef={miniSurfaceAnimRef}
+              miniSurfaceReleaseRef={miniSurfaceReleaseRef}
               accent={accent}
               chapters={watchDetail?.chapters ?? []}
               upNext={watchUpNext}
@@ -2924,9 +3125,9 @@ export const YouTubeView = memo(function YouTubeView({
               pauseSignal={pauseSignal}
               controlRef={playerCtrlRef}
               onPlaybackChange={onPlaybackChange}
-              onBack={() => setMinimized(true)}
+              onBack={enterMinimizedSmooth}
               onClose={closeWatch}
-              onMinimize={() => setMinimized(true)}
+              onMinimize={enterMinimizedSmooth}
               onExpand={() => {
                 if (Date.now() - miniSuppressExpandRef.current < 260) return;
                 restorePlayingVideo();
@@ -2974,13 +3175,28 @@ const HOLE_CUTOUT_SELECTORS = [
   ".mobile-nav",
 ] as const;
 
+const holeCutoutCache = new Map<string, HTMLElement>();
+
+function getHoleCutoutElements(): HTMLElement[] {
+  const els: HTMLElement[] = [];
+  for (const sel of HOLE_CUTOUT_SELECTORS) {
+    let el = holeCutoutCache.get(sel);
+    if (!el || !el.isConnected) {
+      el = document.querySelector<HTMLElement>(sel) ?? undefined;
+      if (el) holeCutoutCache.set(sel, el);
+      else holeCutoutCache.delete(sel);
+    }
+    if (el) els.push(el);
+  }
+  return els;
+}
+
 function clearHoleCutouts() {
   if (document.documentElement.classList.contains("yt-native-hole")) {
     document.documentElement.classList.remove("yt-native-hole");
   }
-  for (const sel of HOLE_CUTOUT_SELECTORS) {
-    const el = document.querySelector<HTMLElement>(sel);
-    if (el && el.style.clipPath) el.style.clipPath = "";
+  for (const el of getHoleCutoutElements()) {
+    if (el.style.clipPath) el.style.clipPath = "";
   }
 }
 
@@ -2994,16 +3210,14 @@ function applyHoleCutouts(
   if (!document.documentElement.classList.contains("yt-native-hole")) {
     document.documentElement.classList.add("yt-native-hole");
   }
+  const els = getHoleCutoutElements();
   if (fullscreen) {
-    for (const sel of HOLE_CUTOUT_SELECTORS) {
-      const el = document.querySelector<HTMLElement>(sel);
-      if (el && el.style.clipPath) el.style.clipPath = "";
+    for (const el of els) {
+      if (el.style.clipPath) el.style.clipPath = "";
     }
     return;
   }
-  for (const sel of HOLE_CUTOUT_SELECTORS) {
-    const el = document.querySelector<HTMLElement>(sel);
-    if (!el) continue;
+  for (const el of els) {
     const r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) {
       if (el.style.clipPath) el.style.clipPath = "";
@@ -3082,6 +3296,7 @@ function ShakaVideoPlayer({
   onSignIn,
   miniSurfaceTickRef,
   miniSurfaceAnimRef,
+  miniSurfaceReleaseRef,
   accent,
   chapters,
   upNext,
@@ -3122,6 +3337,7 @@ function ShakaVideoPlayer({
   onSignIn?: () => void;
   miniSurfaceTickRef?: React.MutableRefObject<() => void>;
   miniSurfaceAnimRef?: React.MutableRefObject<(ms?: number) => void>;
+  miniSurfaceReleaseRef?: React.MutableRefObject<() => void>;
   accent: string;
   chapters: { name: string; position: number }[];
   upNext: YtVideo[];
@@ -3152,6 +3368,7 @@ function ShakaVideoPlayer({
   initialResumeTime?: number;
   tabId?: string;
 }) {
+  const fsHostRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const nativeMedia = native && android;
@@ -3500,13 +3717,14 @@ function ShakaVideoPlayer({
       }
 
       if (android) {
-        void backend.setVideoFullscreen(next).catch(() => {});
+        void backend.setVideoFullscreen(next, manual).catch(() => {});
         return;
       }
 
       if (typeof document !== "undefined") {
-        if (next && stageRef.current && !document.fullscreenElement) {
-          void stageRef.current.requestFullscreen?.().catch(() => {});
+        const fsTarget = fsHostRef.current ?? stageRef.current;
+        if (next && fsTarget && !document.fullscreenElement) {
+          void fsTarget.requestFullscreen?.().catch(() => {});
         } else if (!next && document.fullscreenElement) {
           void document.exitFullscreen?.().catch(() => {});
         }
@@ -3614,16 +3832,27 @@ function ShakaVideoPlayer({
   // Keep Android system PiP params synced with current video playback & aspect ratio
   useEffect(() => {
     if (!nativeMedia) return;
-    const pipActive = !error && Boolean(video.id);
+    const pipActive =
+      !error &&
+      !loading &&
+      hasVideoFrame &&
+      nativeOwnedRef.current &&
+      Boolean(video.id);
     void backend
-      .setPipState(pipActive, playing, videoPixelSize.w || 16, videoPixelSize.h || 9)
+      .setPipState(
+        pipActive,
+        playing,
+        videoPixelSize.w || 16,
+        videoPixelSize.h || 9,
+        `yt:${video.id}`,
+      )
       .catch(() => {});
-  }, [nativeMedia, error, video.id, playing, videoPixelSize.w, videoPixelSize.h]);
+  }, [nativeMedia, error, loading, hasVideoFrame, video.id, playing, videoPixelSize.w, videoPixelSize.h]);
 
   useEffect(() => {
     if (!nativeMedia) return;
     return () => {
-      void backend.setPipState(false, false, 16, 9).catch(() => {});
+      void backend.setPipState(false, false, 16, 9, "").catch(() => {});
     };
   }, [nativeMedia]);
 
@@ -4235,6 +4464,7 @@ function ShakaVideoPlayer({
       try {
         const s = await backend.player("state");
         if (disposed) return;
+        window.dispatchEvent(new CustomEvent("dmusic-native-state-sync", { detail: s }));
         if (s.source !== "youtube-video" || s.id !== targetId) {
           if (nativeOwnedRef.current || nativeStartedRef.current) {
             nativeOwnedRef.current = false;
@@ -4356,7 +4586,7 @@ function ShakaVideoPlayer({
       } catch {
         // Ignore transient state poll failures while ExoPlayer prepares
       }
-      if (!disposed) timer = setTimeout(() => void pollNativeState(), 450);
+      if (!disposed) timer = setTimeout(() => void pollNativeState(), 500);
     };
 
     void pollNativeState();
@@ -4461,6 +4691,11 @@ function ShakaVideoPlayer({
 
   syncSurfaceNowRef.current = syncNativeSurfaceNow;
   if (miniSurfaceTickRef) miniSurfaceTickRef.current = syncNativeSurfaceNow;
+  if (miniSurfaceReleaseRef) {
+    miniSurfaceReleaseRef.current = () => {
+      inlineVideoSurface.update(surfaceOwnerRef.current, { visible: false });
+    };
+  }
 
   useLayoutEffect(() => {
     syncNativeSurfaceNow();
@@ -4513,15 +4748,19 @@ function ShakaVideoPlayer({
       attributeFilter: ["class"],
     });
 
-    const onOrient = () => scheduleAnimationSync(450);
+    const onOrient = () => scheduleAnimationSync(240);
+    const onPipChanged = () => {
+      inlineVideoSurface.rebind(surfaceOwnerRef.current);
+      scheduleAnimationSync(160);
+    };
     mainEl?.addEventListener("scroll", onScrollOrResize, { passive: true });
     window.addEventListener("resize", onScrollOrResize);
     window.addEventListener("orientationchange", onOrient);
     window.addEventListener("dmusic-orientation-changed", onOrient);
-    window.addEventListener("dmusic-pip-changed", onOrient);
+    window.addEventListener("dmusic-pip-changed", onPipChanged);
     hostEl?.addEventListener("transitionend", onScrollOrResize);
     stageEl?.addEventListener("transitionend", onScrollOrResize);
-    scheduleAnimationSync(360);
+    scheduleAnimationSync(minimized ? 120 : 220);
 
     return () => {
       cancelAnimationFrame(rafId);
@@ -4531,7 +4770,7 @@ function ShakaVideoPlayer({
       window.removeEventListener("resize", onScrollOrResize);
       window.removeEventListener("orientationchange", onOrient);
       window.removeEventListener("dmusic-orientation-changed", onOrient);
-      window.removeEventListener("dmusic-pip-changed", onOrient);
+      window.removeEventListener("dmusic-pip-changed", onPipChanged);
       hostEl?.removeEventListener("transitionend", onScrollOrResize);
       stageEl?.removeEventListener("transitionend", onScrollOrResize);
     };
@@ -5758,6 +5997,7 @@ function ShakaVideoPlayer({
 
   return (
     <div
+      ref={fsHostRef}
       className={`yt-player-wrap ${minimized ? "is-minimized" : ""} ${isFullscreen && isLive && fsChatOpen ? "has-fs-chat" : ""}`}
     >
       <div
@@ -6385,9 +6625,13 @@ function ShakaVideoPlayer({
                     aria-label="Thu nhỏ ra ngoài ứng dụng"
                     title="Hình trong hình"
                     onClick={() => {
+                      if (loadingRef.current || !nativeOwnedRef.current || !hasVideoFrame) {
+                        onNotifyRef.current("Đang tải video, vui lòng chờ giây lát rồi thử PiP.");
+                        return;
+                      }
                       void backend.enterPip().then((entered) => {
                         if (!entered) {
-                          onNotifyRef.current("Thiết bị này chưa hỗ trợ cửa sổ nổi PiP.");
+                          onNotifyRef.current("Chưa thể mở cửa sổ nổi PiP lúc này.");
                         }
                       }).catch(() => {
                         onNotifyRef.current("Không thể mở cửa sổ nổi lúc này.");

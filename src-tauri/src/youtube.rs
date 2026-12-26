@@ -165,6 +165,9 @@ pub struct YouTube {
     client: RustyPipe,
     http: Client,
     gate: Mutex<std::time::Instant>,
+    avatar_cache: Arc<tokio::sync::RwLock<Option<HashMap<String, CachedVideoOwner>>>>,
+    avatar_cache_dirty: Arc<std::sync::atomic::AtomicBool>,
+    avatar_inflight: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 fn best_thumb(items: &[Thumbnail]) -> String {
@@ -1828,6 +1831,9 @@ impl YouTube {
             client,
             http,
             gate: Mutex::new(std::time::Instant::now()),
+            avatar_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            avatar_cache_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            avatar_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
         })
     }
 
@@ -2082,24 +2088,16 @@ fn apply_cached_owners(
     }
 
     for v in videos {
-        let sub_match = (!v.channel_id.is_empty() && valid_channel_id(&v.channel_id))
+        // Priority 1: exact canonical channel ID match in subscriptions or owner cache.
+        let exact_sub = (!v.channel_id.is_empty() && valid_channel_id(&v.channel_id))
             .then(|| sub_by_id.get(v.channel_id.as_str()).copied())
+            .flatten();
+        let exact_owner = (!v.channel_id.is_empty() && valid_channel_id(&v.channel_id))
+            .then(|| owner_map.get(&format!("c:{}", v.channel_id)))
             .flatten()
-            .or_else(|| {
-                if !v.channel_id.is_empty() {
-                    return None;
-                }
-                let key = v.channel_name.trim().to_lowercase();
-                if key.is_empty() || key == "youtube" {
-                    None
-                } else {
-                    sub_by_name.get(&key).copied()
-                }
-            });
-        if let Some(sub) = sub_match {
-            if v.channel_id.is_empty() && valid_channel_id(&sub.channel_id) {
-                v.channel_id = sub.channel_id.clone();
-            }
+            .or_else(|| owner_map.get(&format!("v:{}", v.id)));
+
+        if let Some(sub) = exact_sub {
             if (v.channel_name.is_empty() || v.channel_name == "YouTube") && !sub.name.is_empty() {
                 v.channel_name = sub.name.clone();
             }
@@ -2107,43 +2105,59 @@ fn apply_cached_owners(
                 v.channel_avatar = sub.avatar.clone();
             }
         }
-        if v.channel_avatar.is_empty()
-            || v.channel_id.is_empty()
-            || v.channel_name == "YouTube"
-            || v.channel_name.is_empty()
-        {
-            let unique_name_key = if v.channel_id.is_empty() {
-                let name_key = v.channel_name.trim().to_lowercase();
-                (name_key != "youtube"
-                    && !name_key.is_empty()
-                    && owner_name_ids
-                        .get(&name_key)
-                        .is_some_and(|ids| ids.len() == 1))
-                .then(|| format!("n:{name_key}"))
-            } else {
-                None
-            };
-            let owner = (!v.channel_id.is_empty() && valid_channel_id(&v.channel_id))
-                .then(|| owner_map.get(&format!("c:{}", v.channel_id)))
-                .flatten()
-                .or_else(|| owner_map.get(&format!("v:{}", v.id)))
-                .or_else(|| unique_name_key.as_deref().and_then(|k| owner_map.get(k)));
-            if let Some(o) = owner {
-                let compatible_id = v.channel_id.is_empty()
-                    || o.channel_id.is_empty()
-                    || v.channel_id == o.channel_id;
-                if compatible_id {
-                    if v.channel_id.is_empty() && valid_channel_id(&o.channel_id) {
-                        v.channel_id = o.channel_id.clone();
+        if let Some(o) = exact_owner {
+            let compatible_id = v.channel_id.is_empty()
+                || o.channel_id.is_empty()
+                || v.channel_id == o.channel_id;
+            if compatible_id {
+                if v.channel_id.is_empty() && valid_channel_id(&o.channel_id) {
+                    v.channel_id = o.channel_id.clone();
+                }
+                if (v.channel_name.is_empty() || v.channel_name == "YouTube")
+                    && !o.channel_name.is_empty()
+                    && o.channel_name != "YouTube"
+                {
+                    v.channel_name = o.channel_name.clone();
+                }
+                if v.channel_avatar.is_empty() && safe_artwork(&o.channel_avatar) {
+                    v.channel_avatar = o.channel_avatar.clone();
+                }
+            }
+        }
+
+        // Priority 2: name-only fallback ONLY when no exact video/channel ID match resolved it.
+        if v.channel_id.is_empty() {
+            let name_key = v.channel_name.trim().to_lowercase();
+            if !name_key.is_empty() && name_key != "youtube" {
+                if let Some(sub) = sub_by_name.get(&name_key).copied() {
+                    if valid_channel_id(&sub.channel_id) {
+                        v.channel_id = sub.channel_id.clone();
                     }
                     if (v.channel_name.is_empty() || v.channel_name == "YouTube")
-                        && !o.channel_name.is_empty()
-                        && o.channel_name != "YouTube"
+                        && !sub.name.is_empty()
                     {
-                        v.channel_name = o.channel_name.clone();
+                        v.channel_name = sub.name.clone();
                     }
-                    if v.channel_avatar.is_empty() && safe_artwork(&o.channel_avatar) {
-                        v.channel_avatar = o.channel_avatar.clone();
+                    if v.channel_avatar.is_empty() && safe_artwork(&sub.avatar) {
+                        v.channel_avatar = sub.avatar.clone();
+                    }
+                } else if owner_name_ids
+                    .get(&name_key)
+                    .is_some_and(|ids| ids.len() == 1)
+                {
+                    if let Some(o) = owner_map.get(&format!("n:{name_key}")) {
+                        if valid_channel_id(&o.channel_id) {
+                            v.channel_id = o.channel_id.clone();
+                        }
+                        if (v.channel_name.is_empty() || v.channel_name == "YouTube")
+                            && !o.channel_name.is_empty()
+                            && o.channel_name != "YouTube"
+                        {
+                            v.channel_name = o.channel_name.clone();
+                        }
+                        if v.channel_avatar.is_empty() && safe_artwork(&o.channel_avatar) {
+                            v.channel_avatar = o.channel_avatar.clone();
+                        }
                     }
                 }
             }
@@ -2238,30 +2252,59 @@ impl YouTube {
             return;
         }
         let subs = store.list_subscriptions().unwrap_or_default();
-        let mut owner_map: HashMap<String, CachedVideoOwner> = store
-            .cache_get(TV_AVATAR_MAP_KEY)
-            .ok()
-            .flatten()
-            .and_then(|(raw, _)| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
-
-        apply_cached_owners(videos, &subs, &owner_map);
-
-        let mut seen_keys = HashSet::new();
-        let mut targets: Vec<(String, String)> = Vec::new();
-        for v in videos.iter() {
-            let needs = v.channel_avatar.is_empty()
-                || v.channel_id.is_empty()
-                || v.channel_name == "YouTube"
-                || v.channel_name.is_empty();
-            if !needs || !valid_video_id(&v.id) {
-                continue;
+        // Seed in-memory avatar cache once from SQLite, then apply synchronously for instant first paint.
+        {
+            let needs_seed = self.avatar_cache.read().await.is_none();
+            if needs_seed {
+                let seeded: HashMap<String, CachedVideoOwner> = store
+                    .cache_get(TV_AVATAR_MAP_KEY)
+                    .ok()
+                    .flatten()
+                    .and_then(|(raw, _)| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default();
+                let mut guard = self.avatar_cache.write().await;
+                if guard.is_none() {
+                    *guard = Some(seeded);
+                }
             }
-            let key = owner_lookup_key(v);
-            if seen_keys.insert(key.clone()) {
-                targets.push((key, v.id.clone()));
-                if targets.len() >= 24 {
-                    break;
+        }
+
+        let owner_snapshot = {
+            let guard = self.avatar_cache.read().await;
+            guard.clone().unwrap_or_default()
+        };
+        apply_cached_owners(videos, &subs, &owner_snapshot);
+
+        // Persist background enrichments lazily on subsequent feed calls.
+        if self
+            .avatar_cache_dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            if let Ok(raw) = serde_json::to_string(&owner_snapshot) {
+                let _ = store.cache_put_raw(TV_AVATAR_MAP_KEY, &raw);
+            }
+        }
+
+        // Queue missing avatars in the background with global in-flight dedup so feeds never stall.
+        let mut targets: Vec<(String, String)> = Vec::new();
+        {
+            let Ok(mut inflight) = self.avatar_inflight.lock() else {
+                return;
+            };
+            for v in videos.iter() {
+                let needs = v.channel_avatar.is_empty()
+                    || v.channel_id.is_empty()
+                    || v.channel_name == "YouTube"
+                    || v.channel_name.is_empty();
+                if !needs || !valid_video_id(&v.id) {
+                    continue;
+                }
+                let key = owner_lookup_key(v);
+                if inflight.len() < 48 && inflight.insert(key.clone()) {
+                    targets.push((key, v.id.clone()));
+                    if targets.len() >= 12 {
+                        break;
+                    }
                 }
             }
         }
@@ -2269,91 +2312,100 @@ impl YouTube {
             return;
         }
 
-        let sem = Arc::new(Semaphore::new(8));
-        let mut set = tokio::task::JoinSet::new();
-        for (key, vid) in targets {
-            let sem = sem.clone();
-            let http = self.http.clone();
-            set.spawn(async move {
-                let Ok(_permit) = sem.acquire_owned().await else {
-                    return (key, vid, None);
-                };
-                let body = serde_json::json!({
-                    "context": {
-                        "client": {
-                            "clientName": "WEB",
-                            "clientVersion": "2.20260101.00.00",
-                            "hl": "vi",
-                            "gl": "VN"
-                        }
-                    },
-                    "videoId": vid
-                });
-                let owner = match http
-                    .post(NEXT_API_URL)
-                    .timeout(Duration::from_secs(5))
-                    .header("Content-Type", "application/json")
-                    .header("Origin", "https://www.youtube.com")
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-                    .json(&body)
-                    .send()
-                    .await
-                {
-                    Ok(r) if r.status().is_success() => r
-                        .json::<serde_json::Value>()
+        let http = self.http.clone();
+        let cache = self.avatar_cache.clone();
+        let dirty = self.avatar_cache_dirty.clone();
+        let inflight = self.avatar_inflight.clone();
+        tokio::spawn(async move {
+            let sem = Arc::new(Semaphore::new(4));
+            let mut set = tokio::task::JoinSet::new();
+            for (key, vid) in targets {
+                let sem = sem.clone();
+                let http = http.clone();
+                set.spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return (key, vid, None);
+                    };
+                    let body = serde_json::json!({
+                        "context": {
+                            "client": {
+                                "clientName": "WEB",
+                                "clientVersion": "2.20260101.00.00",
+                                "hl": "vi",
+                                "gl": "VN"
+                            }
+                        },
+                        "videoId": vid
+                    });
+                    let owner = match http
+                        .post(NEXT_API_URL)
+                        .timeout(Duration::from_secs(3))
+                        .header("Content-Type", "application/json")
+                        .header("Origin", "https://www.youtube.com")
+                        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                        .json(&body)
+                        .send()
                         .await
-                        .ok()
-                        .and_then(|j| parse_next_video_owner(&j)),
-                    _ => None,
-                };
-                (key, vid, owner)
-            });
-        }
+                    {
+                        Ok(r) if r.status().is_success() => r
+                            .json::<serde_json::Value>()
+                            .await
+                            .ok()
+                            .and_then(|j| parse_next_video_owner(&j)),
+                        _ => None,
+                    };
+                    (key, vid, owner)
+                });
+            }
 
-        let mut updated = false;
-        while let Some(res) = set.join_next().await {
-            let Ok((key, vid, Some(owner))) = res else {
-                continue;
-            };
-            if !owner.channel_avatar.is_empty() || !owner.channel_id.is_empty() {
-                if valid_channel_id(&owner.channel_id) {
-                    owner_map.insert(format!("c:{}", owner.channel_id), owner.clone());
+            let mut fetched = Vec::new();
+            while let Some(res) = set.join_next().await {
+                if let Ok((key, vid, owner)) = res {
+                    if let Ok(mut guard) = inflight.lock() {
+                        guard.remove(&key);
+                    }
+                    if let Some(o) = owner {
+                        if !o.channel_avatar.is_empty() || !o.channel_id.is_empty() {
+                            fetched.push((key, vid, o));
+                        }
+                    }
                 }
-                if !owner.channel_name.is_empty()
-                    && owner.channel_name != "YouTube"
-                    && valid_channel_id(&owner.channel_id)
-                {
-                    let name_key = format!("n:{}", owner.channel_name.trim().to_lowercase());
-                    let collides = owner_map
-                        .get(&name_key)
-                        .is_some_and(|existing| {
+            }
+            if !fetched.is_empty() {
+                let mut guard = cache.write().await;
+                let map = guard.get_or_insert_with(HashMap::new);
+                for (key, vid, owner) in fetched {
+                    if valid_channel_id(&owner.channel_id) {
+                        map.insert(format!("c:{}", owner.channel_id), owner.clone());
+                    }
+                    if !owner.channel_name.is_empty()
+                        && owner.channel_name != "YouTube"
+                        && valid_channel_id(&owner.channel_id)
+                    {
+                        let name_key = format!("n:{}", owner.channel_name.trim().to_lowercase());
+                        let collides = map.get(&name_key).is_some_and(|existing| {
                             !existing.channel_id.is_empty()
                                 && existing.channel_id != owner.channel_id
                         });
-                    if !collides {
-                        owner_map.insert(name_key, owner.clone());
-                    } else {
-                        owner_map.remove(&name_key);
+                        if !collides {
+                            map.insert(name_key, owner.clone());
+                        } else {
+                            map.remove(&name_key);
+                        }
+                    }
+                    map.insert(key, owner.clone());
+                    map.insert(format!("v:{vid}"), owner);
+                }
+                if map.len() > TV_AVATAR_MAP_LIMIT {
+                    let excess = map.len() - TV_AVATAR_MAP_LIMIT;
+                    let drop_keys: Vec<String> = map.keys().take(excess).cloned().collect();
+                    for k in drop_keys {
+                        map.remove(&k);
                     }
                 }
-                owner_map.insert(key, owner.clone());
-                owner_map.insert(format!("v:{vid}"), owner);
-                updated = true;
+                dirty.store(true, std::sync::atomic::Ordering::Release);
             }
-        }
-        if updated {
-            apply_cached_owners(videos, &subs, &owner_map);
-            if owner_map.len() > TV_AVATAR_MAP_LIMIT {
-                let excess = owner_map.len() - TV_AVATAR_MAP_LIMIT;
-                let drop_keys: Vec<String> = owner_map.keys().take(excess).cloned().collect();
-                for k in drop_keys {
-                    owner_map.remove(&k);
-                }
-            }
-            if let Ok(raw) = serde_json::to_string(&owner_map) {
-                let _ = store.cache_put_raw(TV_AVATAR_MAP_KEY, &raw);
-            }
-        }
+        });
     }
 
     pub async fn home_feed(&self, store: &Store, refresh: bool) -> Result<YtFeedResult> {
@@ -2489,6 +2541,9 @@ impl YouTube {
                             client: client.clone(),
                             http,
                             gate: Mutex::new(std::time::Instant::now()),
+                            avatar_cache: Arc::new(tokio::sync::RwLock::new(None)),
+                            avatar_cache_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                            avatar_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
                         };
                         let rich = tmp_yt.fetch_next_recommendations(&seed_id).await;
                         if !rich.is_empty() {
@@ -4897,5 +4952,42 @@ mod tests {
         }
         collected.sort();
         assert_eq!(collected, vec!["first_ok", "second_ok"]);
+    }
+
+    #[test]
+    fn d04_exact_video_owner_cache_beats_duplicate_subscription_name() {
+        let sub_x = Subscription {
+            channel_id: "UCxxxxxxxxxxxxxxxxxxxxxx".to_owned(),
+            name: "Duplicate Channel".to_owned(),
+            avatar: "https://yt3.ggpht.com/sub-x=s88".to_owned(),
+            handle: "@duplicatename".to_owned(),
+            subscribed_at: 0,
+        };
+        let mut owner_map = HashMap::new();
+        owner_map.insert(
+            "v:vidY0000001".to_owned(),
+            CachedVideoOwner {
+                channel_id: "UCyyyyyyyyyyyyyyyyyyyyyy".to_owned(),
+                channel_name: "Duplicate Channel".to_owned(),
+                channel_avatar: "https://yt3.ggpht.com/exact-y=s88".to_owned(),
+            },
+        );
+        let mut videos = vec![YtVideo {
+            id: "vidY0000001".to_owned(),
+            title: "Video Y".to_owned(),
+            channel_id: String::new(),
+            channel_name: "Duplicate Channel".to_owned(),
+            channel_avatar: String::new(),
+            channel_verified: false,
+            thumbnail: String::new(),
+            duration: 60,
+            view_count: None,
+            published_at: None,
+            published_text: String::new(),
+            is_live: false,
+        }];
+        apply_cached_owners(&mut videos, &[sub_x], &owner_map);
+        assert_eq!(videos[0].channel_id, "UCyyyyyyyyyyyyyyyyyyyyyy");
+        assert_eq!(videos[0].channel_avatar, "https://yt3.ggpht.com/exact-y=s88");
     }
 }

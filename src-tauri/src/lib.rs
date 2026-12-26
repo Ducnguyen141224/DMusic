@@ -376,8 +376,14 @@ async fn yt_tv_start_login() -> Result<yt_tv::TvDeviceCode> {
 async fn yt_tv_poll_login(
     store: State<'_, Store>,
     device_code: String,
+    login_epoch: Option<u64>,
 ) -> Result<yt_tv::TvPollResult> {
-    yt_tv::poll_login(&store, &device_code).await
+    yt_tv::poll_login(&store, &device_code, login_epoch).await
+}
+
+#[tauri::command]
+fn yt_tv_cancel_login() -> u64 {
+    yt_tv::cancel_login()
 }
 
 #[tauri::command]
@@ -994,6 +1000,7 @@ pub fn run() {
             yt_tv_status,
             yt_tv_start_login,
             yt_tv_poll_login,
+            yt_tv_cancel_login,
             yt_tv_disconnect,
             yt_legacy_oauth_status,
             yt_legacy_oauth_disconnect,

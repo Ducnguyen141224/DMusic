@@ -67,6 +67,8 @@ pub struct TvDeviceCode {
     pub verification_url: String,
     pub interval: u64,
     pub expires_in: u64,
+    #[serde(default)]
+    pub login_epoch: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -90,9 +92,22 @@ static TV_TOKEN_CACHE: OnceLock<RwLock<Option<(String, Instant, Duration)>>> = O
 static ACCOUNT_PROBE_BACKOFF: OnceLock<RwLock<Option<Instant>>> = OnceLock::new();
 static ACCOUNT_PROBE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static TV_SESSION_EPOCH: AtomicU64 = AtomicU64::new(1);
+static TV_LOGIN_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 pub fn current_session_epoch() -> u64 {
     TV_SESSION_EPOCH.load(Ordering::Acquire)
+}
+
+pub fn current_login_epoch() -> u64 {
+    TV_LOGIN_EPOCH.load(Ordering::Acquire)
+}
+
+pub fn cancel_login() -> u64 {
+    TV_LOGIN_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+fn login_epoch_active(expected: Option<u64>) -> bool {
+    expected.is_none_or(|ep| current_login_epoch() == ep)
 }
 
 pub fn session_cache_scope(store: &Store) -> String {
@@ -513,12 +528,14 @@ pub async fn start_login() -> Result<TvDeviceCode> {
         .to_owned();
     let mut activate = url::Url::parse(ACTIVATE_URL).map_err(|_| AppError::ProviderUnavailable)?;
     activate.query_pairs_mut().append_pair("user_code", &user_code);
+    let login_epoch = cancel_login();
     Ok(TvDeviceCode {
         device_code,
         user_code,
         verification_url: activate.into(),
         interval: v.get("interval").and_then(Value::as_u64).unwrap_or(5).max(3),
         expires_in: v.get("expires_in").and_then(Value::as_u64).unwrap_or(1800),
+        login_epoch,
     })
 }
 
@@ -541,10 +558,21 @@ fn classify_poll_error(err: &str) -> &'static str {
     }
 }
 
-pub async fn poll_login(store: &Store, device_code: &str) -> Result<TvPollResult> {
+pub async fn poll_login(
+    store: &Store,
+    device_code: &str,
+    login_epoch: Option<u64>,
+) -> Result<TvPollResult> {
     let code = device_code.trim();
     if code.is_empty() || code.len() > 512 {
         return Err(AppError::InvalidInput);
+    }
+    if !login_epoch_active(login_epoch) {
+        return Ok(TvPollResult {
+            status: "cancelled".to_owned(),
+            account: None,
+            error: None,
+        });
     }
     let http = build_client()?;
     let body = build_device_poll_body(code);
@@ -554,6 +582,13 @@ pub async fn poll_login(store: &Store, device_code: &str) -> Result<TvPollResult
         .send()
         .await
         .map_err(|_| AppError::ProviderUnavailable)?;
+    if !login_epoch_active(login_epoch) {
+        return Ok(TvPollResult {
+            status: "cancelled".to_owned(),
+            account: None,
+            error: None,
+        });
+    }
     let status = resp.status();
     let v: Value = resp.json().await.unwrap_or_default();
 
@@ -589,10 +624,24 @@ pub async fn poll_login(store: &Store, device_code: &str) -> Result<TvPollResult
         .ok_or(AppError::AuthRequired)?
         .to_owned();
 
+    if !login_epoch_active(login_epoch) {
+        return Ok(TvPollResult {
+            status: "cancelled".to_owned(),
+            account: None,
+            error: None,
+        });
+    }
     let expires_in = v.get("expires_in").and_then(Value::as_u64);
     cache_token(&access_token, expires_in).await;
     clear_account_probe_backoff().await;
     // Save session first so login completes immediately without blocking up to 48s on optional profile probes.
+    if !login_epoch_active(login_epoch) {
+        return Ok(TvPollResult {
+            status: "cancelled".to_owned(),
+            account: None,
+            error: None,
+        });
+    }
     save_session(
         store,
         &StoredTvSession {
@@ -608,8 +657,10 @@ pub async fn poll_login(store: &Store, device_code: &str) -> Result<TvPollResult
     .await
     .ok()
     .flatten();
-    if let Some(ref acct) = account {
-        update_stored_account(store, acct, epoch);
+    if login_epoch_active(login_epoch) {
+        if let Some(ref acct) = account {
+            update_stored_account(store, acct, epoch);
+        }
     }
 
     Ok(TvPollResult {
@@ -620,6 +671,7 @@ pub async fn poll_login(store: &Store, device_code: &str) -> Result<TvPollResult
 }
 
 pub async fn disconnect(store: &Store) -> Result<()> {
+    cancel_login();
     if let Some(session) = load_session(store) {
         if let Ok(http) = build_client() {
             let _ = tokio::time::timeout(
@@ -1063,8 +1115,21 @@ async fn probe_google_userinfo(http: &Client, token: &str) -> Option<TvAccount> 
 }
 
 async fn fetch_account_info(http: &Client, token: &str) -> Option<TvAccount> {
+    let partial = std::sync::Arc::new(std::sync::Mutex::new(TvAccount::default()));
+    let partial_ref = partial.clone();
+    let merge_into_partial = |found: TvAccount| {
+        if let Ok(mut merged) = partial_ref.lock() {
+            // Only keep fields from one consistent account hit (never overwrite/mix conflicting identities).
+            if merged.name.is_empty() && merged.avatar.is_empty() {
+                *merged = found;
+            } else if (merged.handle.is_empty() || found.handle.is_empty() || merged.handle == found.handle)
+                && (merged.name.is_empty() || found.name.is_empty() || merged.name == found.name)
+            {
+                merge_account_info(&mut merged, found);
+            }
+        }
+    };
     let inner = async {
-        let mut merged = TvAccount::default();
         let probes: [(&str, bool, Value); 5] = [
             ("account/accounts_list", false, json!({})),
             ("account/account_menu", false, json!({})),
@@ -1074,35 +1139,26 @@ async fn fetch_account_info(http: &Client, token: &str) -> Option<TvAccount> {
         ];
         for (endpoint, is_web, body) in probes {
             if let Some(found) = probe_account_endpoint(http, token, endpoint, is_web, body).await {
-                // Only keep fields from one consistent account hit (never overwrite/mix conflicting identities).
-                if merged.name.is_empty() && merged.avatar.is_empty() {
-                    merged = found;
-                } else if (merged.handle.is_empty() || found.handle.is_empty() || merged.handle == found.handle)
-                    && (merged.name.is_empty() || found.name.is_empty() || merged.name == found.name)
-                {
-                    merge_account_info(&mut merged, found);
-                }
+                merge_into_partial(found);
             }
-            if !merged.name.is_empty() && !merged.avatar.is_empty() {
+            if partial_ref
+                .lock()
+                .is_ok_and(|m| !m.name.is_empty() && !m.avatar.is_empty())
+            {
                 break;
             }
         }
-        if merged.name.is_empty() || merged.avatar.is_empty() {
+        let incomplete = partial_ref
+            .lock()
+            .is_ok_and(|m| m.name.is_empty() || m.avatar.is_empty());
+        if incomplete {
             if let Some(found) = probe_google_userinfo(http, token).await {
-                if merged.name.is_empty() && merged.avatar.is_empty() {
-                    merged = found;
-                } else if (merged.handle.is_empty() || found.handle.is_empty() || merged.handle == found.handle)
-                    && (merged.name.is_empty() || found.name.is_empty() || merged.name == found.name)
-                {
-                    merge_account_info(&mut merged, found);
-                }
+                merge_into_partial(found);
             }
         }
-        merged
     };
-    let merged = tokio::time::timeout(Duration::from_secs(6), inner)
-        .await
-        .unwrap_or_default();
+    let _ = tokio::time::timeout(Duration::from_secs(6), inner).await;
+    let merged = partial.lock().map(|m| m.clone()).unwrap_or_default();
     let result = valid_account(merged);
     eprintln!(
         "[yt_tv] account_info has_name={} has_avatar={}",
@@ -1320,14 +1376,30 @@ pub async fn tv_topic_feed(
     })
 }
 
+fn tag_history_cursor(source: &str, tok: Option<String>) -> Option<String> {
+    tok.map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("{source}:{t}"))
+}
+
+fn parse_history_cursor(raw: &str) -> (&str, &str) {
+    if let Some(t) = raw.strip_prefix("web:") {
+        ("web", t)
+    } else if let Some(t) = raw.strip_prefix("tv:") {
+        ("tv", t)
+    } else {
+        ("tv", raw)
+    }
+}
+
 pub async fn tv_history(
     http: &Client,
     store: &Store,
     continuation: Option<&str>,
 ) -> Result<YtFeedResult> {
-    let Some(tok) = continuation.filter(|c| !c.is_empty()) else {
+    let Some(raw_tok) = continuation.filter(|c| !c.is_empty()) else {
         let mut tv_err: Option<AppError> = None;
-        let (mut videos, mut next_cont) =
+        let (mut videos, tv_cont) =
             match fetch_tv_pages(http, store, json!({ "browseId": "FEhistory" }), 2, 24).await {
                 Ok(res) => res,
                 Err(err) => {
@@ -1336,6 +1408,7 @@ pub async fn tv_history(
                     (Vec::new(), None)
                 }
             };
+        let mut next_cont = tag_history_cursor("tv", tv_cont);
         let tv_count = videos.len();
         let mut web_count = 0;
         if videos.is_empty() {
@@ -1344,14 +1417,15 @@ pub async fn tv_history(
                     let (web_videos, web_cont) = parse_tv_page(&resp);
                     web_count = web_videos.len();
                     videos = web_videos;
-                    next_cont = web_cont;
+                    next_cont = tag_history_cursor("web", web_cont);
                 }
                 Err(web_err) => {
                     eprintln!("[yt_tv] tv_history WEB fallback error={web_err:?}");
                     if let Some(err) = tv_err {
                         return Err(err);
                     }
-                    return Err(web_err);
+                    // TVHTML5 succeeded with an empty list; never fail into stale cache resurrection.
+                    next_cont = None;
                 }
             }
         }
@@ -1365,14 +1439,18 @@ pub async fn tv_history(
         });
     };
 
-    // Never pass a TVHTML5 continuation token to the WEB client; propagate error so UI can retry.
-    let resp = tv_browse_authed(http, store, json!({ "continuation": tok })).await?;
+    let (source, tok) = parse_history_cursor(raw_tok);
+    let resp = if source == "web" {
+        web_browse_authed(http, store, json!({ "continuation": tok })).await?
+    } else {
+        tv_browse_authed(http, store, json!({ "continuation": tok })).await?
+    };
     let (videos, next_cont) = parse_tv_page(&resp);
     Ok(YtFeedResult {
         videos,
         channels: Vec::new(),
         source: CacheSource::Live,
-        continuation: next_cont,
+        continuation: tag_history_cursor(source, next_cont),
         feed_origin: Some("tv_history".to_owned()),
     })
 }
@@ -2263,5 +2341,26 @@ mod tests {
         let acct = parse_account_info(&payload).unwrap();
         assert_eq!(acct.name, "Selected No Photo");
         assert!(acct.avatar.is_empty());
+    }
+
+    #[test]
+    fn history_cursor_round_trips_source_tag() {
+        assert_eq!(
+            tag_history_cursor("web", Some("abc123".to_owned())),
+            Some("web:abc123".to_owned())
+        );
+        assert_eq!(parse_history_cursor("web:abc123"), ("web", "abc123"));
+        assert_eq!(parse_history_cursor("tv:xyz789"), ("tv", "xyz789"));
+        assert_eq!(parse_history_cursor("legacy_tok"), ("tv", "legacy_tok"));
+    }
+
+    #[test]
+    fn login_epoch_cancel_invalidates_previous_epoch() {
+        let ep = cancel_login();
+        assert!(login_epoch_active(Some(ep)));
+        let next = cancel_login();
+        assert!(next > ep);
+        assert!(!login_epoch_active(Some(ep)));
+        assert!(login_epoch_active(Some(next)));
     }
 }

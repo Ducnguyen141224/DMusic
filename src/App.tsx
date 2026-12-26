@@ -428,6 +428,12 @@ export default function App() {
   const [reduced, setReduced] = useState(() =>
     saved("dmusic-reduced-effects", false),
   );
+  const [systemReducedMotion, setSystemReducedMotion] = useState(
+    () =>
+      typeof matchMedia === "function" &&
+      matchMedia("(prefers-reduced-motion: reduce)").matches,
+  );
+  const effectiveReducedMotion = reduced || systemReducedMotion;
   const [auraTheme, setAuraTheme] = useState<AuraThemeId>(() => {
     const stored = saved<AuraThemeId>("dmusic-aura-theme", "crimson");
     return stored === "custom" || stored in AURA_THEMES ? stored : "crimson";
@@ -601,6 +607,7 @@ export default function App() {
   const nativeError = useRef("");
   const recordedTrack = useRef<string | null>(null);
   const recorded30sTrack = useRef<string | null>(null);
+  const failedPreloadRef = useRef(new Map<string, number>());
   const radioFetchingFor = useRef<string | null>(null);
   const radioModeRef = useRef(false);
   const autoRadioGenRef = useRef(0);
@@ -775,6 +782,24 @@ export default function App() {
     ],
     [localTracks, libraryTracks],
   );
+  const favoritesSet = useMemo(() => new Set(favorites), [favorites]);
+  const trackById = useMemo(() => {
+    const map = new Map<string, Track>();
+    for (const t of allTracks) map.set(t.id, t);
+    return map;
+  }, [allTracks]);
+  const favoriteTracks = useMemo(
+    () => allTracks.filter((t) => favoritesSet.has(t.id)),
+    [allTracks, favoritesSet],
+  );
+  const normalizedTrackIndex = useMemo(
+    () =>
+      allTracks.map((track) => ({
+        track,
+        searchText: normalize(`${track.title} ${track.artist}`),
+      })),
+    [allTracks],
+  );
   const deviceTracks = allTracks.filter(
     (track) => track.id.startsWith("local:") || track.id.startsWith("local-"),
   );
@@ -785,7 +810,7 @@ export default function App() {
     }
     return queue.findIndex((t) => t.id === current.id);
   }, [queueState.currentIndex, queue, current.id]);
-  const liked = favorites.includes(current.id);
+  const liked = favoritesSet.has(current.id);
   const effectiveDuration = duration || current.duration || 1;
 
   function showNotice(msg: string) {
@@ -816,21 +841,38 @@ export default function App() {
   useEffect(() => {
     if (!native || android) return;
     let active = true;
+    let rafId = 0;
+    let timerId: number | undefined;
+    let inFlight = false;
     const win = getCurrentWindow();
     const syncMax = () => {
+      if (!active || inFlight) return;
+      inFlight = true;
       void win
         .isMaximized()
         .then((m) => {
-          if (active) setWindowMaximized(m);
+          if (active) setWindowMaximized((prev) => (prev === m ? prev : m));
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+    const scheduleSyncMax = () => {
+      if (timerId !== undefined) window.clearTimeout(timerId);
+      if (rafId) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        timerId = window.setTimeout(() => {
+          timerId = undefined;
+          syncMax();
+        }, 120);
+      });
     };
     syncMax();
     let unlisten: (() => void) | undefined;
     void win
-      .onResized(() => {
-        syncMax();
-      })
+      .onResized(scheduleSyncMax)
       .then((fn) => {
         if (active) unlisten = fn;
         else fn();
@@ -838,6 +880,8 @@ export default function App() {
       .catch(() => {});
     return () => {
       active = false;
+      if (rafId) window.cancelAnimationFrame(rafId);
+      if (timerId !== undefined) window.clearTimeout(timerId);
       unlisten?.();
     };
   }, []);
@@ -1307,6 +1351,7 @@ export default function App() {
       const systemReduced =
         typeof matchMedia === "function" &&
         matchMedia("(prefers-reduced-motion: reduce)").matches;
+      setSystemReducedMotion(systemReduced);
       document.documentElement.dataset.effects =
         reduced || systemReduced ? "reduced" : "full";
     };
@@ -1957,6 +2002,10 @@ export default function App() {
     ) {
       return;
     }
+    const lastFailAt = failedPreloadRef.current.get(nextTrack.id);
+    if (lastFailAt && Date.now() - lastFailAt < 60_000) {
+      return;
+    }
     const targetDeck = getStandbyDeck();
     const standbyEl = getDeckEl(targetDeck);
     if (!standbyEl) return;
@@ -2005,6 +2054,7 @@ export default function App() {
         );
         if (!attached && preloadedNextRef.current?.trackId === nextTrack.id) {
           preloadedNextRef.current = null;
+          failedPreloadRef.current.set(nextTrack.id, Date.now());
         }
       } else {
         detachHlsDeck(targetDeck);
@@ -2015,6 +2065,7 @@ export default function App() {
         if (standbyEl.readyState >= 2) markReady();
       }
     } catch {
+      failedPreloadRef.current.set(nextTrack.id, Date.now());
       // Preload failure falls back safely to on-demand play at track end.
     } finally {
       if (preloadingForIdRef.current === nextTrack.id) {
@@ -2576,6 +2627,7 @@ export default function App() {
     // Manual Next ALWAYS advances past Repeat One instead of trapping user.
     const nextRes = advanceNext(cur, "manual");
     if (nextRes.action === "play") {
+      failedPreloadRef.current.delete(nextRes.track.id);
       // Both preloaded and on-demand manual skips have exactly one outgoing event.
       if (current.id !== nextRes.track.id) flushPlayEvent(false);
       commitQueueState(nextRes.state, false);
@@ -2807,9 +2859,14 @@ export default function App() {
   }
 
   const activePlaylist = playlists.find((p) => p.id === selectedPlaylist);
-  const matching = allTracks.filter((t) =>
-    normalize(`${t.title} ${t.artist}`).includes(normalize(query)),
-  );
+  const matching = useMemo(() => {
+    const trimmed = query.trim();
+    if (!trimmed) return allTracks;
+    const normQuery = normalize(trimmed);
+    return normalizedTrackIndex
+      .filter((entry) => entry.searchText.includes(normQuery))
+      .map((entry) => entry.track);
+  }, [allTracks, normalizedTrackIndex, query]);
 
   function updateQueue(next: QueueEntry[]) {
     const cur = queueStateRef.current;
@@ -3226,69 +3283,83 @@ export default function App() {
     if (!android) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
-    async function poll() {
-      try {
-        const state = await backend.player("state");
-        if (disposed) return;
-        const videoId = state.source === "youtube-video" ? state.id : "";
-        const videoLive = state.source === "youtube-video" ? Boolean(state.live) : false;
-        setNativeVideoId(previous => previous === videoId ? previous : videoId);
-        setNativeVideoLive(previous => previous === videoLive ? previous : videoLive);
-        const nextSleep = state.sleepRemaining > 0 ? state.sleepRemaining : null;
-        setSleepRemainingSec(prev => prev === nextSleep ? prev : nextSleep);
-        // Only the service's actual timer callback advances the epoch. Canceling,
-        // rescheduling, or seeing <1 second left must not cancel a playback intent.
-        const epoch = state.sleepEpoch ?? 0;
-        const previousSleep = nativeSleepState.current;
-        nativeSleepState.current = { epoch, armed: nextSleep !== null };
-        if (previousSleep?.armed && nextSleep === null) setSleepMinutesState(null);
-        if (previousSleep && previousSleep.epoch !== epoch) {
-          pendingPlayback.current++;
-          nativeStarting.current = false;
-          autoRadioGenRef.current++;
-          if (nextSleep === null) setSleepMinutesState(null);
+    const applyState = (state: Awaited<ReturnType<typeof backend.player>>) => {
+      if (disposed) return;
+      const videoId = state.source === "youtube-video" ? state.id : "";
+      const videoLive = state.source === "youtube-video" ? Boolean(state.live) : false;
+      setNativeVideoId(previous => previous === videoId ? previous : videoId);
+      setNativeVideoLive(previous => previous === videoLive ? previous : videoLive);
+      const nextSleep = state.sleepRemaining > 0 ? state.sleepRemaining : null;
+      setSleepRemainingSec(prev => prev === nextSleep ? prev : nextSleep);
+      // Only the service's actual timer callback advances the epoch. Canceling,
+      // rescheduling, or seeing <1 second left must not cancel a playback intent.
+      const epoch = state.sleepEpoch ?? 0;
+      const previousSleep = nativeSleepState.current;
+      nativeSleepState.current = { epoch, armed: nextSleep !== null };
+      if (previousSleep?.armed && nextSleep === null) setSleepMinutesState(null);
+      if (previousSleep && previousSleep.epoch !== epoch) {
+        pendingPlayback.current++;
+        nativeStarting.current = false;
+        autoRadioGenRef.current++;
+        if (nextSleep === null) setSleepMinutesState(null);
+      }
+      const controlledVideo = state.source === "youtube-video" && ytControls.current !== null;
+      if (state.id && !nativeStarting.current && !controlledVideo) {
+        nativeReady.current = state.id;
+        const idxInPlay = queueStateRef.current.playQueue.findIndex((t) => t.id === state.id);
+        if (idxInPlay >= 0 && idxInPlay !== queueStateRef.current.currentIndex) {
+          commitQueueState({ ...queueStateRef.current, currentIndex: idxInPlay }, false);
         }
-        const controlledVideo = state.source === "youtube-video" && ytControls.current !== null;
-        if (state.id && !nativeStarting.current && !controlledVideo) {
-          nativeReady.current = state.id;
-          const idxInPlay = queueStateRef.current.playQueue.findIndex((t) => t.id === state.id);
-          if (idxInPlay >= 0 && idxInPlay !== queueStateRef.current.currentIndex) {
-            commitQueueState({ ...queueStateRef.current, currentIndex: idxInPlay }, false);
-          }
-          setCurrent(prev => prev.id === state.id ? (prev.url === "native:player" ? prev : { ...prev, url: "native:player" }) : { ...(liveQueue.current.find(t => t.id === state.id) ?? { id: state.id, title: state.title, artist: state.artist, image: state.image || "", duration: state.duration, album: state.source === "youtube-video" ? "YouTube" : "" }), url: "native:player" });
-          setPlaying(prev => prev === state.playing ? prev : state.playing);
-          if (state.cycleEnded && lastAndroidCycleEndId.current !== state.id) {
-            lastAndroidCycleEndId.current = state.id;
-            if (queueStateRef.current.repeatMode === "off" && queueStateRef.current.autoRadio) {
-              const seed = liveQueue.current.find((t) => t.id === state.id) ?? current;
-              if (resolvedTrack(seed)) {
-                handleEndOfCycleRadio(seed);
-              }
+        setCurrent(prev => prev.id === state.id ? (prev.url === "native:player" ? prev : { ...prev, url: "native:player" }) : { ...(liveQueue.current.find(t => t.id === state.id) ?? { id: state.id, title: state.title, artist: state.artist, image: state.image || "", duration: state.duration, album: state.source === "youtube-video" ? "YouTube" : "" }), url: "native:player" });
+        setPlaying(prev => prev === state.playing ? prev : state.playing);
+        if (state.cycleEnded && lastAndroidCycleEndId.current !== state.id) {
+          lastAndroidCycleEndId.current = state.id;
+          if (queueStateRef.current.repeatMode === "off" && queueStateRef.current.autoRadio) {
+            const seed = liveQueue.current.find((t) => t.id === state.id) ?? current;
+            if (resolvedTrack(seed)) {
+              handleEndOfCycleRadio(seed);
             }
-          } else if (!state.cycleEnded) {
-            lastAndroidCycleEndId.current = null;
           }
-          if (state.eqPreset && EQ_PRESETS.some((p) => p.id === state.eqPreset)) {
-            const pId = state.eqPreset;
-            setEqPreset((prev) => (prev === pId ? prev : pId));
-          }
-          playbackTimeStore.setTime(state.position, state.duration);
-          setDuration(prev => Math.abs(prev - state.duration) < 0.5 ? prev : state.duration);
-          if (state.position >= 5 && recordedTrack.current !== state.id) {
-            recordedTrack.current = state.id;
-            const revision = historyRevision.current;
-            void backend.record(state.id).then(() => backend.history()).then((ids) => {
-              if (historyRevision.current === revision) setHistory(ids);
-            }).catch(() => {});
-          }
+        } else if (!state.cycleEnded) {
+          lastAndroidCycleEndId.current = null;
         }
-        if (state.error && state.error !== nativeError.current) { nativeError.current = state.error; showNotice(`Không phát được nguồn nhạc (${state.error}). Hãy thử lại hoặc chọn bài khác.`); }
-        if (!state.error) nativeError.current = "";
-      } catch { /* The service may be starting. Retry while the UI is mounted. */ }
-      if (!disposed) timer = setTimeout(poll, 750);
+        if (state.eqPreset && EQ_PRESETS.some((p) => p.id === state.eqPreset)) {
+          const pId = state.eqPreset;
+          setEqPreset((prev) => (prev === pId ? prev : pId));
+        }
+        playbackTimeStore.setTime(state.position, state.duration);
+        setDuration(prev => Math.abs(prev - state.duration) < 0.5 ? prev : state.duration);
+        if (state.position >= 5 && recordedTrack.current !== state.id) {
+          recordedTrack.current = state.id;
+          const revision = historyRevision.current;
+          void backend.record(state.id).then(() => backend.history()).then((ids) => {
+            if (historyRevision.current === revision) setHistory(ids);
+          }).catch(() => {});
+        }
+      }
+      if (state.error && state.error !== nativeError.current) { nativeError.current = state.error; showNotice(`Không phát được nguồn nhạc (${state.error}). Hãy thử lại hoặc chọn bài khác.`); }
+      if (!state.error) nativeError.current = "";
+    };
+    const onSharedState = (ev: Event) => {
+      const detail = (ev as CustomEvent<Awaited<ReturnType<typeof backend.player>>>).detail;
+      if (detail) applyState(detail);
+    };
+    window.addEventListener("dmusic-native-state-sync", onSharedState);
+    async function poll() {
+      const ytOwnsPoll = ytControls.current !== null && !nativeStarting.current;
+      if (!ytOwnsPoll) {
+        try {
+          applyState(await backend.player("state"));
+        } catch { /* The service may be starting. Retry while the UI is mounted. */ }
+      }
+      if (!disposed) timer = setTimeout(poll, ytOwnsPoll ? 2500 : 750);
     }
     void poll();
-    return () => { disposed = true; clearTimeout(timer); };
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      window.removeEventListener("dmusic-native-state-sync", onSharedState);
+    };
   }, []);
   useEffect(() => {
     if (android || !("mediaSession" in navigator)) return;
@@ -3312,10 +3383,10 @@ export default function App() {
     playlists: widgetPlaylistsPayload,
     playing: widgetYouTube ? ytPlayback.playing : playing,
     duration: widgetYouTube ? ytPlayback.duration : duration,
-    liked: widgetYouTube ? favorites.includes(ytPlayback.id) : liked,
+    liked: widgetYouTube ? favoritesSet.has(ytPlayback.id) : liked,
     favoritesCount: favorites.length,
     analyser,
-    reduced,
+    reduced: effectiveReducedMotion,
     eqPreset,
     eqBands,
     sleepMinutes,
@@ -3411,16 +3482,16 @@ export default function App() {
             <span className="album-column">{track.album}</span>
             <IconButton
               label={
-                favorites.includes(track.id)
+                favoritesSet.has(track.id)
                   ? `Bỏ yêu thích ${track.title}`
                   : `Yêu thích ${track.title}`
               }
-              active={favorites.includes(track.id)}
+              active={favoritesSet.has(track.id)}
               onClick={() => toggleFavorite(track.id)}
             >
               <Heart
                 size={16}
-                fill={favorites.includes(track.id) ? "currentColor" : "none"}
+                fill={favoritesSet.has(track.id) ? "currentColor" : "none"}
               />
             </IconButton>
             <span className="track-time">
@@ -4043,13 +4114,11 @@ export default function App() {
               <h1>Bài hát yêu thích</h1>
               <p>Những giai điệu bạn muốn giữ lại.</p>
               <span>
-                Thư viện của bạn <b>·</b>{" "}
-                {allTracks.filter((t) => favorites.includes(t.id)).length} bài
-                hát
+                Thư viện của bạn <b>·</b> {favoriteTracks.length} bài hát
               </span>
             </div>
           </div>
-          {trackRows(allTracks.filter((t) => favorites.includes(t.id)))}
+          {trackRows(favoriteTracks)}
         </>
       );
     }
@@ -4081,9 +4150,10 @@ export default function App() {
             </button>
           )}
           {trackRows(
-            history.flatMap((id) =>
-              allTracks.filter((track) => track.id === id),
-            ),
+            history.flatMap((id) => {
+              const found = trackById.get(id);
+              return found ? [found] : [];
+            }),
           )}
         </>
       );
@@ -4181,9 +4251,10 @@ export default function App() {
             </div>
           )}
           {trackRows(
-            activePlaylist.ids.flatMap((id) =>
-              allTracks.filter((track) => track.id === id),
-            ),
+            activePlaylist.ids.flatMap((id) => {
+              const found = trackById.get(id);
+              return found ? [found] : [];
+            }),
           )}
         </>
       );
@@ -4559,7 +4630,7 @@ export default function App() {
             accent={trackAccent}
             bars={16}
             height={26}
-            reduced={reduced}
+            reduced={effectiveReducedMotion}
           />
         </div>
       </div>
@@ -5789,7 +5860,7 @@ export default function App() {
             repeatMode={repeatMode}
             autoRadio={autoRadio}
             analyser={analyser}
-            reduced={reduced}
+            reduced={effectiveReducedMotion}
             auraTheme={auraTheme}
             customAuraColor={customAuraColor}
             trackAccent={trackAccent}

@@ -80,10 +80,15 @@ class MainActivity : TauriActivity() {
     private set
   @Volatile var pipVideoPlaying: Boolean = false
     private set
+  @Volatile private var pipActiveId: String = ""
   @Volatile private var pipAspectWidth: Int = 16
   @Volatile private var pipAspectHeight: Int = 9
   @Volatile var inPipMode: Boolean = false
     private set
+  private var lastPipSignature: String = ""
+  private var lastInlineSpec: InlineSurfaceSpec? = null
+  private var videoFullscreenManual: Boolean = false
+  private var pipExitNotifyRunnable: Runnable? = null
 
   private val pipActionReceiver = object : BroadcastReceiver() {
     override fun onReceive(context: Context?, intent: Intent?) {
@@ -186,22 +191,16 @@ class MainActivity : TauriActivity() {
       packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
   }
 
-  private fun buildPipParams(): PictureInPictureParams? {
+  private fun buildPipParams(isPlaying: Boolean, autoEnter: Boolean): PictureInPictureParams? {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
     val w = pipAspectWidth.coerceAtLeast(1)
     val h = pipAspectHeight.coerceAtLeast(1)
     val rawRatio = w.toFloat() / h.toFloat()
-    val rational = when {
-      !rawRatio.isFinite() || rawRatio <= 0f -> Rational(16, 9)
-      rawRatio > 2.38f -> Rational(238, 100)
-      rawRatio < 0.42f -> Rational(42, 100)
-      else -> Rational(w.coerceAtMost(2400), h.coerceAtMost(2400))
-    }
-    val player = PlaybackService.instance?.currentPlayer()
-    val isPlaying = if (player != null && player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true) {
-      player.playWhenReady && player.playbackState in intArrayOf(Player.STATE_BUFFERING, Player.STATE_READY)
+    val rational = if (!rawRatio.isFinite() || rawRatio <= 0f) {
+      Rational(16, 9)
     } else {
-      pipVideoPlaying
+      val clamped = rawRatio.coerceIn(0.42f, 2.38f)
+      Rational((clamped * 1000f).roundToInt().coerceIn(420, 2380), 1000)
     }
     val toggleIntent = PendingIntent.getBroadcast(
       this,
@@ -221,62 +220,93 @@ class MainActivity : TauriActivity() {
       .setAspectRatio(rational)
       .setActions(listOf(action))
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-      builder.setAutoEnterEnabled(pipVideoActive && isPlaying)
+      builder.setAutoEnterEnabled(autoEnter)
       builder.setSeamlessResizeEnabled(true)
     }
     return builder.build()
   }
 
-  fun refreshPipParams() {
+  private fun isPipMediaReady(player: Player?): Boolean {
+    if (player == null) return false
+    if (player.mediaMetadata.extras?.getBoolean("youtubeVideo") != true) return false
+    if (pipActiveId.isNotEmpty() && player.currentMediaItem?.mediaId != pipActiveId) return false
+    if (player.playbackState == Player.STATE_IDLE) return false
+    return player.videoSize.width > 0 && player.videoSize.height > 0
+  }
+
+  fun refreshPipParams(force: Boolean = false) {
     if (!supportsPip()) return
     runOnUiThread {
       if (isFinishing || isDestroyed) return@runOnUiThread
+      if (!pipVideoActive && !inPipMode) {
+        if (force || lastPipSignature != "off") {
+          lastPipSignature = "off"
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+              setPictureInPictureParams(
+                PictureInPictureParams.Builder()
+                  .setAutoEnterEnabled(false)
+                  .setSeamlessResizeEnabled(true)
+                  .build()
+              )
+            }
+          }
+        }
+        return@runOnUiThread
+      }
       val player = PlaybackService.instance?.currentPlayer()
-      if (player != null && player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true) {
+      val matches = player != null &&
+        player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true &&
+        (pipActiveId.isEmpty() || player.currentMediaItem?.mediaId == pipActiveId)
+      if (matches && player != null) {
         pipVideoPlaying = player.playWhenReady && player.playbackState in intArrayOf(Player.STATE_BUFFERING, Player.STATE_READY)
         if (player.videoSize.width > 0 && player.videoSize.height > 0) {
           pipAspectWidth = player.videoSize.width
           pipAspectHeight = player.videoSize.height
         }
       }
+      val ready = isPipMediaReady(player)
+      val autoEnter = pipVideoActive && pipVideoPlaying && ready
+      val ratioBucket = ((pipAspectWidth.toFloat() / pipAspectHeight.coerceAtLeast(1).toFloat()).coerceIn(0.42f, 2.38f) * 1000f).roundToInt()
+      val sig = "$pipVideoActive|$pipVideoPlaying|$autoEnter|$ratioBucket|$pipActiveId"
+      if (!force && sig == lastPipSignature) return@runOnUiThread
+      lastPipSignature = sig
       runCatching {
-        buildPipParams()?.let { setPictureInPictureParams(it) }
+        buildPipParams(pipVideoPlaying, autoEnter)?.let { setPictureInPictureParams(it) }
       }
     }
   }
 
-  fun setPipState(active: Boolean, playing: Boolean, aspectWidth: Int, aspectHeight: Int) {
+  fun setPipState(active: Boolean, playing: Boolean, aspectWidth: Int, aspectHeight: Int, videoId: String = "") {
+    val changed = pipVideoActive != active || pipActiveId != videoId
     pipVideoActive = active
     pipVideoPlaying = playing
+    pipActiveId = videoId
     if (aspectWidth > 0 && aspectHeight > 0) {
       pipAspectWidth = aspectWidth
       pipAspectHeight = aspectHeight
     }
-    refreshPipParams()
+    refreshPipParams(force = changed)
   }
 
   fun enterPipIfEligible(): Boolean {
     if (!supportsPip() || isFinishing || isDestroyed) return false
     if (inPipMode) return true
+    if (!pipVideoActive) return false
     val player = PlaybackService.instance?.currentPlayer()
-    val hasYtVideo = player != null && player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true
-    if (!hasYtVideo && !pipVideoActive) return false
-    if (player != null && player.videoSize.width > 0 && player.videoSize.height > 0) {
-      pipAspectWidth = player.videoSize.width
-      pipAspectHeight = player.videoSize.height
-    }
+    if (!isPipMediaReady(player) || player == null) return false
+    pipAspectWidth = player.videoSize.width
+    pipAspectHeight = player.videoSize.height
+    val isPlaying = player.playWhenReady && player.playbackState in intArrayOf(Player.STATE_BUFFERING, Player.STATE_READY)
     return runCatching {
-      val params = buildPipParams() ?: return@runCatching false
+      val params = buildPipParams(isPlaying, true) ?: return@runCatching false
       enterPictureInPictureMode(params)
     }.getOrDefault(false)
   }
 
   override fun onUserLeaveHint() {
     super.onUserLeaveHint()
-    if (pipVideoActive && pipVideoPlaying && !inPipMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-      enterPipIfEligible()
-    } else if (pipVideoActive && pipVideoPlaying && !inPipMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-      // Fallback for OEM launchers where autoEnterEnabled doesn't fire on 3-button Home.
+    if (pipVideoActive && pipVideoPlaying && !inPipMode && isPipMediaReady(PlaybackService.instance?.currentPlayer())) {
       enterPipIfEligible()
     }
   }
@@ -287,13 +317,16 @@ class MainActivity : TauriActivity() {
   ) {
     super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
     inPipMode = isInPictureInPictureMode
+    pipExitNotifyRunnable?.let { window.decorView.removeCallbacks(it) }
+    pipExitNotifyRunnable = null
     val web = findWebView(window.decorView)
     if (isInPictureInPictureMode) {
-      web?.evaluateJavascript("document.documentElement.classList.add('yt-in-pip')", null)
-      web?.visibility = View.INVISIBLE
       val host = ensureInlineVideoHost()
       val player = PlaybackService.instance?.currentPlayer()
-      if (host != null && player != null && player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true) {
+      val ready = isPipMediaReady(player)
+      if (host != null && ready && player != null) {
+        web?.evaluateJavascript("document.documentElement.classList.add('yt-in-pip')", null)
+        web?.visibility = View.INVISIBLE
         val (slot, pv) = host
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
           .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
@@ -322,7 +355,7 @@ class MainActivity : TauriActivity() {
         if (pv.player !== player) pv.player = player
         slot.visibility = View.VISIBLE
       }
-      refreshPipParams()
+      refreshPipParams(force = true)
     } else {
       web?.visibility = View.VISIBLE
       if (videoFullscreen) {
@@ -330,7 +363,17 @@ class MainActivity : TauriActivity() {
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.systemBars())
       }
+      // Restore cached non-PiP geometry right away so exit never leaves MATCH_PARENT stuck.
+      lastInlineSpec?.let { spec ->
+        if (spec.visible) {
+          setInlineVideoSurface(spec)
+        } else {
+          inlineVideoSlot?.visibility = View.GONE
+          inlinePlayerView?.player = null
+        }
+      }
       val notifyExit = Runnable {
+        pipExitNotifyRunnable = null
         if (!isFinishing && !isDestroyed && !inPipMode) {
           findWebView(window.decorView)?.evaluateJavascript(
             "document.documentElement.classList.remove('yt-in-pip');window.dispatchEvent(new CustomEvent('dmusic-pip-changed', { detail: { inPip: false } }))",
@@ -338,9 +381,8 @@ class MainActivity : TauriActivity() {
           )
         }
       }
+      pipExitNotifyRunnable = notifyExit
       window.decorView.post(notifyExit)
-      window.decorView.postDelayed(notifyExit, 180L)
-      window.decorView.postDelayed(notifyExit, 360L)
     }
   }
 
@@ -458,16 +500,21 @@ class MainActivity : TauriActivity() {
     syncKeepScreenOn()
   }
 
-  fun setVideoFullscreen(enabled: Boolean) {
+  fun setVideoFullscreen(enabled: Boolean, manual: Boolean = true) {
     runOnUiThread {
       if (inPipMode) return@runOnUiThread
       videoFullscreen = enabled
+      videoFullscreenManual = enabled && manual
       applyCutoutMode()
       val controller = WindowInsetsControllerCompat(window, window.decorView)
       if (enabled) {
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.systemBars())
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        requestedOrientation = if (manual) {
+          ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+          ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
       } else {
         controller.show(WindowInsetsCompat.Type.systemBars())
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -587,7 +634,9 @@ class MainActivity : TauriActivity() {
 
   fun setInlineVideoSurface(spec: InlineSurfaceSpec) {
     runOnUiThread {
-      if (isFinishing || isDestroyed || inPipMode) return@runOnUiThread
+      if (isFinishing || isDestroyed) return@runOnUiThread
+      lastInlineSpec = if (spec.visible) spec else null
+      if (inPipMode) return@runOnUiThread
       if (!spec.visible) {
         inlineSurfaceActive = false
         inlineActiveId = ""
@@ -720,6 +769,7 @@ class MainActivity : TauriActivity() {
 
   fun clearInlineVideoSurface() {
     runOnUiThread {
+      lastInlineSpec = null
       inlineSurfaceActive = false
       inlineActiveId = ""
       inlineVideoKeepScreenOn = false
@@ -740,17 +790,23 @@ class MainActivity : TauriActivity() {
 
   override fun onDestroy() {
     runCatching { unregisterReceiver(pipActionReceiver) }
+    pipExitNotifyRunnable?.let { window.decorView.removeCallbacks(it) }
+    pipExitNotifyRunnable = null
     widgetIntentHandler.removeCallbacksAndMessages(null)
+    lastInlineSpec = null
     inlinePlayerView?.player = null
     inlinePlayerView = null
     inlineVideoSlot = null
     inlineSurfaceActive = false
     pipVideoActive = false
     pipVideoPlaying = false
+    pipActiveId = ""
+    lastPipSignature = ""
     inPipMode = false
     if (instance === this) instance = null
     inlineVideoKeepScreenOn = false
     videoFullscreen = false
+    videoFullscreenManual = false
     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     super.onDestroy()
   }

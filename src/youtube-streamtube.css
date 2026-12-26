@@ -2893,7 +2893,9 @@ html[data-effects="reduced"] .yt-st-suggest-menu,
 html[data-effects="reduced"] .yt-st-account-popover.is-native,
 html[data-effects="reduced"] .yt-st-ctx-menu,
 html[data-effects="reduced"] .yt-st-sidebar-drawer-backdrop,
-html[data-effects="reduced"] .yt-st-sidebar-drawer-backdrop .yt-st-sidebar {
+html[data-effects="reduced"] .yt-st-sidebar-drawer-backdrop .yt-st-sidebar,
+html[data-effects="reduced"] .yt-player-portal-host.is-st-watch .yt-player-menu,
+html[data-effects="reduced"] .yt-player-menu.is-sheet {
   backdrop-filter: blur(8px) !important;
   -webkit-backdrop-filter: blur(8px) !important;
 }

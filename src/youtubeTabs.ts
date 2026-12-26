@@ -382,6 +382,34 @@ export function advancePlayingVideo(
   return { ...state, tabs, playingVideo: nextVideo };
 }
 
+export function retreatPlayingVideo(
+  state: YouTubeTabsState,
+  prevVideo: YtVideo,
+): YouTubeTabsState {
+  const prevRoute: YtTabRoute = { kind: "watch", video: prevVideo };
+  const ownerId = state.playingTabId;
+  if (!ownerId) {
+    return { ...state, playingVideo: prevVideo };
+  }
+  const owner = state.tabs.find((t) => t.id === ownerId);
+  if (!owner || owner.route.kind !== "watch") {
+    return { ...state, playingVideo: prevVideo };
+  }
+  // Update ONLY the playing owner tab so Previous never hijacks another active tab (e.g. Search).
+  const tabs = state.tabs.map((tab) => {
+    if (tab.id !== ownerId) return tab;
+    return {
+      ...tab,
+      route: prevRoute,
+      title: tabLabelForRoute(prevRoute),
+      isLive: Boolean(prevVideo.isLive),
+      scrollTop: 0,
+      resumeTime: state.videoPositions[prevVideo.id],
+    };
+  });
+  return { ...state, tabs, playingVideo: prevVideo };
+}
+
 const VALID_VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
 const VALID_CHANNEL_ID = /^UC[A-Za-z0-9_-]{8,30}$/;
 

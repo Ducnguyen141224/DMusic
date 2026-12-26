@@ -203,10 +203,11 @@ export type YtTvDeviceCode = {
   verificationUrl: string;
   interval: number;
   expiresIn: number;
+  loginEpoch?: number;
 };
 
 export type YtTvPollResult = {
-  status: "pending" | "slow_down" | "approved" | "expired" | "denied" | "error";
+  status: "pending" | "slow_down" | "approved" | "expired" | "denied" | "cancelled" | "error";
   account?: YtTvAccount | null;
   error?: string | null;
 };
@@ -507,8 +508,12 @@ export const backend = {
     invoke<boolean>("yt_set_history_paused", { paused }),
   ytTvStatus: () => invoke<YtTvStatus>("yt_tv_status"),
   ytTvStartLogin: () => invoke<YtTvDeviceCode>("yt_tv_start_login"),
-  ytTvPollLogin: (deviceCode: string) =>
-    invoke<YtTvPollResult>("yt_tv_poll_login", { deviceCode }),
+  ytTvPollLogin: (deviceCode: string, loginEpoch?: number) =>
+    invoke<YtTvPollResult>("yt_tv_poll_login", {
+      deviceCode,
+      loginEpoch: loginEpoch ?? null,
+    }),
+  ytTvCancelLogin: () => invoke<number>("yt_tv_cancel_login"),
   ytTvDisconnect: () => invoke<void>("yt_tv_disconnect"),
   ytLegacyOAuthStatus: () => invoke<{ present: boolean }>("yt_legacy_oauth_status"),
   ytLegacyOAuthDisconnect: () => invoke<void>("yt_legacy_oauth_disconnect"),
@@ -558,10 +563,23 @@ export const backend = {
   syncAndroidWidgetConfig: (config: object) =>
     invoke<void>("sync_android_widget_config", { config }),
   systemInsets: () => invoke<{ top: number; bottom: number }>("system_insets"),
-  setVideoFullscreen: (enabled: boolean) => invoke<void>("set_video_fullscreen", { enabled }),
+  setVideoFullscreen: (enabled: boolean, manual = true) =>
+    invoke<void>("set_video_fullscreen", { enabled, manual }),
   setKeepScreenOn: (enabled: boolean) => invoke<void>("set_keep_screen_on", { enabled }),
-  setPipState: (active: boolean, playing: boolean, aspectWidth = 16, aspectHeight = 9) =>
-    invoke<void>("set_pip_state", { active, playing, aspectWidth, aspectHeight }),
+  setPipState: (
+    active: boolean,
+    playing: boolean,
+    aspectWidth = 16,
+    aspectHeight = 9,
+    videoId = "",
+  ) =>
+    invoke<void>("set_pip_state", {
+      active,
+      playing,
+      aspectWidth,
+      aspectHeight,
+      videoId,
+    }),
   enterPip: () => invoke<boolean>("enter_pip"),
   setVideoSurface: (surface: NativeVideoSurface) => invoke<void>("set_video_surface", { surface }),
   openYouTube: (id: string, title: string, artist: string) => invoke<void>("open_youtube_player", { id, title, artist }),

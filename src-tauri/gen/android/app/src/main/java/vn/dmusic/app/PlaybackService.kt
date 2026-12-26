@@ -89,13 +89,21 @@ class PlaybackService : MediaSessionService() {
                     if (playbackState == Player.STATE_ENDED && repeatModeName == "off") {
                         cycleEnded = true
                     }
-                    MainActivity.instance?.syncKeepScreenOn()
-                    MainActivity.instance?.refreshPipParams()
+                    MainActivity.instance?.let { main ->
+                        main.syncKeepScreenOn()
+                        if (mediaMetadata.extras?.getBoolean("youtubeVideo") == true || main.inPipMode || main.pipVideoActive) {
+                            main.refreshPipParams()
+                        }
+                    }
                     DMusicWidget.updateAll(this@PlaybackService, this@apply)
                 }
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
-                    MainActivity.instance?.syncKeepScreenOn()
-                    MainActivity.instance?.refreshPipParams()
+                    MainActivity.instance?.let { main ->
+                        main.syncKeepScreenOn()
+                        if (mediaMetadata.extras?.getBoolean("youtubeVideo") == true || main.inPipMode || main.pipVideoActive) {
+                            main.refreshPipParams()
+                        }
+                    }
                 }
                 override fun onEvents(player: Player, events: Player.Events) {
                     DMusicWidget.updateAll(this@PlaybackService, player)

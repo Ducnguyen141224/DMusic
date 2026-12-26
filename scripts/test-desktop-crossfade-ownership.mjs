@@ -35,7 +35,7 @@ function fixture() {
     desktopPlayIntent:ref(0), playbackSourceRef:ref("music"), nativeStarting:ref(false),
     audio:ref(A), standbyAudio:ref(B), setPlaybackSource:noop, setFullPlayer:noop, useCallback:fn=>fn,
     current:a, ytActive:false, duration:120, queueStateRef:ref({next:b,playQueue:[a,b]}), activeDeckRef:ref("A"),
-    preloadedNextRef:ref(pre), preloadingForIdRef:ref(null), crossfadingRef:ref(false), crossfadeEpoch:ref(0),
+    preloadedNextRef:ref(pre), preloadingForIdRef:ref(null), failedPreloadRef:ref(new Map()), crossfadingRef:ref(false), crossfadeEpoch:ref(0),
     crossfadeCleanupRef:ref(null), recordedTrack:ref(a.id), recorded30sTrack:ref(a.id),
     heard:ref({last:117, total:116}), pendingPlayback:ref(1), crossfadeEnabled:true, CROSSFADE_DURATION_SEC:3,
     android:false, native:true, volume:0.7, ensureWebAudio:noop, audioCtxRef:ref({currentTime:5,state:"running",resume:async()=>{}}),
