@@ -20,6 +20,8 @@ export type HomeRecommendations = {
   newReleases: Track[];
   source: CatalogSource;
 };
+export type CloseBehavior = "ask" | "tray" | "exit";
+
 export type AppUpdateInfo = {
   available: boolean;
   currentVersion: string;
@@ -474,6 +476,11 @@ export const backend = {
   preferences: <T>() => invoke<T | null>("get_preferences"),
   setPreferences: (preferences: object) =>
     invoke<void>("set_preferences", { preferences }),
+  closeBehavior: () => invoke<CloseBehavior>("get_close_behavior"),
+  setCloseBehavior: (behavior: CloseBehavior) =>
+    invoke<CloseBehavior>("set_close_behavior", { behavior }),
+  hideMainWindow: () => invoke<void>("hide_main_window"),
+  quitApp: () => invoke<void>("quit_app"),
   pick: () => invoke<PickLocalResult>("pick_local_files"),
   playback: async (id: string) => {
     const decision = await invoke<

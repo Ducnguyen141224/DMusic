@@ -702,6 +702,57 @@ fn set_provider_enabled(store: State<'_, Store>, enabled: bool) -> Result<()> {
 }
 
 #[tauri::command]
+fn get_close_behavior(store: State<'_, Store>) -> Result<String> {
+    let val = store
+        .setting("close_behavior")?
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "ask".to_owned());
+    Ok(normalize_close_behavior(&val).to_owned())
+}
+
+fn normalize_close_behavior(raw: &str) -> &'static str {
+    match raw.trim() {
+        "tray" => "tray",
+        "exit" => "exit",
+        _ => "ask",
+    }
+}
+
+fn parse_close_behavior(raw: &str) -> Result<&'static str> {
+    match raw.trim() {
+        "ask" => Ok("ask"),
+        "tray" => Ok("tray"),
+        "exit" => Ok("exit"),
+        _ => Err(AppError::InvalidInput),
+    }
+}
+
+#[tauri::command]
+fn set_close_behavior(store: State<'_, Store>, behavior: String) -> Result<String> {
+    let valid = parse_close_behavior(&behavior)?;
+    store.set_setting("close_behavior", &serde_json::Value::String(valid.to_owned()))?;
+    Ok(valid.to_owned())
+}
+
+#[tauri::command]
+fn hide_main_window(app: AppHandle) -> Result<()> {
+    #[cfg(desktop)]
+    if let Some(window) = app.get_webview_window("main") {
+        window.hide().map_err(|_| AppError::MediaUnavailable)?;
+    }
+    let _ = app;
+    Ok(())
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    #[cfg(desktop)]
+    app.exit(0);
+    #[cfg(not(desktop))]
+    let _ = app;
+}
+
+#[tauri::command]
 fn get_preferences(store: State<'_, Store>) -> Result<Option<serde_json::Value>> {
     store.setting("preferences")
 }
@@ -962,7 +1013,30 @@ pub fn run() {
         .on_window_event(|window, event| {
             #[cfg(desktop)]
             if window.label() == "main" {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event { api.prevent_close(); let _ = window.hide(); }
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let behavior = window
+                        .app_handle()
+                        .try_state::<Store>()
+                        .and_then(|s| s.setting("close_behavior").ok().flatten())
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "ask".to_owned());
+                    match normalize_close_behavior(&behavior) {
+                        "tray" => {
+                            let _ = window.hide();
+                        }
+                        "exit" => {
+                            window.app_handle().exit(0);
+                        }
+                        _ => {
+                            use tauri::Emitter;
+                            let _ = window.unminimize();
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                            let _ = window.emit("main-close-requested", ());
+                        }
+                    }
+                }
             }
             let _ = (window, event);
         })
@@ -1035,6 +1109,10 @@ pub fn run() {
             set_provider_enabled,
             get_preferences,
             set_preferences,
+            get_close_behavior,
+            set_close_behavior,
+            hide_main_window,
+            quit_app,
             pick_local_files,
             request_playback,
             open_source,
@@ -1142,4 +1220,33 @@ pub fn run() {
             #[cfg(not(target_os = "android"))]
             let _ = (app, event);
         });
+}
+
+#[cfg(test)]
+mod close_behavior_tests {
+    use super::*;
+
+    #[test]
+    fn validates_and_persists_close_behavior() {
+        assert_eq!(parse_close_behavior("ask").unwrap(), "ask");
+        assert_eq!(parse_close_behavior("tray").unwrap(), "tray");
+        assert_eq!(parse_close_behavior("exit").unwrap(), "exit");
+        assert!(parse_close_behavior("invalid").is_err());
+        assert_eq!(normalize_close_behavior("tray"), "tray");
+        assert_eq!(normalize_close_behavior("exit"), "exit");
+        assert_eq!(normalize_close_behavior("unknown"), "ask");
+
+        let dir = std::env::temp_dir().join(format!("dmusic-close-pref-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("test.sqlite3")).unwrap();
+        assert_eq!(store.setting("close_behavior").unwrap(), None);
+        store
+            .set_setting("close_behavior", &serde_json::Value::String("tray".into()))
+            .unwrap();
+        assert_eq!(
+            store.setting("close_behavior").unwrap().and_then(|v| v.as_str().map(str::to_owned)),
+            Some("tray".to_owned())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

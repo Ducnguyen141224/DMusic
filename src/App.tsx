@@ -135,6 +135,7 @@ import {
   resolvedTrack,
   type AppUpdateInfo,
   type AppUpdateProgress,
+  type CloseBehavior,
   type HomeRecommendations,
   type LibraryAction,
   type LibraryState,
@@ -147,6 +148,7 @@ import {
   HomeWidgetDeck,
   WidgetStudioPage,
 } from "./components/Widgets";
+import { CloseWindowModal } from "./components/CloseWindowModal";
 import { FullPlayerModal, type FullPlayerTab } from "./components/FullPlayerModal";
 import { PullToRefresh } from "./components/PullToRefresh";
 import { SyncedLyricsView } from "./components/SyncedLyricsView";
@@ -402,6 +404,8 @@ export default function App() {
   const [volume, setVolume] = useState(1);
   const [rightOpen, setRightOpen] = useState(true);
   const [rightTab, setRightTab] = useState<"playing" | "queue" | "lyrics">("playing");
+  const [closeBehavior, setCloseBehavior] = useState<CloseBehavior>("ask");
+  const [closeModalOpen, setCloseModalOpen] = useState(false);
   const [lyricsData, setLyricsData] = useState<{
     id: string;
     loading: boolean;
@@ -1029,6 +1033,7 @@ export default function App() {
       });
     void backend.appVersion().then((v) => { if (active && v) setAppVersion(v); }).catch(() => {});
     if (!android) {
+      void backend.closeBehavior().then((b) => { if (active) setCloseBehavior(b); }).catch(() => {});
       void backend.widgetPinned().then((p) => { if (active) setSystemWidgetPinned(p); }).catch(() => {});
       void backend.pinnedWidgets().then((s) => {
         if (!active) return;
@@ -1036,6 +1041,11 @@ export default function App() {
         setLockedWidgets(s.locked ?? {});
       }).catch(() => {});
     }
+    const offCloseRequested = !android
+      ? listen("main-close-requested", () => {
+          if (active) setCloseModalOpen(true);
+        })
+      : Promise.resolve(() => {});
     const offPinned = listen<boolean>("widget-pinned-changed", (e) => {
       if (active) setSystemWidgetPinned(Boolean(e.payload));
     });
@@ -1086,6 +1096,7 @@ export default function App() {
       void offPinned.then((f) => f());
       void offWidgetsChanged.then((f) => f());
       void offProgress.then((f) => f());
+      void offCloseRequested.then((f) => f());
     };
   }, []);
 
@@ -4051,7 +4062,49 @@ export default function App() {
             </p>
           </div>
 
-          {native && !android && <div className="settings-group"><h2>Chạy nền</h2><p>Đóng cửa sổ để tiếp tục nghe. Mở lại hoặc thoát ứng dụng từ biểu tượng DMusic dưới khay hệ thống.</p><GlassButton onClick={() => void getCurrentWindow().close().catch(e => showNotice(backendMessage(e)))}>Ẩn xuống khay hệ thống</GlassButton></div>}
+          {native && !android && (
+            <div className="settings-group">
+              <h2>Chạy nền & Đóng cửa sổ</h2>
+              <p>Chọn hành động mặc định khi bạn bấm nút đóng (×) trên cửa sổ DMusic. Mở lại hoặc thoát ứng dụng từ biểu tượng DMusic dưới khay hệ thống.</p>
+              <div className="close-behavior-row" role="radiogroup" aria-label="Hành động khi đóng cửa sổ">
+                {(
+                  [
+                    { value: "ask", label: "Hỏi mỗi lần" },
+                    { value: "tray", label: "Thu nhỏ vào khay" },
+                    { value: "exit", label: "Thoát ứng dụng" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={closeBehavior === opt.value}
+                    className={`widget-chip ${closeBehavior === opt.value ? "is-active" : ""}`}
+                    onClick={() => {
+                      setCloseBehavior(opt.value);
+                      void backend
+                        .setCloseBehavior(opt.value)
+                        .then(() => {
+                          showNotice(
+                            opt.value === "ask"
+                              ? "Sẽ hỏi khi đóng cửa sổ."
+                              : opt.value === "tray"
+                                ? "Mặc định thu nhỏ vào khay hệ thống."
+                                : "Mặc định thoát hẳn ứng dụng.",
+                          );
+                        })
+                        .catch((e) => showNotice(backendMessage(e)));
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <GlassButton onClick={() => void backend.hideMainWindow().catch((e) => showNotice(backendMessage(e)))}>
+                Ẩn xuống khay hệ thống
+              </GlassButton>
+            </div>
+          )}
           <div className="settings-group">
             <h2>Chủ đề ánh sáng Aura</h2>
             <p>
@@ -5300,7 +5353,7 @@ export default function App() {
                   type="button"
                   className="window-ctrl-btn is-close"
                   aria-label="Đóng cửa sổ"
-                  title="Đóng (ẩn xuống khay hệ thống)"
+                  title="Đóng cửa sổ"
                   onClick={() => void getCurrentWindow().close().catch(() => {})}
                 >
                   <X size={16} />
@@ -6147,6 +6200,30 @@ export default function App() {
             onRetryLyrics={() => {
               lyricsCacheRef.current.clear();
               setLyricsRevision((r) => r + 1);
+            }}
+          />
+        )}
+
+        {native && !android && (
+          <CloseWindowModal
+            open={closeModalOpen}
+            accentColor={activeTheme.accent}
+            onClose={() => setCloseModalOpen(false)}
+            onSelect={async (action, remember) => {
+              setCloseModalOpen(false);
+              if (remember) {
+                setCloseBehavior(action);
+                try {
+                  await backend.setCloseBehavior(action);
+                } catch {
+                  // still honor immediate user choice
+                }
+              }
+              if (action === "tray") {
+                await backend.hideMainWindow().catch((e) => showNotice(backendMessage(e)));
+              } else {
+                await backend.quitApp().catch((e) => showNotice(backendMessage(e)));
+              }
             }}
           />
         )}

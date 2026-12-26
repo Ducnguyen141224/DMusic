@@ -3994,6 +3994,12 @@ function ShakaVideoPlayer({
   const nativeSeekGuardRef = useRef<{ target: number; ts: number }>({ target: 0, ts: 0 });
   const nativeStartedRef = useRef(false);
   const nativeEndedSentRef = useRef(false);
+  const nativeLiveAutoRetryRef = useRef<{ videoId: string; count: number; lastTs: number }>({
+    videoId: "",
+    count: 0,
+    lastTs: 0,
+  });
+  const recoveryResumeRef = useRef<{ videoId: string; time: number } | null>(null);
   const surfaceOwnerRef = useRef(Symbol("youtube-inline-video"));
 
   const [stableVolume, setStableVolume] = useState(() =>
@@ -5075,11 +5081,31 @@ function ShakaVideoPlayer({
           nativeOwnedRef.current = true;
           if (s.error) {
             nativePlaybackRef.current = null;
-            setError(
-              s.error === "stream_unavailable"
-                ? "Chưa lấy được luồng video YouTube. Hãy thử lại hoặc mở trình phát YouTube."
-                : s.error,
-            );
+            const shouldAutoRetry =
+              liveRef.current || /403|410|502|503|stream_unavailable|IO_BAD_HTTP_STATUS/i.test(s.error);
+            const nowTs = Date.now();
+            const retryState = nativeLiveAutoRetryRef.current;
+            if (retryState.videoId !== video.id || nowTs - retryState.lastTs > 60_000) {
+              retryState.videoId = video.id;
+              retryState.count = 0;
+            }
+            if (shouldAutoRetry && retryState.count < 2 && !loadingRef.current) {
+              retryState.count += 1;
+              retryState.lastTs = nowTs;
+              setError("");
+              setBuffering(true);
+              void launchNativeVideo({
+                forceRefresh: true,
+                show: false,
+                intentEpoch: initialIntentRef.current,
+              });
+            } else {
+              setError(
+                s.error === "stream_unavailable"
+                  ? "Chưa lấy được luồng video YouTube. Hãy thử lại hoặc mở trình phát YouTube."
+                  : s.error,
+              );
+            }
           } else if (!loadingRef.current) {
             setError((prev) => (prev ? "" : prev));
           }
@@ -5447,6 +5473,9 @@ function ShakaVideoPlayer({
     let cancelled = false;
     let liveRetryTimer: ReturnType<typeof setTimeout> | undefined;
     let liveWatchdog: ReturnType<typeof setInterval> | undefined;
+    let vodWatchdog: ReturnType<typeof setInterval> | undefined;
+    const withCacheBust = (url: string) =>
+      `${url}${url.includes("?") ? "&" : "?"}r=${Date.now()}`;
 
     async function mountPlayer() {
       if (!el || !playback) return;
@@ -5462,6 +5491,11 @@ function ShakaVideoPlayer({
       if (playback.kind === "direct") {
         el.src = playback.url;
         el.playbackRate = speedRef.current;
+        if (recoveryResumeRef.current?.videoId === video.id && recoveryResumeRef.current.time > 0.5) {
+          const target = recoveryResumeRef.current.time;
+          recoveryResumeRef.current = null;
+          el.currentTime = target;
+        }
         void el.play().catch(() => {});
         return;
       }
@@ -5472,7 +5506,7 @@ function ShakaVideoPlayer({
         if (Hls.isSupported()) {
           const liveConfig = {
             lowLatencyMode: false,
-            liveSyncDurationCount: 4,
+            liveSyncDurationCount: 3,
             liveMaxLatencyDurationCount: Infinity,
             maxLiveSyncPlaybackRate: 1,
             maxBufferLength: 24,
@@ -5490,8 +5524,12 @@ function ShakaVideoPlayer({
             maxBufferLength: 30,
             maxMaxBufferLength: 60,
             backBufferLength: 30,
-            fragLoadingMaxRetry: 4,
+            fragLoadingMaxRetry: 6,
+            levelLoadingMaxRetry: 4,
             manifestLoadingMaxRetry: 4,
+            fragLoadingTimeOut: 15000,
+            levelLoadingTimeOut: 12000,
+            manifestLoadingTimeOut: 12000,
             audioPreference: { audioCodec: "mp4a.40.2" },
             ...(liveRef.current ? liveConfig : {}),
           });
@@ -5500,9 +5538,20 @@ function ShakaVideoPlayer({
           let retriedNetwork = false;
           let liveRetries = 0;
           let lastFailure = 0;
+          let vodRetries = 0;
+          let lastVodFailure = 0;
+          let vodReconnecting = false;
+          let lastHealthyReset = performance.now();
           let lastProgress = performance.now();
           let lastPosition = el.currentTime;
+          let stuckSeekSince = 0;
+          let nudgedVodLoad = false;
           let reconnecting = false;
+          let pendingResumeTime: number | null =
+            recoveryResumeRef.current?.videoId === video.id
+              ? recoveryResumeRef.current.time
+              : null;
+          if (pendingResumeTime !== null) recoveryResumeRef.current = null;
 
           const recoverLive = () => {
             if (cancelled || reconnecting) return;
@@ -5516,17 +5565,20 @@ function ShakaVideoPlayer({
             reconnecting = true;
             setBuffering(true);
             hls.stopLoad();
+            if (liveRetryTimer) clearTimeout(liveRetryTimer);
             const delay = Math.min(8_000, 1_000 * 2 ** liveRetries++);
             liveRetryTimer = setTimeout(async () => {
+              liveRetryTimer = undefined;
               try {
                 const fresh = await backend.videoPlayback(video.id, true, true);
                 if (cancelled) return;
                 if (fresh.kind !== "hls") throw new Error("Live HLS unavailable");
                 setError("");
                 reconnecting = false;
-                hls.loadSource(fresh.url);
+                hls.loadSource(withCacheBust(fresh.url));
                 hls.startLoad(-1);
                 lastProgress = performance.now();
+                stuckSeekSince = 0;
               } catch {
                 if (!cancelled) {
                   reconnecting = false;
@@ -5534,6 +5586,47 @@ function ShakaVideoPlayer({
                 }
               }
             }, delay);
+          };
+
+          const recoverVod = () => {
+            if (cancelled || vodReconnecting || liveRef.current) return;
+            const now = performance.now();
+            if (now - lastVodFailure > 60_000) vodRetries = 0;
+            lastVodFailure = now;
+            if (vodRetries >= 2) {
+              setBuffering(false);
+              setError("Luồng video bị gián đoạn khi phát hoặc tua.");
+              return;
+            }
+            vodReconnecting = true;
+            vodRetries += 1;
+            const resumeAt = Math.max(0, el.currentTime || currentTimeRef.current || 0);
+            setBuffering(true);
+            hls.stopLoad();
+            void backend
+              .videoPlayback(video.id, false, true)
+              .then((fresh) => {
+                if (cancelled) return;
+                if (fresh.kind !== "hls") {
+                  recoveryResumeRef.current = { videoId: video.id, time: resumeAt };
+                  setPlayback(fresh);
+                  return;
+                }
+                pendingResumeTime = resumeAt;
+                setError("");
+                vodReconnecting = false;
+                nudgedVodLoad = false;
+                hls.loadSource(withCacheBust(fresh.url));
+                hls.startLoad(resumeAt);
+                lastProgress = performance.now();
+              })
+              .catch(() => {
+                if (!cancelled) {
+                  vodReconnecting = false;
+                  setBuffering(false);
+                  setError("Luồng video bị gián đoạn khi phát hoặc tua.");
+                }
+              });
           };
 
           hls.on(Hls.Events.LEVEL_LOADED, (_ev, { details }) => {
@@ -5549,22 +5642,73 @@ function ShakaVideoPlayer({
             }
           });
           hls.on(Hls.Events.FRAG_BUFFERED, () => {
-            if (!liveRef.current || cancelled) return;
-            reconnecting = false;
-            if (el.readyState >= 3) setError("");
+            if (cancelled) return;
+            const now = performance.now();
+            if (now - lastHealthyReset > 15_000) {
+              recoveredMedia = false;
+              retriedNetwork = false;
+              lastHealthyReset = now;
+            }
+            if (liveRef.current) {
+              reconnecting = false;
+              if (el.readyState >= 3) setError("");
+            } else {
+              vodReconnecting = false;
+              nudgedVodLoad = false;
+              if (el.readyState >= 3) setError("");
+            }
           });
           liveWatchdog = setInterval(() => {
-            if (cancelled || !liveRef.current || livePausedRef.current) return;
+            if (cancelled || !liveRef.current) return;
+            const now = performance.now();
             if (Math.abs(el.currentTime - lastPosition) > 0.1) {
-              lastProgress = performance.now();
+              lastProgress = now;
               lastPosition = el.currentTime;
-            } else if (el.seeking || el.paused) {
-              lastProgress = performance.now();
+              stuckSeekSince = 0;
+            } else if (el.seeking) {
+              if (stuckSeekSince === 0) {
+                stuckSeekSince = now;
+              } else if (now - stuckSeekSince > 12_000) {
+                stuckSeekSince = 0;
+                hls.startLoad(-1);
+                recoverLive();
+              }
+            } else if (el.paused && livePausedRef.current) {
+              lastProgress = now;
               lastPosition = el.currentTime;
-            } else if (performance.now() - lastProgress > 15_000) {
-              recoverLive();
+              stuckSeekSince = 0;
+            } else if (now - lastProgress > 15_000) {
+              if (el.paused && !livePausedRef.current && el.readyState >= 3) {
+                lastProgress = now;
+                void el.play().catch(() => {});
+              } else {
+                recoverLive();
+              }
             }
           }, 3_000);
+          vodWatchdog = setInterval(() => {
+            if (cancelled || liveRef.current || el.paused || el.ended || !playAllowedRef.current) {
+              lastProgress = performance.now();
+              lastPosition = el.currentTime;
+              nudgedVodLoad = false;
+              return;
+            }
+            const now = performance.now();
+            if (Math.abs(el.currentTime - lastPosition) > 0.1) {
+              lastProgress = now;
+              lastPosition = el.currentTime;
+              nudgedVodLoad = false;
+              return;
+            }
+            if (el.readyState >= 3 && !el.seeking) return;
+            const stalledMs = now - lastProgress;
+            if (stalledMs > 22_000) {
+              recoverVod();
+            } else if (stalledMs > 12_000 && !nudgedVodLoad) {
+              nudgedVodLoad = true;
+              hls.startLoad(el.currentTime);
+            }
+          }, 4_000);
 
           const syncHlsAudioTracks = () => {
             if (cancelled) return;
@@ -5635,7 +5779,14 @@ function ShakaVideoPlayer({
             );
             syncHlsAudioTracks();
             el.playbackRate = speedRef.current;
-            if (!liveRef.current || !livePausedRef.current) void el.play().catch(() => {});
+            if (pendingResumeTime !== null && pendingResumeTime > 0.5 && !liveRef.current) {
+              const target = pendingResumeTime;
+              pendingResumeTime = null;
+              el.currentTime = target;
+            }
+            if ((!liveRef.current && playAllowedRef.current) || (liveRef.current && !livePausedRef.current)) {
+              void el.play().catch(() => {});
+            }
           });
 
           hls.on(Hls.Events.ERROR, (_ev, data) => {
@@ -5649,9 +5800,13 @@ function ShakaVideoPlayer({
               }
               return;
             }
-            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !retriedNetwork) {
-              retriedNetwork = true;
-              hls.startLoad();
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+              if (!retriedNetwork) {
+                retriedNetwork = true;
+                hls.startLoad();
+                return;
+              }
+              recoverVod();
               return;
             }
             if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recoveredMedia) {
@@ -5659,7 +5814,7 @@ function ShakaVideoPlayer({
               hls.recoverMediaError();
               return;
             }
-            setError("Luồng video bị gián đoạn khi phát hoặc tua.");
+            recoverVod();
           });
 
           hls.loadSource(playback.url);
@@ -5689,13 +5844,75 @@ function ShakaVideoPlayer({
         return;
       }
       shakaRef.current = player as unknown as typeof shakaRef.current;
+      let shakaRetries = 0;
+      let lastShakaFailure = 0;
+      let shakaRecovering = false;
+      let shakaLastPos = el.currentTime;
+      let shakaLastProgress = performance.now();
+
+      const recoverShaka = () => {
+        if (cancelled || shakaRecovering) return;
+        const now = performance.now();
+        if (now - lastShakaFailure > 60_000) shakaRetries = 0;
+        lastShakaFailure = now;
+        if (shakaRetries >= 2) {
+          setBuffering(false);
+          setError("Luồng video bị gián đoạn khi phát hoặc tua.");
+          return;
+        }
+        shakaRecovering = true;
+        shakaRetries += 1;
+        const resumeAt = Math.max(0, el.currentTime || currentTimeRef.current || 0);
+        setBuffering(true);
+        void backend
+          .videoPlayback(video.id, liveRef.current, true)
+          .then(async (fresh) => {
+            if (cancelled) return;
+            if (fresh.kind !== "dash") {
+              recoveryResumeRef.current = { videoId: video.id, time: resumeAt };
+              setPlayback(fresh);
+              return;
+            }
+            await player.load(withCacheBust(fresh.url), resumeAt > 0.5 ? resumeAt : undefined);
+            if (cancelled) return;
+            shakaRecovering = false;
+            shakaLastProgress = performance.now();
+            setError("");
+            if (playAllowedRef.current) void el.play().catch(() => {});
+          })
+          .catch(() => {
+            if (!cancelled) {
+              shakaRecovering = false;
+              setBuffering(false);
+              setError("Luồng video bị gián đoạn khi phát hoặc tua.");
+            }
+          });
+      };
 
       player.addEventListener("error", (event: unknown) => {
         const detail = (event as { detail?: { severity?: number } })?.detail;
         if (!cancelled && detail?.severity === 2) {
-          setError("Luồng video bị gián đoạn khi phát hoặc tua.");
+          recoverShaka();
         }
       });
+
+      vodWatchdog = setInterval(() => {
+        if (cancelled || el.paused || el.ended || !playAllowedRef.current) {
+          shakaLastProgress = performance.now();
+          shakaLastPos = el.currentTime;
+          return;
+        }
+        const now = performance.now();
+        if (Math.abs(el.currentTime - shakaLastPos) > 0.1) {
+          shakaLastProgress = now;
+          shakaLastPos = el.currentTime;
+          return;
+        }
+        if (el.readyState >= 3 && !el.seeking) return;
+        if (now - shakaLastProgress > 15_000) {
+          recoverShaka();
+        }
+      }, 4_000);
 
       player.configure({
         streaming: {
@@ -5714,7 +5931,12 @@ function ShakaVideoPlayer({
         abr: { enabled: true },
       });
 
-      await player.load(playback.url);
+      const shakaStart =
+        recoveryResumeRef.current?.videoId === video.id
+          ? recoveryResumeRef.current.time
+          : undefined;
+      if (shakaStart !== undefined) recoveryResumeRef.current = null;
+      await player.load(playback.url, shakaStart && shakaStart > 0.5 ? shakaStart : undefined);
       if (cancelled) return;
 
       el.playbackRate = speedRef.current;
@@ -5749,6 +5971,7 @@ function ShakaVideoPlayer({
       cancelled = true;
       clearTimeout(liveRetryTimer);
       clearInterval(liveWatchdog);
+      clearInterval(vodWatchdog);
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;

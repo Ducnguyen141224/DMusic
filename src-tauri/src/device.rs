@@ -961,7 +961,7 @@ pub async fn open_youtube_player(
 pub fn setup_desktop(app: &AppHandle) -> tauri::Result<()> {
     use tauri::{
         menu::{Menu, MenuItem},
-        tray::TrayIconBuilder,
+        tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     };
     let open = MenuItem::with_id(app, "open", "Mở DMusic", true, None::<&str>)?;
     let widget = MenuItem::with_id(app, "widget", "Ghim widget ra Desktop", true, None::<&str>)?;
@@ -977,6 +977,24 @@ pub fn setup_desktop(app: &AppHandle) -> tauri::Result<()> {
     let mut tray = TrayIconBuilder::new()
         .tooltip("DMusic • Nhạc vẫn phát khi đóng cửa sổ")
         .menu(&menu)
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
+                if let Some(w) = tray.app_handle().get_webview_window("main") {
+                    let _ = w.unminimize();
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
+            _ => {}
+        })
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => {
                 if let Some(w) = app.get_webview_window("main") {
@@ -1296,6 +1314,7 @@ pub async fn start_native_video(
     live: bool,
     show: Option<bool>,
     sleep_epoch: u64,
+    start_position_sec: Option<f64>,
 ) -> Result<serde_json::Value> {
     #[cfg(target_os = "android")]
     {
@@ -1306,16 +1325,20 @@ pub async fn start_native_video(
         {
             return Err(AppError::InvalidInput);
         }
+        let start_pos = start_position_sec
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
         app.state::<crate::store::Store>().upsert_tracks(std::slice::from_ref(&track))?;
         call(&app, "startVideo", serde_json::json!({
             "id": track.id, "title": track.title, "artist": track.artist,
             "image": track.image, "url": url, "kind": kind, "live": live,
             "show": show.unwrap_or(true), "sleepEpoch": sleep_epoch,
+            "startPositionSec": start_pos,
         })).await
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (app, track, url, kind, live, show, sleep_epoch);
+        let _ = (app, track, url, kind, live, show, sleep_epoch, start_position_sec);
         Err(AppError::MediaUnavailable)
     }
 }

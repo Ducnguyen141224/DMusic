@@ -11,8 +11,11 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.PlaybackException
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import org.json.JSONArray
@@ -44,6 +47,7 @@ class PlaybackService : MediaSessionService() {
     private val playedHistory = ArrayDeque<String>()
     private var lastActiveMediaId: String? = null
     private var isSteppingBack: Boolean = false
+    private var behindLiveRetries: Int = 0
     companion object {
         var instance: PlaybackService? = null
         // Main looper only. Arming/canceling the timer is not an expiration.
@@ -65,7 +69,17 @@ class PlaybackService : MediaSessionService() {
             "night" -> doubleArrayOf(4.0, -2.0, -3.0)
             else -> doubleArrayOf(0.0, 0.0, 0.0)
         }
-        val player = ExoPlayer.Builder(this).build().apply {
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setConnectTimeoutMs(12_000)
+            .setReadTimeoutMs(20_000)
+            .setAllowCrossProtocolRedirects(true)
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, 45_000, 1_500, 3_000)
+            .build()
+        val player = ExoPlayer.Builder(this)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(this).setDataSourceFactory(httpFactory))
+            .setLoadControl(loadControl)
+            .build().apply {
             setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
             setHandleAudioBecomingNoisy(true)
             setWakeMode(C.WAKE_MODE_LOCAL)
@@ -83,10 +97,14 @@ class PlaybackService : MediaSessionService() {
                     isSteppingBack = false
                     lastActiveMediaId = newId
                     cycleEnded = false
+                    behindLiveRetries = 0
                     syncWidgetPicks(this@apply)
                     DMusicWidget.updateAll(this@PlaybackService, this@apply)
                 }
                 override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (playbackState == Player.STATE_READY) {
+                        behindLiveRetries = 0
+                    }
                     if (playbackState == Player.STATE_ENDED && repeatModeName == "off") {
                         cycleEnded = true
                     }
@@ -112,6 +130,19 @@ class PlaybackService : MediaSessionService() {
                     if (player.isPlaying) handler.postDelayed(widgetTicker, 5000L)
                 }
                 override fun onPlayerError(error: PlaybackException) {
+                    val p = session?.player
+                    if (p != null
+                        && error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW
+                        && p.isCurrentMediaItemLive
+                        && behindLiveRetries < 4
+                    ) {
+                        behindLiveRetries++
+                        lastError = ""
+                        p.seekToDefaultPosition()
+                        p.prepare()
+                        p.play()
+                        return
+                    }
                     val response = generateSequence(error.cause) { it.cause }
                         .filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
                     lastError = error.errorCodeName + (response?.let { " (HTTP ${it.responseCode})" } ?: "")

@@ -4,6 +4,15 @@ Tải EXE Windows hoặc APK Android tại [DMusic Releases](https://github.com/
 
 ## Thay đổi nổi bật trong 0.7.0
 
+- **Khắc phục lỗi dừng/không tua video YouTube (`1:47`) & ổn định livestream (`stream.rs`, `YouTubeView.tsx`, `PlaybackService.kt`, `device.rs`):**
+  - Bổ sung lấy `visitorData` qua InnerTube `POST /youtubei/v1/visitor_id` trước khi fallback sang HTML `/watch` (tránh HTTP `429`), chuyển `fetch_visionos_player` / `resolve_via_visionos` sang `active_http(state)` và thêm tham số `params="2AMB"` cho client `IOS` để trả về đầy đủ luồng HLS/DASH không bị chặn byte giữa chừng.
+  - Thay probe đầu tệp bằng `probe_seekable_range` (kiểm tra cả `bytes=0-255` lẫn đoạn giữa tệp khi dung lượng > 2,5 MB) và `probe_hls_ok` (xác thực `#EXTM3U`) cho cả audio lẫn video DASH để loại bỏ URL bị YouTube giới hạn `403` quanh ~1,07 MB.
+  - Sửa `resolve_video_playback` tôn trọng `refresh` cho VOD; deduplicate `TokenVault` (giới hạn 48.000 mục kèm chỉ mục ngược); giữ nguyên mã lỗi upstream (`403`/`404`/`410`/`429`/`503`); ghi alias sau `rewrite_m3u8` khi phát hiện livestream muộn; retry mạng tạm thời và xóa `video_cache` khi playlist `403`/`410`.
+  - Trên desktop (`hls.js` / `shaka-player`): nâng `fragLoadingMaxRetry: 6`, giữ `levelLoadingMaxRetry: 4` / `manifestLoadingMaxRetry: 4`, giữ `liveMaxLatencyDurationCount: Infinity` (bảo toàn tua DVR), reset cờ phục hồi sau 15s phát khỏe, sửa `liveWatchdog` phát hiện kẹt seek / pause ngoài ý muốn và thêm tự phục hồi có giới hạn cho VOD (`recoverVod`, `vodWatchdog`, `recoverShaka`).
+  - Trên Android (`PlaybackService.kt` / `device.rs`): cấu hình timeout HTTP (12s/20s, redirect chéo giao thức), `DefaultLoadControl` (15s/45s/1,5s/3s), tự phục hồi `ERROR_CODE_BEHIND_LIVE_WINDOW` (tối đa 4 lần), chuyển tiếp `startPositionSec` sang `startVideo` và thêm `nativeLiveAutoRetryRef`.
+- **Hộp thoại `Đóng cửa sổ` Liquid Glass & khay hệ thống (`CloseWindowModal.tsx`, `lib.rs`, `device.rs`, `App.tsx`, `styles.css`):**
+  - Khi bấm nút đóng `×` (hoặc `Alt+F4`) trên Windows ở chế độ mặc định `"ask"`, DMusic mở hộp thoại Liquid Glass gồm 2 lựa chọn **Thu nhỏ vào khay** (tiếp tục chạy nền) và **Thoát ứng dụng** (đóng hoàn toàn), kèm tùy chọn **Ghi nhớ lựa chọn của tôi và không hỏi lại** lưu vào SQLite (`close_behavior`).
+  - Bổ sung nhóm **Chạy nền & Đóng cửa sổ** trong Cài đặt (`Hỏi mỗi lần` / `Thu nhỏ vào khay` / `Thoát ứng dụng`), hỗ trợ bấm chuột trái vào biểu tượng khay hệ thống để mở lại cửa sổ chính, và sửa lỗi cắt chữ tab thứ 3 (`Lời bài hát`) ở đầu bảng bên phải trên Windows.
 - **Chống trùng chuyển bài SoundCloud (`recommend.rs`, `soundcloud.rs`, `playbackQueue.ts`):**
   - Chuẩn hóa nhận diện bài hát gốc (`canonical_song_key` / `canonicalSongKey` và `is_same_song_key` / `isSameSong`) đồng bộ giữa Rust và TypeScript: gập dấu tiếng Việt/`đ`, bỏ ngoặc `()[]{}【】「」`, tách ký hiệu metadata `| // • · ~ — –`, phân giải định dạng `Nghệ sĩ - Tên bài` với `Tên bài - Remix/Cover`, cắt đuôi `x <remixer> remix`, loại cụm/từ khóa biến thể (`remix`, `speed up`, `slowed`, `reverb`, `lofi`, `vinahouse`, `vietmix`, `nightcore`, `cover`, `karaoke`, `8d`, `nonstop`, năm `2015–2029`), nhưng **giữ nguyên** tên ca sĩ `MONO`, chữ số đơn (`Bài hát 1` ≠ `Bài hát 2`) và ký tự CJK (`春` ≠ `夏`).
   - Loại trùng **không phụ thuộc người đăng/tác giả**, ưu tiên bản gốc sạch hơn bản remix khi hạt giống là bản gốc.
@@ -29,7 +38,7 @@ Tải EXE Windows hoặc APK Android tại [DMusic Releases](https://github.com/
 
 ## Cài đặt và sử dụng
 
-- **Windows:** chạy `DMusic_0.7.0_x64-setup.exe` trong `releases/windows`. Đóng cửa sổ sẽ ẩn xuống khay hệ thống và nhạc tiếp tục phát. Bộ cài kèm `WebView2Loader.dll` cạnh `dmusic.exe`.
+- **Windows:** chạy `DMusic_0.7.0_x64-setup.exe` trong `releases/windows`. Bấm nút đóng `×` sẽ mở hộp thoại **Đóng cửa sổ** (Thu nhỏ vào khay / Thoát ứng dụng, có tùy chọn ghi nhớ). Bộ cài kèm `WebView2Loader.dll` cạnh `dmusic.exe`.
 - **Android:** cài `DMusic_0.7.0_universal.apk` hoặc bản split `arm64-v8a` / `x86_64` trong `releases/android`. Phát nhạc và video YouTube dùng chung Media3 `PlaybackService`, có thông báo điều khiển, phát nền và mini-player native.
 - **Widget:** vào **Widget → Ghim ra desktop / màn hình chính**. Windows mở cửa sổ độc lập luôn nổi; Android yêu cầu launcher xác nhận ghim.
 - **YouTube TV:** bấm **Sign in**, mở `youtube.com/activate` và nhập mã hiển thị để đồng bộ Trang chủ, Kênh đăng ký, Lịch sử và ảnh đại diện. Refresh token được lưu an toàn bằng vùng bảo mật hệ điều hành (Windows Credential Manager / kho cục bộ Android), **không** đưa vào bản sao lưu JSON.
@@ -53,15 +62,15 @@ Các file này đã được bỏ qua trong Git. Không xóa hoặc tạo lại 
 
 ## Kiểm tra và giới hạn (0.7.0)
 
-- **Rust (`cargo test --lib`):** **115/115 pass** (1 test mạng Live Chat thủ công `ignored`), gồm các test mới cho chống trùng SoundCloud đa uploader/remix, ưu tiên bản gốc sạch, `pick_diverse_mix_seeds`, `ORDER BY last_played DESC` và khoảng cách giờ tròn `23h ↔ 01h`.
-- **Node offline (`node --test`, 12 bộ test):** **88/88 pass** (gồm `scripts/test-soundcloud-mix-dedup.mjs`, `scripts/test-5445c0b-audit-regressions.mjs`, `scripts/test-a39fd0a-audit-regressions.mjs`, `scripts/test-abd05c5-audit-regressions.mjs`, `scripts/test-mini-drag-sync.mjs`, `scripts/test-youtube-tabs.mjs`, `scripts/test-playback-queue.mjs`, ...).
-- **Playwright:** `scripts/test-discover.mjs` **PASS**, `scripts/test-soundcloud-regressions.mjs` **PASS**.
+- **Rust (`cargo test --lib`):** **120/120 pass** (1 test mạng Live Chat thủ công `ignored`), gồm các test mới cho `parse_content_range_total`, deduplicate & eviction `TokenVault`, giữ alias khi phát hiện livestream muộn, bảo toàn mã lỗi upstream (`403`/`404`/`410`/`429`/`503`), `validates_and_persists_close_behavior`, chống trùng SoundCloud và `Mix của bạn`.
+- **Node offline (16 bộ test):** **16/16 pass** (gồm `scripts/test-vod-live-close-dialog.mjs`, `scripts/test-soundcloud-mix-dedup.mjs`, `scripts/test-5445c0b-audit-regressions.mjs`, `scripts/test-a39fd0a-audit-regressions.mjs`, `scripts/test-abd05c5-audit-regressions.mjs`, `scripts/test-mini-drag-sync.mjs`, `scripts/test-youtube-tabs.mjs`, `scripts/test-playback-queue.mjs`, ...).
+- **Playwright:** `scripts/test-live-playback.mjs` **PASS** (cập nhật playlist live, tạm dừng/phát tiếp, khôi phục sau mất mạng 30s kèm làm mới manifest, giới hạn DVR, quay lại trực tiếp và tua VOD); `scripts/test-discover.mjs` & `scripts/test-soundcloud-regressions.mjs` **PASS** trước đó.
 - **Đóng gói & kiểm định (`scripts/publish-release.ps1 -ValidateOnly`):**
-  - `DMusic_0.7.0_x64-setup.exe`: `9.953.686` byte (~`10,0 MB` thập phân / `9,49 MiB`), `.sig` & `latest.json` hợp lệ.
-  - `DMusic_0.7.0_arm64-v8a.apk`: `42.626.295` byte (~`42,6 MB`).
-  - `DMusic_0.7.0_x86_64.apk`: `42.580.821` byte (~`42,6 MB`).
-  - `DMusic_0.7.0_universal.apk`: `79.936.425` byte (~`79,9 MB`).
+  - `DMusic_0.7.0_x64-setup.exe`: `9.992.909` byte (~`10,0 MB` thập phân / `9,53 MiB`), `.sig` & `latest.json` hợp lệ.
+  - `DMusic_0.7.0_arm64-v8a.apk`: `42.695.983` byte (~`42,7 MB`).
+  - `DMusic_0.7.0_x86_64.apk`: `42.667.413` byte (~`42,7 MB`).
+  - `DMusic_0.7.0_universal.apk`: `80.088.553` byte (~`80,1 MB`).
 - **Kiểm thử bản build `v0.7.0` thực tế:**
-  - **Windows `dmusic.exe`:** mở ổn định (`~44–53 MB` working set của tiến trình Rust), bấm **Phát Mix của bạn** nạp đúng `24 bài` đa dạng, phát `SoundCloud` bỏ qua bản trùng `y2mate.com` cùng tên ở hàng đợi kế tiếp, mở tab **YouTube** và **Widget Studio** không lỗi.
-  - **Android `Pixel_7` (`emulator-5554`, bản release `x86_64`):** cài đặt sạch, `CRASH_COUNT=0`, bấm **Phát Mix của bạn** hiện xác nhận `Đang phát Mix của bạn (20 bài).`, các màn Trang chủ, Trình phát toàn màn hình, YouTube đa tab và Widget Studio hiển thị ổn định.
-- **Giới hạn chưa đo trực tiếp:** thiết bị Android vật lý thật, Windows sạch chưa có WebView2 cache, và đăng nhập OAuth YouTube TV thật (các ca đua phiên OAuth được kiểm bằng barrier unit test giả lập). Lưu ý giao diện nhỏ trên Windows: nhãn tab thứ 3 (`Lời bài hát`) ở đầu bảng bên phải hơi hẹp cạnh nút `×`.
+  - **Windows `dmusic.exe`:** phát & tua thực tế `[S14] Doraemon - Tập 693` (`ExICeveVlSk`) từ `0:12` → `12:16 / 23:18` → `20:44 / 23:18` mượt mà (không spinner, không lỗi); phát livestream `lofi hip hop radio` (`rFZHOHl-L8A`) ổn định (`59:50 · TRỰC TIẾP` kèm Live Chat, 0 lỗi trong 20s); xác nhận trực quan hộp thoại **Đóng cửa sổ** Liquid Glass và tab `Lời bài hát` không còn bị cắt chữ.
+  - **Android `Pixel_7` (`emulator-5554`, bản release `x86_64`):** cài đặt sạch, khởi động lạnh `4196ms`, mở tab YouTube không crash (`CRASH_COUNT=0` cho `vn.dmusic.app`).
+- **Giới hạn chưa đo trực tiếp:** thiết bị Android vật lý thật, Windows sạch chưa có WebView2 cache, cập nhật trực tiếp từ bộ cài `v0.6.3` cũ (xác nhận tương thích cấu hình/khóa ký/manifest `tauri-plugin-updater` 2.14.1), và đăng nhập OAuth YouTube TV thật (các ca đua phiên OAuth được kiểm bằng barrier unit test giả lập).
