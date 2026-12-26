@@ -5,7 +5,6 @@ mod device;
 mod catalog;
 mod jsc;
 mod model;
-mod oauth;
 mod recommend;
 mod soundcloud;
 mod store;
@@ -22,7 +21,6 @@ use std::path::{Path, PathBuf};
 use audius::{Audius, AudiusResults};
 use catalog::{Catalog, Detail, Kind, LyricsResult, Results};
 use model::{audius_id, remote_track_id, soundcloud_id, video_id, AppError, Library, Result, Subscription, Track};
-use oauth::{load_config, save_config, sync_youtube_subscriptions, GoogleOAuthConfig};
 use serde::Serialize;
 use soundcloud::{
     SoundCloud, SoundCloudHome, SoundCloudPlaylistDetail, SoundCloudResolveResult,
@@ -365,8 +363,8 @@ async fn youtube_set_ip_family(
 }
 
 #[tauri::command]
-fn yt_tv_status(store: State<'_, Store>) -> yt_tv::TvStatus {
-    yt_tv::status(&store)
+async fn yt_tv_status(yt: State<'_, YouTube>, store: State<'_, Store>) -> Result<yt_tv::TvStatus> {
+    Ok(yt_tv::status_with_profile(yt.http_client(), &store).await)
 }
 
 #[tauri::command]
@@ -501,45 +499,87 @@ async fn request_video_playback(
 }
 
 #[tauri::command]
-fn get_google_oauth_config(store: State<'_, Store>) -> Result<Option<GoogleOAuthConfig>> {
-    Ok(load_config(&store)?.map(|mut c| { c.client_secret.clear(); c }))
-}
-
-#[tauri::command]
-fn set_google_oauth_config(store: State<'_, Store>, config: GoogleOAuthConfig) -> Result<()> {
-    save_config(&store, &config)
-}
-
-#[tauri::command]
-async fn sync_google_subscriptions(
-    app: AppHandle,
-    store: State<'_, Store>,
-    config: Option<GoogleOAuthConfig>,
-    switch_account: Option<bool>,
-    oauth_lock: State<'_, OAuthLock>,
-) -> Result<Vec<Subscription>> {
-    let _guard = oauth_lock.0.try_lock().map_err(|_| AppError::RateLimited)?;
-    sync_youtube_subscriptions(&app, &store, config, switch_account.unwrap_or(false)).await
-}
-
-#[derive(Default)]
-struct OAuthLock(tokio::sync::Mutex<()>);
-
-#[tauri::command]
-async fn google_oauth_status(store: State<'_, Store>) -> Result<oauth::OAuthStatus> {
-    oauth::status_with_profile(&store).await
-}
-
-#[tauri::command]
-async fn disconnect_google(app: AppHandle, store: State<'_, Store>, lock: State<'_, OAuthLock>) -> Result<()> {
-    let _guard = lock.0.try_lock().map_err(|_| AppError::RateLimited)?;
-    oauth::disconnect(&app, &store).await
-}
-
-#[tauri::command]
 async fn youtube_home(yt: State<'_, YouTube>, store: State<'_, Store>, refresh: Option<bool>) -> Result<YtFeedResult> {
-    let token = oauth::current_access_token(&store).await;
-    yt.home_feed(&store, token.as_deref(), refresh.unwrap_or(false)).await
+    yt.home_feed(&store, refresh.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn youtube_history(
+    yt: State<'_, YouTube>,
+    store: State<'_, Store>,
+    refresh: Option<bool>,
+) -> Result<YtFeedResult> {
+    yt.history_feed(&store, refresh.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn youtube_category_feed(
+    yt: State<'_, YouTube>,
+    store: State<'_, Store>,
+    category: String,
+    refresh: Option<bool>,
+) -> Result<YtFeedResult> {
+    yt.category_feed(&store, &category, refresh.unwrap_or(false)).await
+}
+
+#[tauri::command]
+fn yt_record_watch_history(
+    store: State<'_, Store>,
+    video: youtube::YtVideo,
+    progress_sec: Option<u32>,
+) -> Result<()> {
+    store.record_yt_watch(&video, progress_sec.unwrap_or(0))
+}
+
+#[tauri::command]
+fn yt_local_watch_history(
+    store: State<'_, Store>,
+    limit: Option<usize>,
+) -> Result<Vec<store::YtHistoryItem>> {
+    store.list_yt_watch_history(limit.unwrap_or(100))
+}
+
+#[tauri::command]
+fn yt_remove_watch_history(store: State<'_, Store>, video_id: String) -> Result<()> {
+    store.remove_yt_watch_history(&video_id)
+}
+
+#[tauri::command]
+fn yt_clear_watch_history(store: State<'_, Store>) -> Result<()> {
+    store.clear_yt_watch_history()
+}
+
+#[tauri::command]
+fn yt_record_search_history(store: State<'_, Store>, query: String) -> Result<()> {
+    store.record_yt_search(&query)
+}
+
+#[tauri::command]
+fn yt_search_history(
+    store: State<'_, Store>,
+    limit: Option<usize>,
+) -> Result<Vec<store::YtSearchHistoryItem>> {
+    store.list_yt_search_history(limit.unwrap_or(50))
+}
+
+#[tauri::command]
+fn yt_remove_search_history(store: State<'_, Store>, query: String) -> Result<()> {
+    store.remove_yt_search_history(&query)
+}
+
+#[tauri::command]
+fn yt_clear_search_history(store: State<'_, Store>) -> Result<()> {
+    store.clear_yt_search_history()
+}
+
+#[tauri::command]
+fn yt_history_paused(store: State<'_, Store>) -> Result<bool> {
+    store.yt_history_paused()
+}
+
+#[tauri::command]
+fn yt_set_history_paused(store: State<'_, Store>, paused: bool) -> Result<bool> {
+    store.set_yt_history_paused(paused)
 }
 
 #[tauri::command]
@@ -846,7 +886,6 @@ pub fn run() {
         }
     }));
     let builder = builder
-        .manage(OAuthLock::default())
         .manage(device::WidgetState::default())
         .plugin(device::init())
         .on_window_event(|window, event| {
@@ -960,12 +999,19 @@ pub fn run() {
             unsubscribe_channel,
             import_subscriptions_csv,
             request_video_playback,
-            get_google_oauth_config,
-            set_google_oauth_config,
-            sync_google_subscriptions,
-            google_oauth_status,
-            disconnect_google,
             youtube_home,
+            youtube_history,
+            youtube_category_feed,
+            yt_record_watch_history,
+            yt_local_watch_history,
+            yt_remove_watch_history,
+            yt_clear_watch_history,
+            yt_record_search_history,
+            yt_search_history,
+            yt_remove_search_history,
+            yt_clear_search_history,
+            yt_history_paused,
+            yt_set_history_paused,
             device::system_insets,
             device::set_video_fullscreen,
             device::set_keep_screen_on,

@@ -2,7 +2,6 @@ import {
   ChevronDown,
   ChevronUp,
   Crown,
-  MessageSquare,
   Send,
   ShieldCheck,
   Sparkles,
@@ -238,8 +237,6 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
     >
       <div className="yt-chat-head">
         <div className="yt-chat-title">
-          <span className="yt-chat-live-dot" aria-hidden="true" />
-          <MessageSquare size={15} />
           <strong>Trò chuyện trực tiếp</strong>
         </div>
 
@@ -372,33 +369,35 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
                     )}
                   </span>
                   <div className="yt-chat-content">
-                    {formattedTime && (
-                      <span className="yt-chat-time">{formattedTime} </span>
-                    )}
-                    <span
-                      className={`yt-chat-author ${hasOwner ? "is-owner" : hasMod ? "is-mod" : hasMember ? "is-member" : ""}`}
-                    >
-                      {msg.authorName}
-                      {msg.badges.map((b, bi) =>
-                        b.iconUrl ? (
-                          <img
-                            key={bi}
-                            src={b.iconUrl}
-                            alt={b.label}
-                            title={b.label}
-                            className="yt-chat-badge-img"
-                            referrerPolicy="no-referrer"
-                          />
-                        ) : b.kind === "owner" ? (
-                          <Crown key={bi} size={12} aria-label={b.label} />
-                        ) : b.kind === "moderator" ? (
-                          <ShieldCheck key={bi} size={12} aria-label={b.label} />
-                        ) : (
-                          <Sparkles key={bi} size={12} aria-label={b.label} />
-                        ),
+                    <div className="yt-chat-author-line">
+                      <span
+                        className={`yt-chat-author ${hasOwner ? "is-owner" : hasMod ? "is-mod" : hasMember ? "is-member" : ""}`}
+                      >
+                        {msg.authorName}
+                        {msg.badges.map((b, bi) =>
+                          b.iconUrl ? (
+                            <img
+                              key={bi}
+                              src={b.iconUrl}
+                              alt={b.label}
+                              title={b.label}
+                              className="yt-chat-badge-img"
+                              referrerPolicy="no-referrer"
+                            />
+                          ) : b.kind === "owner" ? (
+                            <Crown key={bi} size={11} aria-label={b.label} />
+                          ) : b.kind === "moderator" ? (
+                            <ShieldCheck key={bi} size={11} aria-label={b.label} />
+                          ) : (
+                            <Sparkles key={bi} size={11} aria-label={b.label} />
+                          ),
+                        )}
+                      </span>
+                      {formattedTime && (
+                        <span className="yt-chat-time">{formattedTime}</span>
                       )}
-                    </span>{" "}
-                    <span className="yt-chat-text">
+                    </div>
+                    <div className="yt-chat-text">
                       {msg.runs.map((r, i) =>
                         r.kind === "text" ? (
                           <span key={i}>{r.text}</span>
@@ -412,7 +411,7 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
                           />
                         ),
                       )}
-                    </span>
+                    </div>
                   </div>
                 </div>
               );

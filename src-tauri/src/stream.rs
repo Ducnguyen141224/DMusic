@@ -57,7 +57,7 @@ impl StreamBackendMode {
     }
 }
 
-static STREAM_BACKEND_MODE: AtomicU8 = AtomicU8::new(0);
+static STREAM_BACKEND_MODE: AtomicU8 = AtomicU8::new(2);
 
 pub fn current_stream_backend_mode() -> StreamBackendMode {
     StreamBackendMode::from_u8(STREAM_BACKEND_MODE.load(Ordering::Relaxed))

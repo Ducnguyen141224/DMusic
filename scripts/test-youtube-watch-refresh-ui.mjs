@@ -71,25 +71,12 @@ try {
     await expect(title).toHaveText("Tiêu đề từ danh sách");
     await expect.poll(() => page.evaluate(() => window.watchRequestsTest.flags())).toEqual([false]);
 
-    // Pull-to-refresh is available while the Watch view is minimized.
-    await page.locator(".yt-watch-topbar").getByRole("button", { name: "Quay lại", exact: true }).click();
-    const mini = page.locator(".yt-player-portal-host.is-minimized");
-    await expect(mini).toBeVisible();
-    await expect.poll(() => page.evaluate(() => {
-      const indicator = document.querySelector(".ptr-indicator");
-      if (indicator.dataset.ptrState !== "idle") return true;
-      const main = document.querySelector("#main-content");
-      main.scrollTop = 0;
-      for (let i = 0; i < 6; ++i) {
-        main.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }));
-      }
-      return false;
-    })).toBe(true);
+    // Desktop must NOT render PullToRefresh; reload uses the header button.
+    await expect(page.locator(".ptr-indicator")).toHaveCount(0);
+    await page.getByRole("button", { name: "Tải lại", exact: true }).click();
     await expect.poll(() => page.evaluate(() => window.watchRequestsTest.flags())).toEqual([false, true]);
 
     await page.evaluate((ok) => window.watchRequestsTest.complete(true, ok ? "Kết quả làm mới" : null), refreshSucceeds);
-    await expect(page.locator(".ptr-indicator")).toHaveAttribute("data-ptr-state", "idle");
-    await mini.evaluate((el) => el.click());
     await expect(title).toHaveText(refreshSucceeds ? "Kết quả làm mới" : "Tiêu đề từ danh sách");
     await page.evaluate(() => window.watchRequestsTest.complete(false, "Chi tiết từ lần đầu"));
     await expect(title).toHaveText(refreshSucceeds ? "Kết quả làm mới" : "Chi tiết từ lần đầu");

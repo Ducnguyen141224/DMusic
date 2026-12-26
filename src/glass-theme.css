@@ -1030,7 +1030,7 @@
     grid-template-columns: 276px minmax(0, 1fr);
   }
   .topbar {
-    grid-template-columns: 276px minmax(0, 1fr) 340px;
+    grid-template-columns: 276px minmax(0, 1fr) auto;
   }
 }
 

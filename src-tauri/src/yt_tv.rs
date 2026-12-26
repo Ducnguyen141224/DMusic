@@ -26,6 +26,8 @@ const TV_SCOPE: &str =
     "http://gdata.youtube.com https://www.googleapis.com/auth/youtube-paid-content";
 const TV_VERSION: &str = "7.20251120.13.00";
 const TV_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)";
+const WEB_VERSION: &str = "2.20251120.00.00";
+const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const ACTIVATE_URL: &str = "https://www.youtube.com/activate";
 const DEVICE_CODE_URL: &str = "https://www.youtube.com/o/oauth2/device/code";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -81,6 +83,15 @@ struct StoredTvSession {
 }
 
 static TV_TOKEN_CACHE: OnceLock<RwLock<Option<(String, Instant)>>> = OnceLock::new();
+static ACCOUNT_PROBE_BACKOFF: OnceLock<RwLock<Option<Instant>>> = OnceLock::new();
+
+fn account_probe_backoff() -> &'static RwLock<Option<Instant>> {
+    ACCOUNT_PROBE_BACKOFF.get_or_init(|| RwLock::new(None))
+}
+
+async fn clear_account_probe_backoff() {
+    *account_probe_backoff().write().await = None;
+}
 
 fn tv_token_cache() -> &'static RwLock<Option<(String, Instant)>> {
     TV_TOKEN_CACHE.get_or_init(|| RwLock::new(None))
@@ -129,11 +140,41 @@ fn clear_tv_feed_cache(store: &Store) {
         "yt:subs:tv",
         "yt:music:tv",
         "yt:home:tv:v2",
+        "yt:home:tv:v3",
         "yt:subs:tv:v2",
         "yt:music:tv:v2",
+        "yt:music:tv:v3",
+        "yt:history:tv:v1",
+        "yt:history:tv:v2",
         "yt:avatar_map",
     ] {
         let _ = store.cache_delete(key);
+    }
+    let _ = store.cache_delete_prefix("yt:cat:v1:");
+    let _ = store.cache_delete_prefix("yt:cat:v2:");
+}
+
+fn update_stored_account(store: &Store, account: &TvAccount) {
+    if let Ok(val) = serde_json::to_value(account) {
+        let _ = store.set_setting(ACCOUNT_SETTING_KEY, &val);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(mut session) = load_session(store) {
+            session.account = Some(account.clone());
+            if let (Ok(raw), Ok(entry)) = (serde_json::to_string(&session), tv_credential()) {
+                let _ = entry.set_password(&raw);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(mut session) = load_session(store) {
+            session.account = Some(account.clone());
+            if let Ok(val) = serde_json::to_value(&session) {
+                let _ = store.set_setting(SESSION_SETTING_KEY, &val);
+            }
+        }
     }
 }
 
@@ -212,6 +253,34 @@ pub fn status(store: &Store) -> TvStatus {
     }
 }
 
+pub async fn status_with_profile(http: &Client, store: &Store) -> TvStatus {
+    let mut st = status(store);
+    if st.connected {
+        let needs_profile = st
+            .account
+            .as_ref()
+            .is_none_or(|a| a.avatar.is_empty() || a.name.is_empty());
+        if needs_profile {
+            let cooling_down = account_probe_backoff()
+                .read()
+                .await
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(60));
+            if !cooling_down {
+                if let Some(tok) = current_access_token(http, store).await {
+                    if let Some(acct) = fetch_account_info(http, &tok).await {
+                        update_stored_account(store, &acct);
+                        clear_account_probe_backoff().await;
+                        st.account = Some(acct);
+                    } else {
+                        *account_probe_backoff().write().await = Some(Instant::now());
+                    }
+                }
+            }
+        }
+    }
+    st
+}
+
 pub fn is_connected(store: &Store) -> bool {
     load_session(store).is_some()
 }
@@ -230,6 +299,17 @@ fn tv_context() -> Value {
         "client": {
             "clientName": "TVHTML5",
             "clientVersion": TV_VERSION,
+            "hl": "vi",
+            "gl": "VN"
+        }
+    })
+}
+
+fn web_context() -> Value {
+    json!({
+        "client": {
+            "clientName": "WEB",
+            "clientVersion": WEB_VERSION,
             "hl": "vi",
             "gl": "VN"
         }
@@ -352,6 +432,7 @@ pub async fn poll_login(store: &Store, device_code: &str) -> Result<TvPollResult
 
     let account = fetch_account_info(&http, &access_token).await;
     cache_token(&access_token).await;
+    clear_account_probe_backoff().await;
     save_session(
         store,
         &StoredTvSession {
@@ -380,6 +461,7 @@ pub async fn disconnect(store: &Store) -> Result<()> {
         }
     }
     clear_token_cache().await;
+    clear_account_probe_backoff().await;
     delete_session(store)?;
     Ok(())
 }
@@ -487,6 +569,53 @@ async fn tv_post_authed(http: &Client, store: &Store, endpoint: &str, body: Valu
 
 async fn tv_browse_authed(http: &Client, store: &Store, body: Value) -> Result<Value> {
     tv_post_authed(http, store, "browse", body).await
+}
+
+async fn tv_post_web(http: &Client, token: &str, endpoint: &str, mut body: Value) -> Result<Value> {
+    body["context"] = web_context();
+    let url = format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false");
+    let resp = tokio::time::timeout(
+        Duration::from_secs(15),
+        http.post(&url)
+            .header("User-Agent", WEB_UA)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("X-YouTube-Client-Name", "1")
+            .header("X-YouTube-Client-Version", WEB_VERSION)
+            .header("Origin", "https://www.youtube.com")
+            .json(&body)
+            .send(),
+    )
+    .await
+    .map_err(|_| AppError::Timeout)?
+    .map_err(|_| AppError::ProviderUnavailable)?;
+    if resp.status().as_u16() == 401 {
+        clear_token_cache().await;
+        return Err(AppError::AuthRequired);
+    }
+    if resp.status().as_u16() == 429 {
+        return Err(AppError::RateLimited);
+    }
+    if !resp.status().is_success() {
+        return Err(AppError::ProviderUnavailable);
+    }
+    resp.json::<Value>()
+        .await
+        .map_err(|_| AppError::ProviderUnavailable)
+}
+
+async fn web_browse_authed(http: &Client, store: &Store, body: Value) -> Result<Value> {
+    let token = current_access_token(http, store)
+        .await
+        .ok_or(AppError::AuthRequired)?;
+    match tv_post_web(http, &token, "browse", body.clone()).await {
+        Err(AppError::AuthRequired) => {
+            let fresh = current_access_token(http, store)
+                .await
+                .ok_or(AppError::AuthRequired)?;
+            tv_post_web(http, &fresh, "browse", body).await
+        }
+        other => other,
+    }
 }
 
 pub async fn search_suggestions(
@@ -654,15 +783,38 @@ pub async fn send_live_chat(
     Ok(())
 }
 
-async fn fetch_account_info(http: &Client, token: &str) -> Option<TvAccount> {
-    let body = json!({ "context": tv_context() });
+fn merge_account_info(merged: &mut TvAccount, next: TvAccount) {
+    if merged.name.is_empty() && !next.name.is_empty() {
+        merged.name = next.name;
+    }
+    if merged.handle.is_empty() && !next.handle.is_empty() {
+        merged.handle = next.handle;
+    }
+    if merged.avatar.is_empty() && !next.avatar.is_empty() {
+        merged.avatar = next.avatar;
+    }
+}
+
+async fn probe_account_endpoint(
+    http: &Client,
+    token: &str,
+    endpoint: &str,
+    is_web: bool,
+    mut body: Value,
+) -> Option<TvAccount> {
+    body["context"] = if is_web { web_context() } else { tv_context() };
+    let url = format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false");
     let resp = tokio::time::timeout(
         Duration::from_secs(8),
-        http.post("https://www.youtube.com/youtubei/v1/account/account_menu?prettyPrint=false")
-            .header("User-Agent", TV_UA)
+        http.post(&url)
+            .header("User-Agent", if is_web { WEB_UA } else { TV_UA })
             .header("Authorization", format!("Bearer {token}"))
-            .header("X-YouTube-Client-Name", "7")
-            .header("X-YouTube-Client-Version", TV_VERSION)
+            .header("X-YouTube-Client-Name", if is_web { "1" } else { "7" })
+            .header(
+                "X-YouTube-Client-Version",
+                if is_web { WEB_VERSION } else { TV_VERSION },
+            )
+            .header("X-Goog-AuthUser", "0")
             .header("Origin", "https://www.youtube.com")
             .json(&body)
             .send(),
@@ -670,35 +822,239 @@ async fn fetch_account_info(http: &Client, token: &str) -> Option<TvAccount> {
     .await
     .ok()?
     .ok()?;
-    if !resp.status().is_success() {
+    let status = resp.status();
+    if !status.is_success() {
+        eprintln!("[yt_tv] probe {endpoint} web={is_web} status={}", status.as_u16());
         return None;
     }
     let v: Value = resp.json().await.ok()?;
-    let mut headers = Vec::new();
-    find_all(&v, "activeAccountHeaderRenderer", &mut headers);
-    let h = headers.first()?;
-    let name = h.get("accountName").map(extract_text).unwrap_or_default();
-    let handle = h.get("channelHandle").map(extract_text).unwrap_or_default();
-    let avatar = h.get("accountPhoto").and_then(best_json_thumb).unwrap_or_default();
+    let top_keys: Vec<&str> = v
+        .as_object()
+        .map(|m| m.keys().map(String::as_str).take(12).collect())
+        .unwrap_or_default();
+    let parsed = parse_account_info(&v);
+    eprintln!(
+        "[yt_tv] probe {endpoint} web={is_web} status=200 keys={top_keys:?} hit={}",
+        parsed.is_some()
+    );
+    parsed
+}
+
+async fn probe_google_userinfo(http: &Client, token: &str) -> Option<TvAccount> {
+    let resp = tokio::time::timeout(
+        Duration::from_secs(8),
+        http.get("https://www.googleapis.com/oauth2/v2/userinfo")
+            .header("Authorization", format!("Bearer {token}"))
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let status = resp.status();
+    if !status.is_success() {
+        eprintln!("[yt_tv] userinfo status={}", status.as_u16());
+        return None;
+    }
+    let v: Value = resp.json().await.ok()?;
+    let name = v
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let handle = v
+        .get("email")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let avatar = v
+        .get("picture")
+        .and_then(Value::as_str)
+        .map(|u| {
+            if u.starts_with("//") {
+                format!("https:{u}")
+            } else {
+                u.to_owned()
+            }
+        })
+        .filter(|u| u.len() <= 2048 && safe_artwork(u))
+        .unwrap_or_default();
     if name.is_empty() && avatar.is_empty() {
         return None;
     }
     Some(TvAccount { name, handle, avatar })
 }
 
+async fn fetch_account_info(http: &Client, token: &str) -> Option<TvAccount> {
+    let mut merged = TvAccount::default();
+    let probes: [(&str, bool, Value); 5] = [
+        ("account/accounts_list", false, json!({})),
+        ("account/account_menu", false, json!({})),
+        ("account/accounts_list", true, json!({})),
+        ("account/account_menu", true, json!({})),
+        ("browse", true, json!({ "browseId": "FEwhat_to_watch" })),
+    ];
+    for (endpoint, is_web, body) in probes {
+        if let Some(found) = probe_account_endpoint(http, token, endpoint, is_web, body).await {
+            merge_account_info(&mut merged, found);
+        }
+        if !merged.name.is_empty() && !merged.avatar.is_empty() {
+            break;
+        }
+    }
+    if merged.name.is_empty() || merged.avatar.is_empty() {
+        if let Some(found) = probe_google_userinfo(http, token).await {
+            merge_account_info(&mut merged, found);
+        }
+    }
+    eprintln!(
+        "[yt_tv] account_info has_name={} has_avatar={}",
+        !merged.name.is_empty(),
+        !merged.avatar.is_empty()
+    );
+    if !merged.name.is_empty() || !merged.avatar.is_empty() {
+        Some(merged)
+    } else {
+        None
+    }
+}
+
+fn extract_account_fields(h: &Value) -> Option<TvAccount> {
+    let name = h
+        .get("accountName")
+        .or_else(|| h.get("name"))
+        .or_else(|| h.get("title"))
+        .or_else(|| h.get("displayName"))
+        .map(extract_text)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let handle = h
+        .get("channelHandle")
+        .or_else(|| h.get("handle"))
+        .or_else(|| h.get("accountByline"))
+        .or_else(|| h.get("email"))
+        .map(extract_text)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let avatar = h
+        .get("accountPhoto")
+        .or_else(|| h.get("photo"))
+        .or_else(|| h.get("thumbnail"))
+        .or_else(|| h.get("avatar"))
+        .or_else(|| h.get("image"))
+        .and_then(best_json_thumb)
+        .unwrap_or_default();
+    if name.is_empty() && avatar.is_empty() {
+        None
+    } else {
+        Some(TvAccount { name, handle, avatar })
+    }
+}
+
+fn parse_account_info(v: &Value) -> Option<TvAccount> {
+    let mut merged = TvAccount::default();
+    // Prefer explicitly selected accountItem in accounts_list responses first.
+    let mut account_items = Vec::new();
+    find_all(v, "accountItem", &mut account_items);
+    for h in account_items.iter().copied().filter(|node| node.get("isSelected").and_then(Value::as_bool) == Some(true)) {
+        if let Some(found) = extract_account_fields(h) {
+            merge_account_info(&mut merged, found);
+        }
+    }
+    if !merged.name.is_empty() && !merged.avatar.is_empty() {
+        return Some(merged);
+    }
+    for key in [
+        "activeAccountHeaderRenderer",
+        "googleAccountHeaderRenderer",
+        "accountItem",
+        "accountItemRenderer",
+        "topbarMenuButtonRenderer",
+        "profileCardRenderer",
+        "channelHeaderRenderer",
+        "accountSectionListRenderer",
+    ] {
+        let mut nodes = Vec::new();
+        find_all(v, key, &mut nodes);
+        for h in nodes {
+            if let Some(found) = extract_account_fields(h) {
+                merge_account_info(&mut merged, found);
+            }
+            if !merged.name.is_empty() && !merged.avatar.is_empty() {
+                return Some(merged);
+            }
+        }
+    }
+    if !merged.name.is_empty() || !merged.avatar.is_empty() {
+        Some(merged)
+    } else {
+        None
+    }
+}
+
 // ───────────────────────── Public TV Feeds ─────────────────────────
+
+async fn fetch_tv_pages(
+    http: &Client,
+    store: &Store,
+    initial_body: Value,
+    max_pages: usize,
+    min_videos: usize,
+) -> Result<(Vec<YtVideo>, Option<String>)> {
+    let first = tv_browse_authed(http, store, initial_body).await?;
+    let (first_videos, mut next_cont) = parse_tv_page(&first);
+    let mut seen = HashSet::new();
+    let mut used_tokens = HashSet::new();
+    let mut all = Vec::new();
+    for v in first_videos {
+        if seen.insert(v.id.clone()) {
+            all.push(v);
+        }
+    }
+    let pages = max_pages.clamp(1, 5);
+    for _ in 1..pages {
+        if min_videos > 0 && all.len() >= min_videos {
+            break;
+        }
+        let Some(tok) = next_cont.take() else {
+            break;
+        };
+        if !used_tokens.insert(tok.clone()) {
+            break;
+        }
+        let Ok(page) = tv_browse_authed(http, store, json!({ "continuation": tok })).await else {
+            next_cont = Some(tok);
+            break;
+        };
+        let (vids, cont) = parse_tv_page(&page);
+        let mut added = 0;
+        for v in vids {
+            if seen.insert(v.id.clone()) {
+                all.push(v);
+                added += 1;
+            }
+        }
+        next_cont = cont;
+        if added == 0 {
+            break;
+        }
+    }
+    Ok((all, next_cont))
+}
 
 pub async fn tv_home(
     http: &Client,
     store: &Store,
     continuation: Option<&str>,
 ) -> Result<YtFeedResult> {
-    let body = match continuation.filter(|c| !c.is_empty()) {
-        Some(tok) => json!({ "continuation": tok }),
-        None => json!({ "browseId": "FEwhat_to_watch" }),
+    let (body, max_pages, min_videos) = match continuation.filter(|c| !c.is_empty()) {
+        Some(tok) => (json!({ "continuation": tok }), 2, 18),
+        None => (json!({ "browseId": "FEwhat_to_watch" }), 4, 30),
     };
-    let resp = tv_browse_authed(http, store, body).await?;
-    let (mut videos, next_cont) = parse_tv_page(&resp);
+    let (mut videos, next_cont) = fetch_tv_pages(http, store, body, max_pages, min_videos).await?;
     if continuation.is_none() {
         videos = yt_services::spread_by_channel(videos, |v| {
             if !v.channel_id.is_empty() {
@@ -727,37 +1083,9 @@ pub async fn tv_subscriptions(
         Some(tok) => json!({ "continuation": tok }),
         None => json!({ "browseId": "FEsubscriptions" }),
     };
-    let first = tv_browse_authed(http, store, initial_body).await?;
-    let (first_videos, mut next_cont) = parse_tv_page(&first);
-    let mut seen = HashSet::new();
-    let mut all = Vec::new();
-    for v in first_videos {
-        if seen.insert(v.id.clone()) {
-            all.push(v);
-        }
-    }
-    let pages = max_pages.clamp(1, 5);
-    for _ in 1..pages {
-        let Some(tok) = next_cont.take() else {
-            break;
-        };
-        let Ok(page) = tv_browse_authed(http, store, json!({ "continuation": tok })).await else {
-            next_cont = Some(tok);
-            break;
-        };
-        let (vids, cont) = parse_tv_page(&page);
-        let mut added = 0;
-        for v in vids {
-            if seen.insert(v.id.clone()) {
-                all.push(v);
-                added += 1;
-            }
-        }
-        next_cont = cont;
-        if added == 0 {
-            break;
-        }
-    }
+    let min_videos = if max_pages > 1 { 36 } else { 18 };
+    let (all, next_cont) =
+        fetch_tv_pages(http, store, initial_body, max_pages, min_videos).await?;
     Ok(YtFeedResult {
         videos: all,
         channels: Vec::new(),
@@ -772,23 +1100,87 @@ pub async fn tv_music(
     store: &Store,
     continuation: Option<&str>,
 ) -> Result<YtFeedResult> {
-    let body = match continuation.filter(|c| !c.is_empty()) {
-        Some(tok) => json!({ "continuation": tok }),
-        None => json!({ "browseId": "FEtopics_music" }),
+    tv_topic_feed(http, store, "FEtopics_music", continuation).await
+}
+
+pub async fn tv_topic_feed(
+    http: &Client,
+    store: &Store,
+    browse_id: &str,
+    continuation: Option<&str>,
+) -> Result<YtFeedResult> {
+    let (body, max_pages, min_videos) = match continuation.filter(|c| !c.is_empty()) {
+        Some(tok) => (json!({ "continuation": tok }), 2, 16),
+        None => (json!({ "browseId": browse_id }), 3, 24),
     };
-    let resp = tv_browse_authed(http, store, body).await?;
-    let (videos, next_cont) = parse_tv_page(&resp);
+    let (videos, next_cont) = fetch_tv_pages(http, store, body, max_pages, min_videos).await?;
     Ok(YtFeedResult {
         videos,
         channels: Vec::new(),
         source: CacheSource::Live,
         continuation: next_cont,
-        feed_origin: Some("tv_music".to_owned()),
+        feed_origin: Some("tv_topic".to_owned()),
+    })
+}
+
+pub async fn tv_history(
+    http: &Client,
+    store: &Store,
+    continuation: Option<&str>,
+) -> Result<YtFeedResult> {
+    let is_initial = continuation.is_none_or(str::is_empty);
+    let (mut videos, mut next_cont) = if is_initial {
+        match fetch_tv_pages(http, store, json!({ "browseId": "FEhistory" }), 2, 24).await {
+            Ok(res) => res,
+            Err(err) => {
+                eprintln!("[yt_tv] tv_history TVHTML5 error={err:?}");
+                (Vec::new(), None)
+            }
+        }
+    } else {
+        let tok = continuation.unwrap_or_default();
+        match tv_browse_authed(http, store, json!({ "continuation": tok })).await {
+            Ok(resp) => parse_tv_page(&resp),
+            Err(err) => {
+                eprintln!("[yt_tv] tv_history continuation TVHTML5 error={err:?}");
+                (Vec::new(), None)
+            }
+        }
+    };
+    let tv_count = videos.len();
+    let mut web_count = 0;
+    if videos.is_empty() {
+        let body = match continuation.filter(|c| !c.is_empty()) {
+            Some(tok) => json!({ "continuation": tok }),
+            None => json!({ "browseId": "FEhistory" }),
+        };
+        if let Ok(resp) = web_browse_authed(http, store, body).await {
+            let (web_videos, web_cont) = parse_tv_page(&resp);
+            web_count = web_videos.len();
+            if !web_videos.is_empty() {
+                videos = web_videos;
+                next_cont = web_cont;
+            }
+        }
+    }
+    eprintln!("[yt_tv] tv_history tv_count={tv_count} web_count={web_count}");
+    Ok(YtFeedResult {
+        videos,
+        channels: Vec::new(),
+        source: CacheSource::Live,
+        continuation: next_cont,
+        feed_origin: Some("tv_history".to_owned()),
     })
 }
 
 pub async fn sync_subscriptions(http: &Client, store: &Store) -> Result<Vec<Subscription>> {
     let resp = tv_browse_authed(http, store, json!({ "browseId": "FEsubscriptions" })).await?;
+    if let Some(tok) = current_access_token(http, store).await {
+        clear_account_probe_backoff().await;
+        if let Some(acct) = fetch_account_info(http, &tok).await {
+            update_stored_account(store, &acct);
+        }
+    }
     let extracted = parse_tv_subscribed_channels(&resp);
     if extracted.is_empty() {
         return store.list_subscriptions();
@@ -900,6 +1292,7 @@ fn walk_tv(
                 .get("videoRenderer")
                 .or_else(|| map.get("gridVideoRenderer"))
                 .or_else(|| map.get("compactVideoRenderer"))
+                .or_else(|| map.get("playlistVideoRenderer"))
             {
                 if let Some(video) = parse_video_renderer(r) {
                     if seen.insert(video.id.clone()) {
@@ -1559,5 +1952,79 @@ mod tests {
         assert_eq!(vids[0].channel_id, "UCLFOZcEUPlwdc02FHkOpqkA");
         assert_eq!(vids[0].channel_avatar, "https://yt3.ggpht.com/min=s88");
         assert_eq!(vids[0].channel_name, "MIN OFFICIAL");
+    }
+
+    #[test]
+    fn parses_account_info_from_fallback_renderers() {
+        let payload = json!({
+            "actions": [{
+                "googleAccountHeaderRenderer": {
+                    "name": { "simpleText": "Duc Nguyen" },
+                    "email": { "simpleText": "duc@example.com" },
+                    "photo": { "thumbnails": [{ "url": "//lh3.googleusercontent.com/a/test", "width": 96 }] }
+                }
+            }]
+        });
+        let acct = parse_account_info(&payload).unwrap();
+        assert_eq!(acct.name, "Duc Nguyen");
+        assert_eq!(acct.handle, "duc@example.com");
+        assert_eq!(acct.avatar, "https://lh3.googleusercontent.com/a/test");
+    }
+
+    #[test]
+    fn parses_topbar_avatar_and_playlist_video_renderer() {
+        let acct_payload = json!({
+            "topbar": {
+                "desktopTopbarRenderer": {
+                    "topbarButtons": [{
+                        "topbarMenuButtonRenderer": {
+                            "avatar": { "thumbnails": [{ "url": "https://yt3.ggpht.com/avatar=s88", "width": 88 }] }
+                        }
+                    }]
+                }
+            }
+        });
+        let acct = parse_account_info(&acct_payload).unwrap();
+        assert_eq!(acct.avatar, "https://yt3.ggpht.com/avatar=s88");
+
+        let hist_payload = json!({
+            "contents": [{
+                "playlistVideoRenderer": {
+                    "videoId": "dQw4w9WgXcQ",
+                    "title": { "runs": [{ "text": "History Item" }] },
+                    "shortBylineText": { "runs": [{ "text": "Channel A" }] },
+                    "lengthText": { "simpleText": "4:00" }
+                }
+            }]
+        });
+        let (vids, _) = parse_tv_page(&hist_payload);
+        assert_eq!(vids.len(), 1);
+        assert_eq!(vids[0].id, "dQw4w9WgXcQ");
+        assert_eq!(vids[0].title, "History Item");
+        assert_eq!(vids[0].duration, 240);
+    }
+
+    #[test]
+    fn parses_selected_account_item_from_accounts_list() {
+        let payload = json!({
+            "contents": [{
+                "accountItem": {
+                    "accountName": { "runs": [{ "text": "Primary" }] },
+                    "accountPhoto": { "thumbnails": [{ "url": "https://yt3.ggpht.com/primary=s88", "width": 88 }] },
+                    "isSelected": false
+                }
+            }, {
+                "accountItem": {
+                    "accountName": { "runs": [{ "text": "Brand Active" }] },
+                    "accountByline": { "simpleText": "@brandactive" },
+                    "accountPhoto": { "thumbnails": [{ "url": "https://yt3.ggpht.com/brand=s88", "width": 88 }] },
+                    "isSelected": true
+                }
+            }]
+        });
+        let acct = parse_account_info(&payload).unwrap();
+        assert_eq!(acct.name, "Brand Active");
+        assert_eq!(acct.handle, "@brandactive");
+        assert_eq!(acct.avatar, "https://yt3.ggpht.com/brand=s88");
     }
 }

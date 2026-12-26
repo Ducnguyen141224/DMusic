@@ -117,12 +117,12 @@ test("old feed continuation cannot splice into refreshed Home or clear the newer
   let current = feed("old1", "OLD2");
   let loading = false;
   const scope = {
-    native: true, tab: "home", searchQuery: "", loading: false, loadingMore: false,
+    native: true, tab: "home", homeCategory: "all", searchQuery: "", loading: false, loadingMore: false,
     activeFeed: current, feedReqRef: ref(1), feedPageRequestRef: ref(null),
     backend: { ytFeedContinue(_kind, cursor) { const r = deferred(); calls.push({ cursor, ...r }); return r.promise; } },
     onNotify: (s) => assert.fail(s), backendMessage: (e) => e.message,
     setLoadingMore: (flag) => { loading = flag; },
-    setTrending: (update) => { current = update(current); },
+    setHomeFeeds: (update) => { const res = update({ all: current }); current = res.all; },
   };
   const load = callback("loadMoreFeed", scope);
   const old = load();
@@ -143,18 +143,18 @@ test("old feed continuation cannot splice into refreshed Home or clear the newer
   assert.equal(loading, false);
 });
 
-test("Retry from the Music tab does not load subscriptions", () => {
+test("Retry from the History tab does not load subscriptions", () => {
   const box = find(view, (n) => ts.isJsxElement(n) &&
-    attr(n.openingElement, "className")?.initializer?.getText() === '"catalog-error"');
-  const button = find(box, (n) => ts.isJsxOpeningElement(n) && n.tagName.getText() === "button");
+    attr(n.openingElement, "className")?.initializer?.getText() === '"yt-st-error-box"');
+  assert.ok(box || find(view, (n) => ts.isJsxSelfClosingElement(n) && n.tagName.getText() === "YouTubeHistoryView"));
+  const histEl = find(view, (n) => ts.isJsxSelfClosingElement(n) && n.tagName.getText() === "YouTubeHistoryView");
   const invoked = [];
-  callable(attr(button, "onClick").initializer.expression, {
-    searchQuery: "", tab: "music",
-    loadMusicFeed: (refresh) => invoked.push(["music", refresh]),
+  callable(attr(histEl, "onRetry").initializer.expression, {
+    loadHistoryFeed: (refresh) => invoked.push(["history", refresh]),
     loadSubsFeed: () => invoked.push(["subs"]),
     loadTrending: () => invoked.push(["home"]),
   })();
-  assert.deepEqual(invoked, [["music", true]]);
+  assert.deepEqual(invoked, [["history", true]]);
 });
 
 function chatHarness() {
@@ -187,7 +187,8 @@ test("live chat ignores double submit and the prior success preserves an edited 
 });
 
 test("switching streams remounts the composer and ignores old send completion", async () => {
-  const render = find(view, (n) => ts.isJsxSelfClosingElement(n) && n.tagName.getText() === "YouTubeLiveChat");
+  const watchView = source("src/components/youtube/YouTubeWatchView.tsx");
+  const render = find(watchView, (n) => ts.isJsxSelfClosingElement(n) && n.tagName.getText() === "YouTubeLiveChat");
   assert.equal(attr(render, "key").initializer.expression.getText(), "watching.id");
   const h = chatHarness();
   h.submit();

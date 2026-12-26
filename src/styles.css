@@ -166,12 +166,19 @@ input {
 .css-glass-group {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   padding: 4px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.1);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  backdrop-filter: blur(16px);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+.css-glass-group button {
+  color: rgba(244, 245, 252, 0.92);
+  transition: background-color 0.16s ease, color 0.16s ease;
+}
+.css-glass-group button:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
 }
 .css-glass-badge {
   display: inline-flex;
@@ -369,11 +376,13 @@ input[type="range"].native-glass-range::-webkit-slider-thumb {
 .topbar {
   grid-column: 1 / -1;
   display: grid;
-  grid-template-columns: 256px minmax(0, 1fr) 316px;
+  grid-template-columns: 256px minmax(0, 1fr) auto;
   align-items: center;
   gap: 12px;
   position: relative;
   z-index: 45;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .brand {
@@ -442,8 +451,37 @@ input[type="range"].native-glass-range::-webkit-slider-thumb {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 10px;
-  padding-right: 4px;
+  gap: 8px;
+  padding-right: 2px;
+}
+
+.window-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 6px;
+  padding-left: 8px;
+  border-left: 1px solid rgba(255, 255, 255, 0.14);
+}
+.window-ctrl-btn {
+  width: 34px;
+  height: 32px;
+  border-radius: 9px;
+  border: 0;
+  background: transparent;
+  color: rgba(236, 238, 248, 0.86);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+.window-ctrl-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+.window-ctrl-btn.is-close:hover {
+  background: rgba(232, 17, 35, 0.88);
+  color: #ffffff;
 }
 
 .aura-quick-bar {

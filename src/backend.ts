@@ -5,8 +5,6 @@ import { art, type EqPresetId, type Track, type WidgetKind, type WidgetPackId } 
 
 export const native = isTauri();
 export const android = native && /Android/i.test(navigator.userAgent);
-export type GoogleProfile = { name: string; email: string; avatar: string };
-export type GoogleOAuthStatus = { configured: boolean; connected: boolean; platform: "desktop" | "android"; lastSyncedAt: number | null; profile?: GoogleProfile | null };
 export type HomeRecommendations = {
   greeting: string;
   subtitle: string;
@@ -353,9 +351,14 @@ export type YtLiveChatResponse = {
   messages: YtLiveChatMessage[];
 };
 
-export type GoogleOAuthConfig = {
-  clientId: string;
-  clientSecret: string;
+export type YtHistoryItem = YtVideo & {
+  progressSec: number;
+  watchedAt: number;
+};
+
+export type YtSearchHistoryItem = {
+  query: string;
+  searchedAt: number;
 };
 
 export const decorate = (track: Track): Track => ({
@@ -477,10 +480,31 @@ export const backend = {
   ytTrending: (refresh = false) =>
     invoke<YtFeedResult>("youtube_trending", { refresh }),
   ytHome: (refresh = false) => invoke<YtFeedResult>("youtube_home", { refresh }),
+  ytHistory: (refresh = false) =>
+    invoke<YtFeedResult>("youtube_history", { refresh }),
+  ytCategoryFeed: (category: string, refresh = false) =>
+    invoke<YtFeedResult>("youtube_category_feed", { category, refresh }),
   ytMusicFeed: (refresh = false) =>
     invoke<YtFeedResult>("youtube_music_feed", { refresh }),
-  ytFeedContinue: (kind: "home" | "subscriptions" | "music", token: string) =>
+  ytFeedContinue: (kind: "home" | "subscriptions" | "history", token: string) =>
     invoke<YtFeedResult>("youtube_feed_continue", { kind, token }),
+  ytRecordWatchHistory: (video: YtVideo, progressSec = 0) =>
+    invoke<void>("yt_record_watch_history", { video, progressSec }),
+  ytLocalWatchHistory: (limit = 100) =>
+    invoke<YtHistoryItem[]>("yt_local_watch_history", { limit }),
+  ytRemoveWatchHistory: (videoId: string) =>
+    invoke<void>("yt_remove_watch_history", { videoId }),
+  ytClearWatchHistory: () => invoke<void>("yt_clear_watch_history"),
+  ytRecordSearchHistory: (query: string) =>
+    invoke<void>("yt_record_search_history", { query }),
+  ytSearchHistory: (limit = 50) =>
+    invoke<YtSearchHistoryItem[]>("yt_search_history", { limit }),
+  ytRemoveSearchHistory: (query: string) =>
+    invoke<void>("yt_remove_search_history", { query }),
+  ytClearSearchHistory: () => invoke<void>("yt_clear_search_history"),
+  ytHistoryPaused: () => invoke<boolean>("yt_history_paused"),
+  ytSetHistoryPaused: (paused: boolean) =>
+    invoke<boolean>("yt_set_history_paused", { paused }),
   ytTvStatus: () => invoke<YtTvStatus>("yt_tv_status"),
   ytTvStartLogin: () => invoke<YtTvDeviceCode>("yt_tv_start_login"),
   ytTvPollLogin: (deviceCode: string) =>
@@ -515,8 +539,6 @@ export const backend = {
   ytIpFamilyStatus: () => invoke<IpFamily>("youtube_ip_family_status"),
   ytSetIpFamily: (family: IpFamily) =>
     invoke<IpFamily>("youtube_set_ip_family", { family }),
-  googleStatus: () => invoke<GoogleOAuthStatus>("google_oauth_status"),
-  disconnectGoogle: () => invoke<void>("disconnect_google"),
   pinWidget: (kind: WidgetKind = "player") =>
     invoke<boolean>("pin_system_widget", { kind }),
   unpinWidget: (kind: WidgetKind) =>
@@ -578,19 +600,11 @@ export const backend = {
     invoke<Subscription[]>("import_subscriptions_csv", { csv }),
   videoPlayback: (id: string, live = false, refresh = false) =>
     invoke<VideoPlayback>("request_video_playback", { id, live, refresh }),
-  googleOAuthConfig: () =>
-    invoke<GoogleOAuthConfig | null>("get_google_oauth_config"),
-  setGoogleOAuthConfig: (config: GoogleOAuthConfig) =>
-    invoke<void>("set_google_oauth_config", { config }),
-  syncGoogleSubscriptions: (config?: GoogleOAuthConfig, switchAccount = false) =>
-    invoke<Subscription[]>("sync_google_subscriptions", { config, switchAccount }),
 };
 
 const messages: Record<string, string> = {
-  auth_required: "Phiên Google đã hết hạn hoặc bị thu hồi. Hãy đăng nhập lại.",
-  auth_denied: "Chưa được cấp quyền Google. Hãy chọn tài khoản và cho phép đọc kênh đăng ký.",
-  o_auth_not_configured: "Chưa có cấu hình Google cho bản ứng dụng này.",
-  oauth_not_configured: "Chưa có cấu hình Google cho bản ứng dụng này.",
+  auth_required: "Phiên YouTube TV đã hết hạn hoặc bị thu hồi. Hãy đăng nhập lại.",
+  auth_denied: "Chưa được cấp quyền YouTube TV. Hãy thử đăng nhập lại.",
   backup_too_large: backupSizeNotice,
   invalid_input: "Dữ liệu không hợp lệ hoặc vượt giới hạn cho phép.",
   storage: "Không đọc hoặc lưu được dữ liệu DMusic.",

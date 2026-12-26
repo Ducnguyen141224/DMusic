@@ -35,7 +35,7 @@ pub enum YtSearchKind {
     Channels,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct YtVideo {
     pub id: String,
@@ -313,8 +313,6 @@ fn cached<T: DeserializeOwned>(store: &Store, key: &str) -> Result<Option<(T, bo
         .and_then(|(json, fresh)| serde_json::from_str(&json).ok().map(|value| (value, fresh))))
 }
 
-const VIDEOS_API_URL: &str = "https://www.googleapis.com/youtube/v3/videos";
-const CHANNELS_API_URL: &str = "https://www.googleapis.com/youtube/v3/channels";
 const NEXT_API_URL: &str = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
 const BROWSE_API_URL: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
 const CHANNEL_STREAMS_PARAMS: &str = "EgdzdHJlYW1z8gYECgJ6AA==";
@@ -1550,30 +1548,7 @@ fn parse_channel_videos_tab(channel_id: &str, json: &serde_json::Value) -> Parse
     parsed
 }
 
-#[derive(Deserialize)]
-struct ChannelsAvatarResponse {
-    #[serde(default)]
-    items: Vec<ChannelAvatarItem>,
-}
-
-#[derive(Deserialize)]
-struct ChannelAvatarItem {
-    id: Option<String>,
-    snippet: Option<ChannelAvatarSnippet>,
-}
-
-#[derive(Deserialize)]
-struct ChannelAvatarSnippet {
-    thumbnails: Option<ChannelAvatarThumbs>,
-}
-
-#[derive(Deserialize)]
-struct ChannelAvatarThumbs {
-    medium: Option<PopularThumb>,
-    high: Option<PopularThumb>,
-    default: Option<PopularThumb>,
-}
-
+#[cfg(test)]
 fn parse_iso8601_duration(raw: &str) -> u32 {
     let Some(rest) = raw.trim().strip_prefix("PT") else {
         return 0;
@@ -1607,19 +1582,6 @@ fn parse_iso8601_duration(raw: &str) -> u32 {
         return 0;
     }
     total.min(u32::MAX as u64) as u32
-}
-
-fn format_iso_date_vn(raw: Option<&str>) -> String {
-    let Some(date) = raw.and_then(|s| s.get(..10)) else {
-        return String::new();
-    };
-    let mut parts = date.split('-');
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some(y), Some(m), Some(d)) if y.len() == 4 && m.len() == 2 && d.len() == 2 => {
-            format!("{d}/{m}/{y}")
-        }
-        _ => String::new(),
-    }
 }
 
 fn home_cache_key(subs: &[Subscription]) -> String {
@@ -1822,57 +1784,6 @@ fn merge_home_videos(
     out
 }
 
-#[derive(Deserialize)]
-struct PopularVideosResponse {
-    #[serde(default)]
-    items: Vec<PopularVideoItem>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PopularVideoItem {
-    id: Option<String>,
-    snippet: Option<PopularSnippet>,
-    content_details: Option<PopularContentDetails>,
-    statistics: Option<PopularStatistics>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PopularSnippet {
-    title: Option<String>,
-    channel_id: Option<String>,
-    channel_title: Option<String>,
-    published_at: Option<String>,
-    live_broadcast_content: Option<String>,
-    thumbnails: Option<PopularThumbnails>,
-}
-
-#[derive(Deserialize)]
-struct PopularThumbnails {
-    maxres: Option<PopularThumb>,
-    standard: Option<PopularThumb>,
-    high: Option<PopularThumb>,
-    medium: Option<PopularThumb>,
-    default: Option<PopularThumb>,
-}
-
-#[derive(Deserialize)]
-struct PopularThumb {
-    url: String,
-}
-
-#[derive(Deserialize)]
-struct PopularContentDetails {
-    duration: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PopularStatistics {
-    view_count: Option<String>,
-}
-
 fn subs_cache_key(subs: &[Subscription]) -> String {
     let mut ids: Vec<&str> = subs.iter().map(|s| s.channel_id.as_str()).collect();
     ids.sort_unstable();
@@ -1914,144 +1825,6 @@ impl YouTube {
                 Duration::from_millis(200)
             };
         result
-    }
-
-    async fn fetch_most_popular_vn(&self, access_token: &str) -> Vec<YtVideo> {
-        let resp = match self
-            .http
-            .get(VIDEOS_API_URL)
-            .timeout(Duration::from_secs(8))
-            .bearer_auth(access_token)
-            .query(&[
-                ("part", "snippet,contentDetails,statistics"),
-                ("chart", "mostPopular"),
-                ("regionCode", "VN"),
-                ("maxResults", "28"),
-            ])
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() => r,
-            _ => return Vec::new(),
-        };
-        let Ok(body) = resp.json::<PopularVideosResponse>().await else {
-            return Vec::new();
-        };
-        let mut videos = Vec::new();
-        let mut seen = HashSet::new();
-        for item in body.items {
-            let Some(id) = item.id.filter(|s| valid_video_id(s)) else {
-                continue;
-            };
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            let Some(snippet) = item.snippet else {
-                continue;
-            };
-            let live_state = snippet.live_broadcast_content.as_deref().unwrap_or("");
-            if live_state == "upcoming" {
-                continue;
-            }
-            let duration = item
-                .content_details
-                .and_then(|c| c.duration)
-                .map(|d| parse_iso8601_duration(&d))
-                .unwrap_or(0);
-            if duration > 0 && duration <= 60 {
-                continue;
-            }
-            let title = snippet.title.unwrap_or_default().trim().to_owned();
-            if title.is_empty() {
-                continue;
-            }
-            let thumbnail = snippet
-                .thumbnails
-                .and_then(|t| t.maxres.or(t.standard).or(t.high).or(t.medium).or(t.default))
-                .map(|t| t.url)
-                .filter(|u| u.len() <= 2048 && safe_artwork(u))
-                .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
-            let view_count = item
-                .statistics
-                .and_then(|s| s.view_count)
-                .and_then(|v| v.parse::<u64>().ok());
-            let channel_id = snippet
-                .channel_id
-                .filter(|c| valid_channel_id(c))
-                .unwrap_or_default();
-            let channel_name = snippet
-                .channel_title
-                .filter(|c| !c.trim().is_empty())
-                .unwrap_or_else(|| "YouTube".to_owned());
-            let published_text = format_iso_date_vn(snippet.published_at.as_deref());
-            videos.push(YtVideo {
-                id,
-                title,
-                channel_id,
-                channel_name,
-                channel_avatar: String::new(),
-                channel_verified: false,
-                thumbnail,
-                duration,
-                view_count,
-                published_at: None,
-                published_text,
-                is_live: live_state == "live",
-            });
-        }
-        videos
-    }
-
-    async fn fetch_channel_avatars(
-        &self,
-        access_token: &str,
-        channel_ids: &[String],
-    ) -> HashMap<String, String> {
-        let mut out = HashMap::new();
-        let mut unique: Vec<String> = Vec::new();
-        let mut seen = HashSet::new();
-        for id in channel_ids {
-            if valid_channel_id(id) && seen.insert(id.clone()) {
-                unique.push(id.clone());
-            }
-        }
-        for chunk in unique.chunks(50) {
-            let joined = chunk.join(",");
-            let resp = match self
-                .http
-                .get(CHANNELS_API_URL)
-                .timeout(Duration::from_secs(8))
-                .bearer_auth(access_token)
-                .query(&[
-                    ("part", "snippet"),
-                    ("id", joined.as_str()),
-                    ("maxResults", "50"),
-                ])
-                .send()
-                .await
-            {
-                Ok(r) if r.status().is_success() => r,
-                _ => continue,
-            };
-            let Ok(body) = resp.json::<ChannelsAvatarResponse>().await else {
-                continue;
-            };
-            for item in body.items {
-                let Some(id) = item.id.filter(|c| valid_channel_id(c)) else {
-                    continue;
-                };
-                if let Some(url) = item
-                    .snippet
-                    .and_then(|s| s.thumbnails)
-                    .and_then(|t| t.medium.or(t.high).or(t.default))
-                    .map(|t| t.url)
-                    .filter(|u| u.len() <= 2048 && safe_artwork(u))
-                {
-                    out.insert(id, url);
-                }
-            }
-        }
-        out
     }
 
     async fn fetch_next_recommendations(&self, seed_id: &str) -> Vec<YtVideo> {
@@ -2500,15 +2273,10 @@ impl YouTube {
         }
     }
 
-    pub async fn home_feed(
-        &self,
-        store: &Store,
-        access_token: Option<&str>,
-        refresh: bool,
-    ) -> Result<YtFeedResult> {
+    pub async fn home_feed(&self, store: &Store, refresh: bool) -> Result<YtFeedResult> {
         let tv_connected = yt_tv::is_connected(store);
         if tv_connected {
-            let tv_key = "yt:home:tv:v2";
+            let tv_key = "yt:home:tv:v3";
             let tv_cache = cached::<YtFeedResult>(store, tv_key)?;
             if let Some((mut cached, true)) = tv_cache
                 .as_ref()
@@ -2550,19 +2318,13 @@ impl YouTube {
             return Ok(cached);
         }
 
-        // Source A: Vietnam YouTube Most Popular (official API when token available) + Trending fallback.
-        let mut popular = if let Some(tok) = access_token {
-            self.fetch_most_popular_vn(tok).await
-        } else {
-            Vec::new()
-        };
-        if popular.len() < 12 {
-            if let Ok(trending_res) = self.trending(store, refresh).await {
-                let mut seen_pop: HashSet<String> = popular.iter().map(|v| v.id.clone()).collect();
-                for v in trending_res.videos {
-                    if seen_pop.insert(v.id.clone()) {
-                        popular.push(v);
-                    }
+        // Source A: Vietnam YouTube Trending.
+        let mut popular: Vec<YtVideo> = Vec::new();
+        if let Ok(trending_res) = self.trending(store, refresh).await {
+            let mut seen_pop: HashSet<String> = HashSet::new();
+            for v in trending_res.videos {
+                if seen_pop.insert(v.id.clone()) {
+                    popular.push(v);
                 }
             }
         }
@@ -2681,31 +2443,16 @@ impl YouTube {
                 }
             },
         );
-        // Backfill missing channel avatars from local subscriptions first, then official channels API.
+        // Backfill missing channel avatars from local subscriptions.
         let sub_avatars: HashMap<String, String> = subs
             .iter()
             .filter(|s| !s.avatar.is_empty() && safe_artwork(&s.avatar))
             .map(|s| (s.channel_id.clone(), s.avatar.clone()))
             .collect();
-        let mut missing_channel_ids = Vec::new();
         for v in &mut videos {
             if v.channel_avatar.is_empty() && !v.channel_id.is_empty() {
                 if let Some(av) = sub_avatars.get(&v.channel_id) {
                     v.channel_avatar = av.clone();
-                } else {
-                    missing_channel_ids.push(v.channel_id.clone());
-                }
-            }
-        }
-        if let Some(tok) = access_token {
-            if !missing_channel_ids.is_empty() {
-                let fetched_avatars = self.fetch_channel_avatars(tok, &missing_channel_ids).await;
-                for v in &mut videos {
-                    if v.channel_avatar.is_empty() {
-                        if let Some(av) = fetched_avatars.get(&v.channel_id) {
-                            v.channel_avatar = av.clone();
-                        }
-                    }
                 }
             }
         }
@@ -2922,7 +2669,7 @@ impl YouTube {
                 cached.source = CacheSource::Cache;
                 return Ok(cached);
             }
-            match yt_tv::tv_subscriptions(&self.http, store, None, 3).await {
+            match yt_tv::tv_subscriptions(&self.http, store, None, 4).await {
                 Ok(mut res) if !res.videos.is_empty() => {
                     self.enrich_tv_videos(store, &mut res.videos).await;
                     let _ = store.cache_put_raw(
@@ -3550,6 +3297,7 @@ impl YouTube {
         let mut res = match kind {
             "home" => yt_tv::tv_home(&self.http, store, Some(tok)).await,
             "subscriptions" => yt_tv::tv_subscriptions(&self.http, store, Some(tok), 1).await,
+            "history" => yt_tv::tv_history(&self.http, store, Some(tok)).await,
             "music" => yt_tv::tv_music(&self.http, store, Some(tok)).await,
             _ => return Err(AppError::InvalidInput),
         }?;
@@ -3557,8 +3305,231 @@ impl YouTube {
         Ok(res)
     }
 
+    pub async fn history_feed(&self, store: &Store, refresh: bool) -> Result<YtFeedResult> {
+        if yt_tv::is_connected(store) {
+            let tv_key = "yt:history:tv:v2";
+            let tv_cache = cached::<YtFeedResult>(store, tv_key)?;
+            if let Some((mut cached, true)) = tv_cache
+                .as_ref()
+                .filter(|(c, _)| !refresh && !c.videos.is_empty())
+                .cloned()
+            {
+                cached.source = CacheSource::Cache;
+                return Ok(cached);
+            }
+            match yt_tv::tv_history(&self.http, store, None).await {
+                Ok(mut res) if !res.videos.is_empty() => {
+                    self.enrich_tv_videos(store, &mut res.videos).await;
+                    let _ = store.cache_put_raw(
+                        tv_key,
+                        &serde_json::to_string(&res).map_err(|_| AppError::Storage)?,
+                    );
+                    return Ok(res);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("[youtube] TV history fallback to local: {err:?}");
+                }
+            }
+            if let Some((mut stale, _)) = tv_cache.filter(|(c, _)| !c.videos.is_empty()) {
+                stale.source = CacheSource::StaleCache;
+                return Ok(stale);
+            }
+        }
+        let local = store.list_yt_watch_history(100)?;
+        Ok(YtFeedResult {
+            videos: local.into_iter().map(|item| item.video).collect(),
+            channels: Vec::new(),
+            source: CacheSource::Live,
+            continuation: None,
+            feed_origin: Some("local".to_owned()),
+        })
+    }
+
+    pub async fn category_feed(
+        &self,
+        store: &Store,
+        category: &str,
+        refresh: bool,
+    ) -> Result<YtFeedResult> {
+        let cat = category.trim().to_lowercase();
+        if cat.is_empty() || cat == "all" {
+            return self.home_feed(store, refresh).await;
+        }
+        let tv_connected = yt_tv::is_connected(store);
+        let key = format!("yt:cat:v2:{cat}:{}", if tv_connected { "tv" } else { "web" });
+        let cache = cached::<YtFeedResult>(store, &key)?;
+        if let Some((mut cached, true)) = cache
+            .as_ref()
+            .filter(|(c, _)| !refresh && !c.videos.is_empty())
+            .cloned()
+        {
+            cached.source = CacheSource::Cache;
+            return Ok(cached);
+        }
+
+        let res: Result<YtFeedResult> = match cat.as_str() {
+            "recent" => {
+                let mut combined = self.home_feed(store, refresh).await?.videos;
+                let mut seen: HashSet<String> = combined.iter().map(|v| v.id.clone()).collect();
+                if let Ok(subs) = self.subscriptions_feed(store, false, false).await {
+                    for v in subs.videos {
+                        if seen.insert(v.id.clone()) {
+                            combined.push(v);
+                        }
+                    }
+                }
+                sort_feed_videos(&mut combined);
+                Ok(YtFeedResult {
+                    videos: combined,
+                    channels: Vec::new(),
+                    source: CacheSource::Live,
+                    continuation: None,
+                    feed_origin: Some("category_recent".to_owned()),
+                })
+            }
+            "live" => {
+                let mut live_items = Vec::new();
+                let mut seen = HashSet::new();
+                if let Ok(home) = self.home_feed(store, false).await {
+                    for v in home.videos {
+                        if v.is_live && seen.insert(v.id.clone()) {
+                            live_items.push(v);
+                        }
+                    }
+                }
+                if let Ok(subs) = self.subscriptions_feed(store, false, false).await {
+                    for v in subs.videos {
+                        if v.is_live && seen.insert(v.id.clone()) {
+                            live_items.push(v);
+                        }
+                    }
+                }
+                if live_items.len() < 12 {
+                    if let Ok(found) = self
+                        .search(
+                            store,
+                            "trực tiếp livestream Việt Nam".to_owned(),
+                            YtSearchKind::Videos,
+                            refresh,
+                        )
+                        .await
+                    {
+                        for v in found.videos {
+                            if v.is_live && seen.insert(v.id.clone()) {
+                                live_items.push(v);
+                            }
+                        }
+                    }
+                }
+                Ok(YtFeedResult {
+                    videos: live_items,
+                    channels: Vec::new(),
+                    source: CacheSource::Live,
+                    continuation: None,
+                    feed_origin: Some("category_live".to_owned()),
+                })
+            }
+            "music" => {
+                if tv_connected {
+                    self.music_feed(store, refresh).await
+                } else {
+                    self.search(
+                        store,
+                        "nhạc Việt mới nhất MV".to_owned(),
+                        YtSearchKind::Videos,
+                        refresh,
+                    )
+                    .await
+                }
+            }
+            "gaming" => {
+                if tv_connected {
+                    if let Ok(mut r) =
+                        yt_tv::tv_topic_feed(&self.http, store, "FEtopics_gaming", None).await
+                    {
+                        if !r.videos.is_empty() {
+                            self.enrich_tv_videos(store, &mut r.videos).await;
+                            Ok(r)
+                        } else {
+                            self.search(store, "gaming Việt Nam mới nhất".to_owned(), YtSearchKind::Videos, refresh).await
+                        }
+                    } else {
+                        self.search(store, "gaming Việt Nam mới nhất".to_owned(), YtSearchKind::Videos, refresh).await
+                    }
+                } else {
+                    self.search(store, "gaming Việt Nam mới nhất".to_owned(), YtSearchKind::Videos, refresh).await
+                }
+            }
+            "news" => {
+                if tv_connected {
+                    if let Ok(mut r) =
+                        yt_tv::tv_topic_feed(&self.http, store, "FEtopics_news", None).await
+                    {
+                        if !r.videos.is_empty() {
+                            self.enrich_tv_videos(store, &mut r.videos).await;
+                            Ok(r)
+                        } else {
+                            self.search(store, "tin tức thời sự Việt Nam hôm nay".to_owned(), YtSearchKind::Videos, refresh).await
+                        }
+                    } else {
+                        self.search(store, "tin tức thời sự Việt Nam hôm nay".to_owned(), YtSearchKind::Videos, refresh).await
+                    }
+                } else {
+                    self.search(store, "tin tức thời sự Việt Nam hôm nay".to_owned(), YtSearchKind::Videos, refresh).await
+                }
+            }
+            "sports" => {
+                if tv_connected {
+                    if let Ok(mut r) =
+                        yt_tv::tv_topic_feed(&self.http, store, "FEtopics_sports", None).await
+                    {
+                        if !r.videos.is_empty() {
+                            self.enrich_tv_videos(store, &mut r.videos).await;
+                            Ok(r)
+                        } else {
+                            self.search(store, "thể thao bóng đá highlight".to_owned(), YtSearchKind::Videos, refresh).await
+                        }
+                    } else {
+                        self.search(store, "thể thao bóng đá highlight".to_owned(), YtSearchKind::Videos, refresh).await
+                    }
+                } else {
+                    self.search(store, "thể thao bóng đá highlight".to_owned(), YtSearchKind::Videos, refresh).await
+                }
+            }
+            "learning" => {
+                self.search(
+                    store,
+                    "kiến thức học tập công nghệ khoa học".to_owned(),
+                    YtSearchKind::Videos,
+                    refresh,
+                )
+                .await
+            }
+            _ => self.home_feed(store, refresh).await,
+        };
+
+        match res {
+            Ok(data) if !data.videos.is_empty() => {
+                let _ = store.cache_put_raw(
+                    &key,
+                    &serde_json::to_string(&data).map_err(|_| AppError::Storage)?,
+                );
+                Ok(data)
+            }
+            Ok(data) => Ok(data),
+            Err(err) => {
+                if let Some((mut stale, _)) = cache.filter(|(c, _)| !c.videos.is_empty()) {
+                    stale.source = CacheSource::StaleCache;
+                    return Ok(stale);
+                }
+                Err(err)
+            }
+        }
+    }
+
     pub async fn music_feed(&self, store: &Store, refresh: bool) -> Result<YtFeedResult> {
-        let key = "yt:music:tv:v2";
+        let key = "yt:music:tv:v3";
         let cache = cached::<YtFeedResult>(store, key)?;
         if let Some((mut cached, true)) = cache
             .as_ref()

@@ -24,6 +24,7 @@ import {
   Clock3,
   Cloud,
   Compass,
+  Copy,
   Disc3,
   Download,
   Ellipsis,
@@ -36,6 +37,7 @@ import {
   Library,
   ListMusic,
   Maximize2,
+  Minus,
   Moon,
   Music2,
   Palette,
@@ -56,6 +58,7 @@ import {
   SkipForward,
   SlidersHorizontal,
   Sparkles,
+  Square,
   Tv,
   Volume2,
   VolumeX,
@@ -490,6 +493,7 @@ export default function App() {
     if (historyRevision.current === homeRecResetKey) setHomeRec(rec);
   }, [homeRecResetKey]);
   const [appVersion, setAppVersion] = useState("0.6.3");
+  const [windowMaximized, setWindowMaximized] = useState(false);
   const [ytMiniActive, setYtMiniActive] = useState(false);
   const [ytWatchOpen, setYtWatchOpen] = useState(false);
   const showRightPanel = rightOpen && (page !== "youtube" || Boolean(query.trim()));
@@ -808,6 +812,35 @@ export default function App() {
     );
     return task;
   }
+
+  useEffect(() => {
+    if (!native || android) return;
+    let active = true;
+    const win = getCurrentWindow();
+    const syncMax = () => {
+      void win
+        .isMaximized()
+        .then((m) => {
+          if (active) setWindowMaximized(m);
+        })
+        .catch(() => {});
+    };
+    syncMax();
+    let unlisten: (() => void) | undefined;
+    void win
+      .onResized(() => {
+        syncMax();
+      })
+      .then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (!native) return;
@@ -4740,7 +4773,7 @@ export default function App() {
           onError={() => deckHandlersRef.current.onError("A")}
         />
 
-        <header className="topbar">
+        <header className="topbar" data-tauri-drag-region>
           <button
             type="button"
             className="brand"
@@ -4755,7 +4788,7 @@ export default function App() {
             </span>
           </button>
 
-          <div className="top-center">
+          <div className="top-center" data-tauri-drag-region>
             <div className="desktop-nav-group">
               <GlassButtonGroup aria-label="Điều hướng nhanh" size="md">
                 <GlassButtonGroupItem
@@ -4923,6 +4956,38 @@ export default function App() {
             >
               <Settings size={20} aria-hidden="true" />
             </button>
+
+            {native && !android && (
+              <div className="window-controls" aria-label="Điều khiển cửa sổ">
+                <button
+                  type="button"
+                  className="window-ctrl-btn"
+                  aria-label="Thu nhỏ cửa sổ"
+                  title="Thu nhỏ"
+                  onClick={() => void getCurrentWindow().minimize().catch(() => {})}
+                >
+                  <Minus size={15} />
+                </button>
+                <button
+                  type="button"
+                  className="window-ctrl-btn"
+                  aria-label={windowMaximized ? "Khôi phục kích thước cửa sổ" : "Phóng to cửa sổ"}
+                  title={windowMaximized ? "Khôi phục" : "Phóng to"}
+                  onClick={() => void getCurrentWindow().toggleMaximize().catch(() => {})}
+                >
+                  {windowMaximized ? <Copy size={13} /> : <Square size={13} />}
+                </button>
+                <button
+                  type="button"
+                  className="window-ctrl-btn is-close"
+                  aria-label="Đóng cửa sổ"
+                  title="Đóng (ẩn xuống khay hệ thống)"
+                  onClick={() => void getCurrentWindow().close().catch(() => {})}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            )}
           </div>
         </header>
 
@@ -5114,8 +5179,17 @@ export default function App() {
           </aside>
         </GlassPanel>
 
-        <GlassPanel className="content-glass" blur={9}>
-          <main className="main-content" id="main-content" ref={scroll}>
+        <GlassPanel
+          className="content-glass"
+          blur={9}
+          {...(page === "youtube" && !query.trim() ? { "data-youtube-active": "true" } : {})}
+        >
+          <main
+            className="main-content"
+            id="main-content"
+            ref={scroll}
+            data-youtube-active={page === "youtube" && !query.trim() ? "true" : undefined}
+          >
             <PullToRefresh
               scrollRef={scroll}
               enabled={
@@ -5220,11 +5294,13 @@ export default function App() {
               </div>
             )}
             {renderContent()}
-            <footer className="content-footer">
-              <AudioLines size={16} />
-              <span>Không gian kính lỏng · Giai điệu của riêng bạn.</span>
-              <span>DMusic</span>
-            </footer>
+            {!(page === "youtube" && !query.trim()) && (
+              <footer className="content-footer">
+                <AudioLines size={16} />
+                <span>Không gian kính lỏng · Giai điệu của riêng bạn.</span>
+                <span>DMusic</span>
+              </footer>
+            )}
           </main>
         </GlassPanel>
 

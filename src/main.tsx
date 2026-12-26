@@ -5,6 +5,7 @@ import { DesktopWidget } from "./components/DesktopWidget";
 import type { WidgetKind } from "./data";
 import "./styles.css";
 import "./glass-theme.css";
+import "./youtube-streamtube.css";
 
 const VALID_WIDGETS = new Set<WidgetKind>([
   "player",

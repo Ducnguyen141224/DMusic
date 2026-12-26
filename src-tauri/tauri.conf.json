@@ -18,6 +18,7 @@
         "height": 900,
         "minWidth": 320,
         "minHeight": 540,
+        "decorations": false,
         "additionalBrowserArgs": "--disable-background-timer-throttling"
       }
     ],
