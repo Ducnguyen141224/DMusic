@@ -158,12 +158,25 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
             viewportHeight = optFiniteFloat("viewportHeight"),
             cornerRadius = optFiniteFloat("cornerRadius"),
             zoomScale = optFiniteFloat("zoomScale", 1f).coerceIn(0.5f, 4f),
-            fillZoom = args.optBoolean("fillZoom", false)
+            fillZoom = args.optBoolean("fillZoom", false),
+            miniMode = args.optBoolean("miniMode", false),
+            miniCorner = args.optString("miniCorner", "br").ifBlank { "br" },
+            safeTopDp = optFiniteFloat("safeTopDp", 0f).coerceAtLeast(0f),
+            safeBottomDp = optFiniteFloat("safeBottomDp", 0f).coerceAtLeast(0f)
         )
         main.runOnUiThread {
             main.setInlineVideoSurface(spec)
             invoke.resolve()
         }
+    }
+    @Command
+    fun getMiniMetrics(invoke: Invoke) {
+        val main = MainActivity.instance ?: (activity as? MainActivity)
+        if (main == null) {
+            invoke.resolve(JSObject())
+            return
+        }
+        invoke.resolve(main.getMiniMetricsJson())
     }
     @Command
     fun pinWidget(invoke: Invoke) {

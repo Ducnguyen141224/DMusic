@@ -755,6 +755,11 @@ export const YouTubeView = memo(function YouTubeView({
   }, [stopTvPoll, reconcileCommittedTvLogin]);
 
   const enterMinimizedSmooth = useCallback(() => {
+    if (android) {
+      setMinimized(true);
+      setSlotRect(null);
+      return;
+    }
     setMinimized((wasMinimized) => {
       if (!wasMinimized) {
         if (miniEnterTimerRef.current) window.clearTimeout(miniEnterTimerRef.current);
@@ -1958,8 +1963,8 @@ export const YouTubeView = memo(function YouTubeView({
     const savedPos = youtubeTimeStore.getSnapshot().position;
     const closingVideo = tabsStateRef.current.playingVideo;
     const savedVidId = closingVideo?.id ?? "";
-    // Spawn lightweight visual ghost so logical close commits immediately (zero race with Next/new video/closeTab!).
-    if (android && minimized && closingVideo) {
+    // On Android native miniMode, MainActivity animates the native PopupWindow close directly (zero CSS ghost jank).
+    if (!android && minimized && closingVideo) {
       const ghostKey = ++closingGhostSeqRef.current;
       setClosingMiniGhost({
         key: ghostKey,
@@ -1974,6 +1979,35 @@ export const YouTubeView = memo(function YouTubeView({
     }
     finalizeCloseWatch(savedPos, savedVidId);
   }
+
+  useEffect(() => {
+    if (!native || !android) return;
+    const onMiniCorner = (ev: Event) => {
+      const c = (ev as CustomEvent<{ corner?: string }>).detail?.corner;
+      if (c === "br" || c === "bl" || c === "tr" || c === "tl") {
+        setMiniCorner(c);
+      }
+    };
+    const onMiniAction = (ev: Event) => {
+      const action = (ev as CustomEvent<{ action?: string }>).detail?.action;
+      if (action === "close") {
+        closeWatch();
+      } else if (action === "expand") {
+        restorePlayingVideo();
+        onRestoreTab?.();
+        onScrollToTop();
+      } else if (action === "toggle") {
+        playerCtrlRef.current?.toggle();
+      }
+    };
+    window.addEventListener("dmusic-mini-corner", onMiniCorner);
+    window.addEventListener("dmusic-mini-action", onMiniAction);
+    return () => {
+      window.removeEventListener("dmusic-mini-corner", onMiniCorner);
+      window.removeEventListener("dmusic-mini-action", onMiniAction);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [restorePlayingVideo, onRestoreTab, onScrollToTop]);
 
   function handleCloseTab(tabId: string) {
     const willClosePlaying = tabsStateRef.current.playingTabId === tabId;
@@ -3343,11 +3377,11 @@ export const YouTubeView = memo(function YouTubeView({
         createPortal(
           <div
             ref={miniPortalHostRef}
-            className={`yt-player-portal-host is-st-watch ${minimized ? "is-minimized" : "is-full"} ${minimized && minimizingEnter ? "is-minimizing-enter" : ""} ${playerFullscreen ? "is-fs" : ""}`}
+            className={`yt-player-portal-host is-st-watch ${minimized ? "is-minimized" : "is-full"} ${minimized && android ? "is-native-mini" : ""} ${minimized && !android && minimizingEnter ? "is-minimizing-enter" : ""} ${playerFullscreen ? "is-fs" : ""}`}
             data-corner={minimized ? miniCorner : undefined}
             style={portalStyle}
             onClick={
-              minimized
+              minimized && !android
                 ? (e) => {
                     if (
                       Date.now() - miniSuppressExpandRef.current < 260 ||
@@ -3362,7 +3396,7 @@ export const YouTubeView = memo(function YouTubeView({
                 : undefined
             }
             onPointerDown={
-              minimized
+              minimized && !android
                 ? (e) => {
                     if (
                       e.button !== 0 ||
@@ -3370,31 +3404,39 @@ export const YouTubeView = memo(function YouTubeView({
                     ) {
                       return;
                     }
+                    const host = e.currentTarget;
+                    // Read current visual rect BEFORE clearing any in-progress snap transform so re-dragging never jumps!
+                    const visualRect = host.getBoundingClientRect();
                     if (miniSnapTimerRef.current) {
                       window.clearTimeout(miniSnapTimerRef.current);
                       miniSnapTimerRef.current = null;
                     }
-                    e.currentTarget.classList.remove("is-snapping");
-                    e.currentTarget.style.transform = "";
-                    const rect = e.currentTarget.getBoundingClientRect();
+                    host.classList.remove("is-snapping");
+                    host.style.transform = "";
+                    const baseRect = host.getBoundingClientRect();
+                    const initialDx = visualRect.left - baseRect.left;
+                    const initialDy = visualRect.top - baseRect.top;
+                    if (Math.abs(initialDx) > 0.5 || Math.abs(initialDy) > 0.5) {
+                      host.style.transform = `translate3d(${initialDx.toFixed(1)}px, ${initialDy.toFixed(1)}px, 0)`;
+                    }
                     miniDragRef.current = {
                       active: true,
                       dragging: false,
-                      startX: e.clientX,
-                      startY: e.clientY,
-                      originLeft: rect.left,
-                      originTop: rect.top,
-                      width: rect.width,
-                      height: rect.height,
-                      dx: 0,
-                      dy: 0,
+                      startX: e.clientX - initialDx,
+                      startY: e.clientY - initialDy,
+                      originLeft: baseRect.left,
+                      originTop: baseRect.top,
+                      width: baseRect.width,
+                      height: baseRect.height,
+                      dx: initialDx,
+                      dy: initialDy,
                       rafId: miniDragRef.current.rafId,
                     };
                   }
                 : undefined
             }
             onPointerMove={
-              minimized
+              minimized && !android
                 ? (e) => {
                     const st = miniDragRef.current;
                     if (!st.active) return;
@@ -3434,7 +3476,7 @@ export const YouTubeView = memo(function YouTubeView({
                 : undefined
             }
             onPointerUp={
-              minimized
+              minimized && !android
                 ? (e) => {
                     const st = miniDragRef.current;
                     if (!st.active) return;
@@ -3482,7 +3524,7 @@ export const YouTubeView = memo(function YouTubeView({
                 : undefined
             }
             onPointerCancel={
-              minimized
+              minimized && !android
                 ? (e) => {
                     const st = miniDragRef.current;
                     if (st.rafId) {
@@ -5115,6 +5157,27 @@ function ShakaVideoPlayer({
       inlineVideoSurface.update(surfaceOwnerRef.current, { visible: false });
       return;
     }
+    if (minimized) {
+      // Native Android PopupWindow owns mini video, border, controls, drag, and snap at 0px drift!
+      // Clear any leftover WebView hole cutouts once and send a single state descriptor (zero per-frame IPC).
+      clearHoleCutouts();
+      const rootStyle = getComputedStyle(document.documentElement);
+      const safeTopDp = parseFloat(rootStyle.getPropertyValue("--app-safe-top") || "0") || 0;
+      const safeBottomDp = parseFloat(rootStyle.getPropertyValue("--app-safe-bottom") || "0") || 0;
+      inlineVideoSurface.update(surfaceOwnerRef.current, {
+        visible: true,
+        miniMode: true,
+        miniCorner: (miniLayoutKey as "br" | "bl" | "tr" | "tl") || "br",
+        safeTopDp,
+        safeBottomDp,
+        id: `yt:${video.id}`,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        zoomScale: 1,
+        fillZoom: false,
+      });
+      return;
+    }
     const stageRect = stageEl.getBoundingClientRect();
     const vwW = window.innerWidth;
     const vwH = window.innerHeight;
@@ -5171,7 +5234,7 @@ function ShakaVideoPlayer({
       zoomScale,
       fillZoom: isAutoFill,
     });
-  }, [nativeMedia, video.id, isFullscreen, minimized, isPinching, zoomScale, fillScale]);
+  }, [nativeMedia, video.id, isFullscreen, minimized, miniLayoutKey, isPinching, zoomScale, fillScale]);
 
   syncSurfaceNowRef.current = syncNativeSurfaceNow;
   if (miniSurfaceTickRef) miniSurfaceTickRef.current = syncNativeSurfaceNow;
@@ -5213,7 +5276,7 @@ function ShakaVideoPlayer({
 
     let syncingObserver = false;
     const mo = new MutationObserver((mutations) => {
-      if (syncingObserver) return;
+      if (syncingObserver || minimized) return;
       syncingObserver = true;
       try {
         syncNativeSurfaceNow();
@@ -5224,7 +5287,7 @@ function ShakaVideoPlayer({
         syncingObserver = false;
       }
     });
-    if (hostEl) {
+    if (hostEl && !minimized) {
       mo.observe(hostEl, { attributes: true, attributeFilter: ["style", "class", "data-corner"] });
     }
     mo.observe(document.documentElement, {
@@ -5232,20 +5295,26 @@ function ShakaVideoPlayer({
       attributeFilter: ["class"],
     });
 
-    const onOrient = () => scheduleAnimationSync(240);
+    const onOrient = () => {
+      if (minimized) syncNativeSurfaceNow();
+      else scheduleAnimationSync(240);
+    };
     const onPipChanged = () => {
       inlineVideoSurface.invalidate();
       inlineVideoSurface.rebind(surfaceOwnerRef.current);
-      scheduleAnimationSync(160);
+      if (minimized) syncNativeSurfaceNow();
+      else scheduleAnimationSync(160);
     };
-    mainEl?.addEventListener("scroll", onScrollOrResize, { passive: true });
+    if (!minimized) {
+      mainEl?.addEventListener("scroll", onScrollOrResize, { passive: true });
+      hostEl?.addEventListener("transitionend", onScrollOrResize);
+      stageEl?.addEventListener("transitionend", onScrollOrResize);
+      scheduleAnimationSync(220);
+    }
     window.addEventListener("resize", onScrollOrResize);
     window.addEventListener("orientationchange", onOrient);
     window.addEventListener("dmusic-orientation-changed", onOrient);
     window.addEventListener("dmusic-pip-changed", onPipChanged);
-    hostEl?.addEventListener("transitionend", onScrollOrResize);
-    stageEl?.addEventListener("transitionend", onScrollOrResize);
-    scheduleAnimationSync(minimized ? 120 : 220);
 
     return () => {
       cancelAnimationFrame(rafId);

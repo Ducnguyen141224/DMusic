@@ -76,6 +76,10 @@ export type NativeVideoSurface = {
   cornerRadius?: number;
   zoomScale?: number;
   fillZoom?: boolean;
+  miniMode?: boolean;
+  miniCorner?: "br" | "bl" | "tr" | "tl";
+  safeTopDp?: number;
+  safeBottomDp?: number;
 };
 export type CatalogKind = "tracks" | "videos" | "albums" | "artists" | "playlists";
 export type LyricsResult = {

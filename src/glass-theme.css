@@ -4889,6 +4889,17 @@ html.yt-is-fullscreen.yt-native-hole .yt-player-stage.is-fullscreen {
   transform: translate3d(0, 0, 0);
   transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.16s ease-out;
 }
+.yt-player-portal-host.is-minimized.is-native-mini {
+  opacity: 0 !important;
+  pointer-events: none !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  animation: none !important;
+  transition: none !important;
+}
+.yt-player-portal-host.is-minimized.is-native-mini .yt-mini-overlay {
+  display: none !important;
+}
 .yt-player-portal-host.is-minimized.is-minimizing-enter {
   animation: yt-mini-enter 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }

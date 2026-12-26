@@ -197,7 +197,7 @@ test("N01: real closeWatch commits immediately so Next/new video and closing T2 
     miniSurfaceReleaseRef: { current: () => { releasedCount++; } },
     clearHoleCutouts: () => {},
     document: { documentElement: { classList: { remove() {} } } },
-    android: true,
+    android: false,
     minimized: true,
     miniCorner: "br",
     art: { placeholder: "" },

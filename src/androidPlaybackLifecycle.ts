@@ -36,6 +36,10 @@ function surfaceKey(surface: NativeVideoSurface) {
         surface.viewportWidth, surface.viewportHeight,
         surface.cornerRadius?.toFixed(1), surface.zoomScale?.toFixed(2),
         surface.fillZoom ? 1 : 0,
+        surface.miniMode ? 1 : 0,
+        surface.miniCorner ?? "",
+        surface.safeTopDp?.toFixed(1) ?? "0",
+        surface.safeBottomDp?.toFixed(1) ?? "0",
       ].join("|")
     : "0";
 }

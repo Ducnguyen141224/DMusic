@@ -337,6 +337,14 @@ pub struct NativeVideoSurfacePayload {
     pub zoom_scale: f64,
     #[serde(default)]
     pub fill_zoom: bool,
+    #[serde(default)]
+    pub mini_mode: bool,
+    #[serde(default)]
+    pub mini_corner: String,
+    #[serde(default)]
+    pub safe_top_dp: f64,
+    #[serde(default)]
+    pub safe_bottom_dp: f64,
 }
 
 fn default_surface_zoom() -> f64 {
