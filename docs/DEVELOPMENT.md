@@ -58,10 +58,18 @@ Các bài unit/offline không cần dev server:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/test-apk-release.ps1
-node scripts/test-youtube-tv-ui-races.mjs
-node scripts/test-android-playback-lifecycle.mjs
-node scripts/test-youtube-watch-requests.mjs
-node scripts/test-desktop-crossfade-ownership.mjs
+node --test scripts/test-soundcloud-mix-dedup.mjs
+node --test scripts/test-5445c0b-audit-regressions.mjs
+node --test scripts/test-a39fd0a-audit-regressions.mjs
+node --test scripts/test-abd05c5-audit-regressions.mjs
+node --test scripts/test-mini-drag-sync.mjs
+node --test scripts/test-youtube-tabs.mjs
+node --test scripts/test-youtube-subscription-videos.mjs
+node --test scripts/test-youtube-tv-ui-races.mjs
+node --test scripts/test-android-playback-lifecycle.mjs
+node --test scripts/test-youtube-watch-requests.mjs
+node --test scripts/test-desktop-crossfade-ownership.mjs
+node scripts/test-playback-queue.mjs
 node scripts/test-artwork-retry.mjs
 ```
 
