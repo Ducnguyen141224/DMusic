@@ -77,6 +77,30 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve()
     }
     @Command
+    fun setPipState(invoke: Invoke) {
+        val args = invoke.getArgs()
+        val main = MainActivity.instance ?: (activity as? MainActivity)
+        main?.setPipState(
+            active = args.optBoolean("active", false),
+            playing = args.optBoolean("playing", false),
+            aspectWidth = args.optInt("aspectWidth", 16),
+            aspectHeight = args.optInt("aspectHeight", 9)
+        )
+        invoke.resolve()
+    }
+    @Command
+    fun enterPip(invoke: Invoke) {
+        val main = MainActivity.instance ?: (activity as? MainActivity)
+        if (main == null) {
+            invoke.resolve(JSObject().put("entered", false))
+            return
+        }
+        main.runOnUiThread {
+            val entered = main.enterPipIfEligible()
+            invoke.resolve(JSObject().put("entered", entered))
+        }
+    }
+    @Command
     fun setVideoSurface(invoke: Invoke) {
         val args = invoke.getArgs()
         val main = MainActivity.instance ?: (activity as? MainActivity)

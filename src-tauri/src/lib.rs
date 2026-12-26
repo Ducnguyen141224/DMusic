@@ -1027,6 +1027,8 @@ pub fn run() {
             device::system_insets,
             device::set_video_fullscreen,
             device::set_keep_screen_on,
+            device::set_pip_state,
+            device::enter_pip,
             device::set_video_surface,
             device::pin_system_widget,
             device::unpin_system_widget,

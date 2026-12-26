@@ -90,10 +90,12 @@ class PlaybackService : MediaSessionService() {
                         cycleEnded = true
                     }
                     MainActivity.instance?.syncKeepScreenOn()
+                    MainActivity.instance?.refreshPipParams()
                     DMusicWidget.updateAll(this@PlaybackService, this@apply)
                 }
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     MainActivity.instance?.syncKeepScreenOn()
+                    MainActivity.instance?.refreshPipParams()
                 }
                 override fun onEvents(player: Player, events: Player.Events) {
                     DMusicWidget.updateAll(this@PlaybackService, player)

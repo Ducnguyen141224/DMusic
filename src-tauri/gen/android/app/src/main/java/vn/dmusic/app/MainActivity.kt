@@ -1,14 +1,24 @@
 package vn.dmusic.app
 
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Rational
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
@@ -20,6 +30,7 @@ import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -65,8 +76,36 @@ class MainActivity : TauriActivity() {
     private set
   @Volatile var inlineVideoKeepScreenOn: Boolean = false
     private set
+  @Volatile var pipVideoActive: Boolean = false
+    private set
+  @Volatile var pipVideoPlaying: Boolean = false
+    private set
+  @Volatile private var pipAspectWidth: Int = 16
+  @Volatile private var pipAspectHeight: Int = 9
+  @Volatile var inPipMode: Boolean = false
+    private set
+
+  private val pipActionReceiver = object : BroadcastReceiver() {
+    override fun onReceive(context: Context?, intent: Intent?) {
+      if (intent?.action != ACTION_PIP_TOGGLE) return
+      val player = PlaybackService.instance?.currentPlayer() ?: return
+      if (player.mediaMetadata.extras?.getBoolean("youtubeVideo") != true) return
+      if (player.playWhenReady && player.playbackState in intArrayOf(Player.STATE_BUFFERING, Player.STATE_READY)) {
+        player.pause()
+        pipVideoPlaying = false
+      } else {
+        if (player.playbackState == Player.STATE_IDLE) player.prepare()
+        if (player.playbackState == Player.STATE_ENDED) player.seekToDefaultPosition()
+        player.play()
+        pipVideoPlaying = true
+      }
+      DMusicWidget.updateAll(this@MainActivity, player)
+      refreshPipParams()
+    }
+  }
 
   companion object {
+    const val ACTION_PIP_TOGGLE = "vn.dmusic.app.PIP_TOGGLE_PLAY"
     @Volatile var instance: MainActivity? = null
     @Volatile var insetTopDp: Float = 0f
     @Volatile var insetBottomDp: Float = 0f
@@ -131,7 +170,193 @@ class MainActivity : TauriActivity() {
       insets
     }
     ViewCompat.requestApplyInsets(window.decorView)
+    runCatching {
+      ContextCompat.registerReceiver(
+        this,
+        pipActionReceiver,
+        IntentFilter(ACTION_PIP_TOGGLE),
+        ContextCompat.RECEIVER_NOT_EXPORTED
+      )
+    }
     handleWidgetTrackIntent(intent)
+  }
+
+  private fun supportsPip(): Boolean {
+    return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+      packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+  }
+
+  private fun buildPipParams(): PictureInPictureParams? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
+    val w = pipAspectWidth.coerceAtLeast(1)
+    val h = pipAspectHeight.coerceAtLeast(1)
+    val rawRatio = w.toFloat() / h.toFloat()
+    val rational = when {
+      !rawRatio.isFinite() || rawRatio <= 0f -> Rational(16, 9)
+      rawRatio > 2.38f -> Rational(238, 100)
+      rawRatio < 0.42f -> Rational(42, 100)
+      else -> Rational(w.coerceAtMost(2400), h.coerceAtMost(2400))
+    }
+    val player = PlaybackService.instance?.currentPlayer()
+    val isPlaying = if (player != null && player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true) {
+      player.playWhenReady && player.playbackState in intArrayOf(Player.STATE_BUFFERING, Player.STATE_READY)
+    } else {
+      pipVideoPlaying
+    }
+    val toggleIntent = PendingIntent.getBroadcast(
+      this,
+      if (isPlaying) 1 else 2,
+      Intent(ACTION_PIP_TOGGLE).setPackage(packageName),
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+    val iconRes = if (isPlaying) R.drawable.ic_widget_pause else R.drawable.ic_widget_play
+    val label = if (isPlaying) "Tạm dừng" else "Phát"
+    val action = RemoteAction(
+      Icon.createWithResource(this, iconRes),
+      label,
+      label,
+      toggleIntent
+    )
+    val builder = PictureInPictureParams.Builder()
+      .setAspectRatio(rational)
+      .setActions(listOf(action))
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      builder.setAutoEnterEnabled(pipVideoActive && isPlaying)
+      builder.setSeamlessResizeEnabled(true)
+    }
+    return builder.build()
+  }
+
+  fun refreshPipParams() {
+    if (!supportsPip()) return
+    runOnUiThread {
+      if (isFinishing || isDestroyed) return@runOnUiThread
+      val player = PlaybackService.instance?.currentPlayer()
+      if (player != null && player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true) {
+        pipVideoPlaying = player.playWhenReady && player.playbackState in intArrayOf(Player.STATE_BUFFERING, Player.STATE_READY)
+        if (player.videoSize.width > 0 && player.videoSize.height > 0) {
+          pipAspectWidth = player.videoSize.width
+          pipAspectHeight = player.videoSize.height
+        }
+      }
+      runCatching {
+        buildPipParams()?.let { setPictureInPictureParams(it) }
+      }
+    }
+  }
+
+  fun setPipState(active: Boolean, playing: Boolean, aspectWidth: Int, aspectHeight: Int) {
+    pipVideoActive = active
+    pipVideoPlaying = playing
+    if (aspectWidth > 0 && aspectHeight > 0) {
+      pipAspectWidth = aspectWidth
+      pipAspectHeight = aspectHeight
+    }
+    refreshPipParams()
+  }
+
+  fun enterPipIfEligible(): Boolean {
+    if (!supportsPip() || isFinishing || isDestroyed) return false
+    if (inPipMode) return true
+    val player = PlaybackService.instance?.currentPlayer()
+    val hasYtVideo = player != null && player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true
+    if (!hasYtVideo && !pipVideoActive) return false
+    if (player != null && player.videoSize.width > 0 && player.videoSize.height > 0) {
+      pipAspectWidth = player.videoSize.width
+      pipAspectHeight = player.videoSize.height
+    }
+    return runCatching {
+      val params = buildPipParams() ?: return@runCatching false
+      enterPictureInPictureMode(params)
+    }.getOrDefault(false)
+  }
+
+  override fun onUserLeaveHint() {
+    super.onUserLeaveHint()
+    if (pipVideoActive && pipVideoPlaying && !inPipMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+      enterPipIfEligible()
+    } else if (pipVideoActive && pipVideoPlaying && !inPipMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      // Fallback for OEM launchers where autoEnterEnabled doesn't fire on 3-button Home.
+      enterPipIfEligible()
+    }
+  }
+
+  override fun onPictureInPictureModeChanged(
+    isInPictureInPictureMode: Boolean,
+    newConfig: Configuration
+  ) {
+    super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+    inPipMode = isInPictureInPictureMode
+    val web = findWebView(window.decorView)
+    if (isInPictureInPictureMode) {
+      web?.evaluateJavascript("document.documentElement.classList.add('yt-in-pip')", null)
+      web?.visibility = View.INVISIBLE
+      val host = ensureInlineVideoHost()
+      val player = PlaybackService.instance?.currentPlayer()
+      if (host != null && player != null && player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true) {
+        val (slot, pv) = host
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+          .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+          .build()
+        inlineCornerRadiusPx = 0f
+        slot.clipToOutline = false
+        slot.translationX = 0f
+        slot.translationY = 0f
+        val lp = (slot.layoutParams as? FrameLayout.LayoutParams)
+          ?: FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        lp.width = FrameLayout.LayoutParams.MATCH_PARENT
+        lp.height = FrameLayout.LayoutParams.MATCH_PARENT
+        lp.leftMargin = 0
+        lp.topMargin = 0
+        slot.layoutParams = lp
+        pv.translationX = 0f
+        pv.translationY = 0f
+        pv.scaleX = 1f
+        pv.scaleY = 1f
+        pv.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+        val pvp = (pv.layoutParams as? FrameLayout.LayoutParams)
+          ?: FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        pvp.width = FrameLayout.LayoutParams.MATCH_PARENT
+        pvp.height = FrameLayout.LayoutParams.MATCH_PARENT
+        pv.layoutParams = pvp
+        if (pv.player !== player) pv.player = player
+        slot.visibility = View.VISIBLE
+      }
+      refreshPipParams()
+    } else {
+      web?.visibility = View.VISIBLE
+      if (videoFullscreen) {
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+      }
+      val notifyExit = Runnable {
+        if (!isFinishing && !isDestroyed && !inPipMode) {
+          findWebView(window.decorView)?.evaluateJavascript(
+            "document.documentElement.classList.remove('yt-in-pip');window.dispatchEvent(new CustomEvent('dmusic-pip-changed', { detail: { inPip: false } }))",
+            null
+          )
+        }
+      }
+      window.decorView.post(notifyExit)
+      window.decorView.postDelayed(notifyExit, 180L)
+      window.decorView.postDelayed(notifyExit, 360L)
+    }
+  }
+
+  override fun onConfigurationChanged(newConfig: Configuration) {
+    super.onConfigurationChanged(newConfig)
+    if (videoFullscreen && !inPipMode) {
+      val controller = WindowInsetsControllerCompat(window, window.decorView)
+      controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+      controller.hide(WindowInsetsCompat.Type.systemBars())
+    }
+    window.decorView.postDelayed({
+      findWebView(window.decorView)?.evaluateJavascript(
+        "window.dispatchEvent(new CustomEvent('dmusic-orientation-changed', { detail: { orientation: ${newConfig.orientation} } }))",
+        null
+      )
+    }, 60L)
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -235,6 +460,7 @@ class MainActivity : TauriActivity() {
 
   fun setVideoFullscreen(enabled: Boolean) {
     runOnUiThread {
+      if (inPipMode) return@runOnUiThread
       videoFullscreen = enabled
       applyCutoutMode()
       val controller = WindowInsetsControllerCompat(window, window.decorView)
@@ -304,6 +530,7 @@ class MainActivity : TauriActivity() {
 
   override fun onStop() {
     super.onStop()
+    if (inPipMode) return
     inlineVideoForeground = false
     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     inlineVideoSlot?.visibility = View.GONE
@@ -360,7 +587,7 @@ class MainActivity : TauriActivity() {
 
   fun setInlineVideoSurface(spec: InlineSurfaceSpec) {
     runOnUiThread {
-      if (isFinishing || isDestroyed) return@runOnUiThread
+      if (isFinishing || isDestroyed || inPipMode) return@runOnUiThread
       if (!spec.visible) {
         inlineSurfaceActive = false
         inlineActiveId = ""
@@ -512,11 +739,15 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    runCatching { unregisterReceiver(pipActionReceiver) }
     widgetIntentHandler.removeCallbacksAndMessages(null)
     inlinePlayerView?.player = null
     inlinePlayerView = null
     inlineVideoSlot = null
     inlineSurfaceActive = false
+    pipVideoActive = false
+    pipVideoPlaying = false
+    inPipMode = false
     if (instance === this) instance = null
     inlineVideoKeepScreenOn = false
     videoFullscreen = false

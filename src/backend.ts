@@ -560,6 +560,9 @@ export const backend = {
   systemInsets: () => invoke<{ top: number; bottom: number }>("system_insets"),
   setVideoFullscreen: (enabled: boolean) => invoke<void>("set_video_fullscreen", { enabled }),
   setKeepScreenOn: (enabled: boolean) => invoke<void>("set_keep_screen_on", { enabled }),
+  setPipState: (active: boolean, playing: boolean, aspectWidth = 16, aspectHeight = 9) =>
+    invoke<void>("set_pip_state", { active, playing, aspectWidth, aspectHeight }),
+  enterPip: () => invoke<boolean>("enter_pip"),
   setVideoSurface: (surface: NativeVideoSurface) => invoke<void>("set_video_surface", { surface }),
   openYouTube: (id: string, title: string, artist: string) => invoke<void>("open_youtube_player", { id, title, artist }),
   player: (action: string, payload?: object) => invoke<NativePlayerState>("native_player", {

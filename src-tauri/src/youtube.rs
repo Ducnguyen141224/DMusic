@@ -366,19 +366,48 @@ fn parse_chat_runs(val: Option<&serde_json::Value>) -> Vec<YtChatRun> {
             continue;
         }
         if let Some(emoji) = r.get("emoji") {
-            let url = best_source_url(
-                emoji
-                    .pointer("/image/thumbnails")
-                    .and_then(serde_json::Value::as_array),
-            );
-            let alt = emoji
-                .pointer("/shortcuts/0")
-                .or_else(|| emoji.get("emojiId"))
+            let url = emoji
+                .pointer("/image/thumbnails")
+                .and_then(serde_json::Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .rev()
+                        .filter_map(|s| s.get("url").and_then(serde_json::Value::as_str))
+                        .find(|u| {
+                            u.len() <= 2048
+                                && (safe_artwork(u)
+                                    || u.starts_with("https://fonts.gstatic.com/s/e/")
+                                    || u.starts_with("https://www.youtube.com/s/"))
+                        })
+                        .unwrap_or("")
+                        .to_owned()
+                })
+                .unwrap_or_default();
+            let emoji_id = emoji
+                .get("emojiId")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_owned();
+                .unwrap_or("");
+            let shortcut = emoji
+                .pointer("/shortcuts/0")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let unicode_fallback = if !emoji_id.is_empty() && !emoji_id.is_ascii() {
+                emoji_id
+            } else {
+                ""
+            };
+            let alt = if !shortcut.is_empty() {
+                shortcut
+            } else {
+                emoji_id
+            }
+            .to_owned();
             if !url.is_empty() {
                 out.push(YtChatRun::Emoji { url, alt });
+            } else if !unicode_fallback.is_empty() {
+                out.push(YtChatRun::Text {
+                    text: unicode_fallback.to_owned(),
+                });
             } else if !alt.is_empty() {
                 out.push(YtChatRun::Text { text: alt });
             }

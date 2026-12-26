@@ -252,6 +252,53 @@ pub async fn set_keep_screen_on(app: AppHandle, enabled: bool) -> Result<()> {
     }
 }
 
+#[tauri::command]
+pub async fn set_pip_state(
+    app: AppHandle,
+    active: bool,
+    playing: bool,
+    aspect_width: u32,
+    aspect_height: u32,
+) -> Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        call(
+            &app,
+            "setPipState",
+            serde_json::json!({
+                "active": active,
+                "playing": playing,
+                "aspectWidth": aspect_width,
+                "aspectHeight": aspect_height,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, active, playing, aspect_width, aspect_height);
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn enter_pip(app: AppHandle) -> Result<bool> {
+    #[cfg(target_os = "android")]
+    {
+        let value = call(&app, "enterPip", serde_json::json!({})).await?;
+        Ok(value
+            .get("entered")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(false)
+    }
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeVideoSurfacePayload {

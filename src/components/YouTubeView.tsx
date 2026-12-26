@@ -25,6 +25,7 @@ import {
   Copy,
   ExternalLink,
   Maximize2,
+  MessageSquare,
   Minimize2,
   MoreHorizontal,
   Pause,
@@ -121,8 +122,16 @@ import {
   YouTubeSubscriptionsView,
 } from "./youtube/YouTubeFeedViews";
 import { YouTubeWatchView } from "./youtube/YouTubeWatchView";
+import { YouTubeLiveChat } from "./YouTubeLiveChat";
 
 const DEFAULT_YT_AUTOPLAY = true;
+
+function isPhoneViewport(): boolean {
+  if (typeof window === "undefined") return false;
+  if (android) return true;
+  if (!window.matchMedia) return window.innerWidth <= 760;
+  return window.matchMedia("(max-width: 760px), (max-height: 520px) and (pointer: coarse)").matches;
+}
 
 function loadDemoSubs(): Subscription[] {
   try {
@@ -238,9 +247,7 @@ export const YouTubeView = memo(function YouTubeView({
   const [legacyOAuthPresent, setLegacyOAuthPresent] = useState(false);
   const channelInFlightRef = useRef<Set<string>>(new Set());
 
-  const [isMobile, setIsMobile] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth <= 760 : false,
-  );
+  const [isMobile, setIsMobile] = useState(() => isPhoneViewport());
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth >= 1200 : true,
   );
@@ -320,7 +327,10 @@ export const YouTubeView = memo(function YouTubeView({
     borderBottomRightRadius: string;
   } | null>(null);
   const [miniCorner, setMiniCorner] = useState<"br" | "bl" | "tr" | "tl">("br");
-  const [miniDragPos, setMiniDragPos] = useState<{ x: number; y: number } | null>(null);
+  const miniPortalHostRef = useRef<HTMLDivElement>(null);
+  const miniSurfaceTickRef = useRef<() => void>(() => {});
+  const miniSurfaceAnimRef = useRef<(ms?: number) => void>(() => {});
+  const miniSnapTimerRef = useRef<number | null>(null);
   const playerSlotRef = useRef<HTMLDivElement>(null);
   const chromeRef = useRef<HTMLDivElement>(null);
   const localPlayerCtrlRef = useRef<YouTubePlaybackControls | null>(null);
@@ -334,6 +344,9 @@ export const YouTubeView = memo(function YouTubeView({
     originTop: number;
     width: number;
     height: number;
+    dx: number;
+    dy: number;
+    rafId: number;
   }>({
     active: false,
     dragging: false,
@@ -343,6 +356,9 @@ export const YouTubeView = memo(function YouTubeView({
     originTop: 0,
     width: 0,
     height: 0,
+    dx: 0,
+    dy: 0,
+    rafId: 0,
   });
   const miniSuppressExpandRef = useRef(0);
 
@@ -416,14 +432,50 @@ export const YouTubeView = memo(function YouTubeView({
     }
   }, []);
 
-  // Viewport responsive listener
+  // Viewport responsive listener (keeps Android phones in mobile layout even in landscape)
   useEffect(() => {
     if (typeof window === "undefined" || !window.matchMedia) return;
-    const mql = window.matchMedia("(max-width: 760px)");
-    const sync = () => setIsMobile(mql.matches);
+    const mql = window.matchMedia("(max-width: 760px), (max-height: 520px) and (pointer: coarse)");
+    const sync = () => setIsMobile(isPhoneViewport());
     sync();
     mql.addEventListener?.("change", sync);
-    return () => mql.removeEventListener?.("change", sync);
+    window.addEventListener("orientationchange", sync);
+    return () => {
+      mql.removeEventListener?.("change", sync);
+      window.removeEventListener("orientationchange", sync);
+    };
+  }, []);
+
+  // Cancel any in-progress mini-player drag cleanly on blur/visibility change
+  useEffect(() => {
+    const cancelMiniDrag = () => {
+      const st = miniDragRef.current;
+      if (st.rafId) {
+        cancelAnimationFrame(st.rafId);
+        st.rafId = 0;
+      }
+      st.active = false;
+      st.dragging = false;
+      st.dx = 0;
+      st.dy = 0;
+      if (miniSnapTimerRef.current) {
+        window.clearTimeout(miniSnapTimerRef.current);
+        miniSnapTimerRef.current = null;
+      }
+      const host = miniPortalHostRef.current;
+      if (host) {
+        host.classList.remove("is-dragging", "is-snapping");
+        host.style.transform = "";
+      }
+      miniSurfaceTickRef.current();
+    };
+    window.addEventListener("blur", cancelMiniDrag);
+    document.addEventListener("visibilitychange", cancelMiniDrag);
+    return () => {
+      cancelMiniDrag();
+      window.removeEventListener("blur", cancelMiniDrag);
+      document.removeEventListener("visibilitychange", cancelMiniDrag);
+    };
   }, []);
 
   // Sync search input text whenever active tab switches to/from a search route
@@ -1415,7 +1467,10 @@ export const YouTubeView = memo(function YouTubeView({
     setMinimized(false);
     setPlayerFullscreen(false);
     setSlotRect(null);
-    setMiniDragPos(null);
+    if (miniPortalHostRef.current) {
+      miniPortalHostRef.current.classList.remove("is-dragging", "is-snapping");
+      miniPortalHostRef.current.style.transform = "";
+    }
     setWatchDetail(null);
     watchHistoryRef.current = [];
     setHasPrevVideo(false);
@@ -1424,6 +1479,7 @@ export const YouTubeView = memo(function YouTubeView({
     document.documentElement.classList.remove("yt-is-fullscreen", "yt-native-hole");
     if (android) {
       void backend.setVideoFullscreen(false).catch(() => {});
+      void backend.setPipState(false, false, 16, 9).catch(() => {});
     }
   }
 
@@ -1449,7 +1505,10 @@ export const YouTubeView = memo(function YouTubeView({
       setMinimized(false);
       setPlayerFullscreen(false);
       setSlotRect(null);
-      setMiniDragPos(null);
+      if (miniPortalHostRef.current) {
+        miniPortalHostRef.current.classList.remove("is-dragging", "is-snapping");
+        miniPortalHostRef.current.style.transform = "";
+      }
       setWatchDetail(null);
       watchHistoryRef.current = [];
       setHasPrevVideo(false);
@@ -1457,6 +1516,7 @@ export const YouTubeView = memo(function YouTubeView({
       document.documentElement.classList.remove("yt-is-fullscreen", "yt-native-hole");
       if (android) {
         void backend.setVideoFullscreen(false).catch(() => {});
+        void backend.setPipState(false, false, 16, 9).catch(() => {});
       }
     } else {
       const nextActive = next.tabs.find((t) => t.id === next.activeTabId);
@@ -1666,14 +1726,25 @@ export const YouTubeView = memo(function YouTubeView({
         : null;
     if (mo && rootEl) mo.observe(rootEl, { childList: true });
     const mainEl = document.getElementById("main-content");
+    const onOrient = () => {
+      window.requestAnimationFrame(schedule);
+      window.setTimeout(schedule, 120);
+      window.setTimeout(schedule, 280);
+    };
     mainEl?.addEventListener("scroll", schedule, { passive: true });
     window.addEventListener("resize", schedule, { passive: true });
+    window.addEventListener("orientationchange", onOrient);
+    window.addEventListener("dmusic-orientation-changed", onOrient);
+    window.addEventListener("dmusic-pip-changed", onOrient);
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
       ro?.disconnect();
       mo?.disconnect();
       mainEl?.removeEventListener("scroll", schedule);
       window.removeEventListener("resize", schedule);
+      window.removeEventListener("orientationchange", onOrient);
+      window.removeEventListener("dmusic-orientation-changed", onOrient);
+      window.removeEventListener("dmusic-pip-changed", onOrient);
     };
   }, [watching?.id, watchingOnActiveTab, minimized, activeTab, playerFullscreen, theaterMode, isMobile, mobileTabsOpen, tvLoginCode]);
 
@@ -2153,6 +2224,8 @@ export const YouTubeView = memo(function YouTubeView({
             }
           }}
           tvConnected={Boolean(tvStatus?.connected)}
+          onSignIn={() => void startTvLogin()}
+          suppressLiveChat={playerFullscreen}
           onNotify={onNotify}
           upNext={watchUpNext}
           deArrowEnabled={deArrowEnabled}
@@ -2427,14 +2500,7 @@ export const YouTubeView = memo(function YouTubeView({
   const portalStyle: React.CSSProperties = playerFullscreen
     ? {}
     : minimized
-      ? miniDragPos
-        ? {
-            left: `${miniDragPos.x}px`,
-            top: `${miniDragPos.y}px`,
-            right: "auto",
-            bottom: "auto",
-          }
-        : {}
+      ? {}
       : slotRect
         ? {
             left: `${slotRect.left}px`,
@@ -2679,8 +2745,9 @@ export const YouTubeView = memo(function YouTubeView({
         typeof document !== "undefined" &&
         createPortal(
           <div
-            className={`yt-player-portal-host is-st-watch ${minimized ? "is-minimized" : "is-full"} ${miniDragPos ? "is-dragging" : ""} ${playerFullscreen ? "is-fs" : ""}`}
-            data-corner={minimized && !miniDragPos ? miniCorner : undefined}
+            ref={miniPortalHostRef}
+            className={`yt-player-portal-host is-st-watch ${minimized ? "is-minimized" : "is-full"} ${playerFullscreen ? "is-fs" : ""}`}
+            data-corner={minimized ? miniCorner : undefined}
             style={portalStyle}
             onClick={
               minimized
@@ -2706,6 +2773,12 @@ export const YouTubeView = memo(function YouTubeView({
                     ) {
                       return;
                     }
+                    if (miniSnapTimerRef.current) {
+                      window.clearTimeout(miniSnapTimerRef.current);
+                      miniSnapTimerRef.current = null;
+                    }
+                    e.currentTarget.classList.remove("is-snapping");
+                    e.currentTarget.style.transform = "";
                     const rect = e.currentTarget.getBoundingClientRect();
                     miniDragRef.current = {
                       active: true,
@@ -2716,6 +2789,9 @@ export const YouTubeView = memo(function YouTubeView({
                       originTop: rect.top,
                       width: rect.width,
                       height: rect.height,
+                      dx: 0,
+                      dy: 0,
+                      rafId: miniDragRef.current.rafId,
                     };
                   }
                 : undefined
@@ -2725,10 +2801,11 @@ export const YouTubeView = memo(function YouTubeView({
                 ? (e) => {
                     const st = miniDragRef.current;
                     if (!st.active) return;
-                    const dx = e.clientX - st.startX;
-                    const dy = e.clientY - st.startY;
-                    if (!st.dragging && Math.hypot(dx, dy) > 8) {
+                    const rawDx = e.clientX - st.startX;
+                    const rawDy = e.clientY - st.startY;
+                    if (!st.dragging && Math.hypot(rawDx, rawDy) > 6) {
                       st.dragging = true;
+                      e.currentTarget.classList.add("is-dragging");
                       try {
                         e.currentTarget.setPointerCapture(e.pointerId);
                       } catch {
@@ -2739,14 +2816,23 @@ export const YouTubeView = memo(function YouTubeView({
                     const rootStyle = getComputedStyle(document.documentElement);
                     const safeTop = parseFloat(rootStyle.getPropertyValue("--app-safe-top") || "0") || 0;
                     const safeBottom = parseFloat(rootStyle.getPropertyValue("--app-safe-bottom") || "0") || 0;
-                    const isNarrow = window.innerWidth <= 760;
+                    const isNarrow = isPhoneViewport();
                     const minX = isNarrow ? 10 : 12;
                     const maxX = Math.max(minX, window.innerWidth - st.width - (isNarrow ? 10 : 12));
                     const minY = isNarrow ? safeTop + 58 : 12;
                     const maxY = Math.max(minY, window.innerHeight - st.height - (isNarrow ? safeBottom + 144 : 98));
-                    const nextX = Math.max(minX, Math.min(maxX, st.originLeft + dx));
-                    const nextY = Math.max(minY, Math.min(maxY, st.originTop + dy));
-                    setMiniDragPos({ x: nextX, y: nextY });
+                    const targetX = Math.max(minX, Math.min(maxX, st.originLeft + rawDx));
+                    const targetY = Math.max(minY, Math.min(maxY, st.originTop + rawDy));
+                    st.dx = targetX - st.originLeft;
+                    st.dy = targetY - st.originTop;
+                    const host = e.currentTarget;
+                    host.style.transform = `translate3d(${st.dx.toFixed(1)}px, ${st.dy.toFixed(1)}px, 0)`;
+                    if (!st.rafId) {
+                      st.rafId = requestAnimationFrame(() => {
+                        st.rafId = 0;
+                        miniSurfaceTickRef.current();
+                      });
+                    }
                   }
                 : undefined
             }
@@ -2756,29 +2842,61 @@ export const YouTubeView = memo(function YouTubeView({
                     const st = miniDragRef.current;
                     if (!st.active) return;
                     st.active = false;
+                    if (st.rafId) {
+                      cancelAnimationFrame(st.rafId);
+                      st.rafId = 0;
+                    }
                     if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
                       e.currentTarget.releasePointerCapture(e.pointerId);
                     }
-                    if (st.dragging) {
-                      st.dragging = false;
-                      miniSuppressExpandRef.current = Date.now();
-                      const r = e.currentTarget.getBoundingClientRect();
-                      const cx = r.left + r.width / 2;
-                      const cy = r.top + r.height / 2;
-                      const horiz = cx < window.innerWidth / 2 ? "l" : "r";
-                      const vert = cy < window.innerHeight / 2 ? "t" : "b";
-                      setMiniCorner(`${vert}${horiz}` as "br" | "bl" | "tr" | "tl");
-                      setMiniDragPos(null);
+                    const host = e.currentTarget;
+                    if (!st.dragging) {
+                      host.classList.remove("is-dragging");
+                      return;
                     }
+                    st.dragging = false;
+                    miniSuppressExpandRef.current = Date.now();
+                    const r = host.getBoundingClientRect();
+                    const cx = r.left + r.width / 2;
+                    const cy = r.top + r.height / 2;
+                    const horiz = cx < window.innerWidth / 2 ? "l" : "r";
+                    const vert = cy < window.innerHeight / 2 ? "t" : "b";
+                    const nextCorner = `${vert}${horiz}` as "br" | "bl" | "tr" | "tl";
+                    const rootStyle = getComputedStyle(document.documentElement);
+                    const safeTop = parseFloat(rootStyle.getPropertyValue("--app-safe-top") || "0") || 0;
+                    const safeBottom = parseFloat(rootStyle.getPropertyValue("--app-safe-bottom") || "0") || 0;
+                    const isNarrow = isPhoneViewport();
+                    const destLeft = horiz === "l" ? (isNarrow ? 10 : 18) : window.innerWidth - st.width - (isNarrow ? 10 : 18);
+                    const destTop = vert === "t" ? (isNarrow ? safeTop + 58 : 76) : window.innerHeight - st.height - (isNarrow ? safeBottom + 144 : 98);
+                    const snapDx = destLeft - st.originLeft;
+                    const snapDy = destTop - st.originTop;
+                    host.classList.remove("is-dragging");
+                    host.classList.add("is-snapping");
+                    host.style.transform = `translate3d(${snapDx.toFixed(1)}px, ${snapDy.toFixed(1)}px, 0)`;
+                    miniSurfaceAnimRef.current(260);
+                    miniSnapTimerRef.current = window.setTimeout(() => {
+                      miniSnapTimerRef.current = null;
+                      host.classList.remove("is-snapping");
+                      host.style.transform = "";
+                      setMiniCorner(nextCorner);
+                      miniSurfaceAnimRef.current(80);
+                    }, 230);
                   }
                 : undefined
             }
             onPointerCancel={
               minimized
-                ? () => {
-                    miniDragRef.current.active = false;
-                    miniDragRef.current.dragging = false;
-                    setMiniDragPos(null);
+                ? (e) => {
+                    const st = miniDragRef.current;
+                    if (st.rafId) {
+                      cancelAnimationFrame(st.rafId);
+                      st.rafId = 0;
+                    }
+                    st.active = false;
+                    st.dragging = false;
+                    e.currentTarget.classList.remove("is-dragging", "is-snapping");
+                    e.currentTarget.style.transform = "";
+                    miniSurfaceTickRef.current();
                   }
                 : undefined
             }
@@ -2788,6 +2906,12 @@ export const YouTubeView = memo(function YouTubeView({
               video={watching}
               title={watchDetail?.title || watching.title}
               channelName={watchChannelName}
+              channelId={watchChannelId}
+              viewerCount={watchDetail?.viewCount ?? watching.viewCount}
+              tvConnected={Boolean(tvStatus?.connected)}
+              onSignIn={() => void startTvLogin()}
+              miniSurfaceTickRef={miniSurfaceTickRef}
+              miniSurfaceAnimRef={miniSurfaceAnimRef}
               accent={accent}
               chapters={watchDetail?.chapters ?? []}
               upNext={watchUpNext}
@@ -2795,7 +2919,7 @@ export const YouTubeView = memo(function YouTubeView({
               isSubscribed={subIds.has(watchChannelId)}
               hasPreviousVideo={hasPrevVideo}
               minimized={minimized}
-              miniLayoutKey={miniDragPos ? `${miniDragPos.x.toFixed(1)},${miniDragPos.y.toFixed(1)}` : miniCorner}
+              miniLayoutKey={miniCorner}
               visible={activeTab && watchingOnActiveTab && !minimized}
               pauseSignal={pauseSignal}
               controlRef={playerCtrlRef}
@@ -2952,6 +3076,12 @@ function ShakaVideoPlayer({
   video,
   title,
   channelName,
+  channelId,
+  viewerCount = null,
+  tvConnected = false,
+  onSignIn,
+  miniSurfaceTickRef,
+  miniSurfaceAnimRef,
   accent,
   chapters,
   upNext,
@@ -2986,6 +3116,12 @@ function ShakaVideoPlayer({
   video: YtVideo;
   title: string;
   channelName: string;
+  channelId?: string;
+  viewerCount?: number | null;
+  tvConnected?: boolean;
+  onSignIn?: () => void;
+  miniSurfaceTickRef?: React.MutableRefObject<() => void>;
+  miniSurfaceAnimRef?: React.MutableRefObject<(ms?: number) => void>;
   accent: string;
   chapters: { name: string; position: number }[];
   upNext: YtVideo[];
@@ -3079,9 +3215,9 @@ function ShakaVideoPlayer({
   const [stableVolume, setStableVolume] = useState(() =>
     readBoolPref("dmusic-yt-stable-volume", false),
   );
-  const [isCompactViewport, setIsCompactViewport] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth <= 760 : false,
-  );
+  const [isCompactViewport, setIsCompactViewport] = useState(() => isPhoneViewport());
+  const [fsChatOpen, setFsChatOpen] = useState(true);
+  const [videoPixelSize, setVideoPixelSize] = useState({ w: 16, h: 9 });
   const minimizedRef = useRef(minimized);
   minimizedRef.current = minimized;
   const swipeRef = useRef<{
@@ -3386,6 +3522,15 @@ function ShakaVideoPlayer({
     return false;
   }, 80);
 
+  // When entering fullscreen on a livestream, open docked right Live Chat like real YouTube mobile
+  useEffect(() => {
+    if (isFullscreen && isLive) {
+      setFsChatOpen(true);
+    } else if (!isFullscreen) {
+      setFsChatOpen(false);
+    }
+  }, [isFullscreen, isLive]);
+
   // Restore saved zoom-to-fill preference when entering fullscreen
   useEffect(() => {
     if (isFullscreen) {
@@ -3430,10 +3575,18 @@ function ShakaVideoPlayer({
   // Auto-enter fullscreen on coarse-pointer rotation to landscape (with manual-exit cooldown)
   useEffect(() => {
     if (typeof window === "undefined" || !window.matchMedia) return;
-    const isCoarse = window.matchMedia("(pointer: coarse)").matches;
+    const isCoarse = android || window.matchMedia("(pointer: coarse)").matches;
     if (!isCoarse) return;
     const mql = window.matchMedia("(orientation: landscape)");
     const onChange = (ev: MediaQueryListEvent) => {
+      if (
+        minimizedRef.current ||
+        document.documentElement.classList.contains("yt-in-pip") ||
+        window.innerWidth < 320 ||
+        window.innerHeight < 240
+      ) {
+        return;
+      }
       if (Date.now() - manualExitTsRef.current < 1600) return;
       if (ev.matches && !isFullscreen) {
         applyFullscreen(true, false);
@@ -3447,12 +3600,32 @@ function ShakaVideoPlayer({
 
   useEffect(() => {
     if (typeof window === "undefined" || !window.matchMedia) return;
-    const mql = window.matchMedia("(max-width: 760px)");
-    const sync = () => setIsCompactViewport(mql.matches);
+    const mql = window.matchMedia("(max-width: 760px), (max-height: 520px) and (pointer: coarse)");
+    const sync = () => setIsCompactViewport(isPhoneViewport());
     sync();
     mql.addEventListener?.("change", sync);
-    return () => mql.removeEventListener?.("change", sync);
+    window.addEventListener("orientationchange", sync);
+    return () => {
+      mql.removeEventListener?.("change", sync);
+      window.removeEventListener("orientationchange", sync);
+    };
   }, []);
+
+  // Keep Android system PiP params synced with current video playback & aspect ratio
+  useEffect(() => {
+    if (!nativeMedia) return;
+    const pipActive = !error && Boolean(video.id);
+    void backend
+      .setPipState(pipActive, playing, videoPixelSize.w || 16, videoPixelSize.h || 9)
+      .catch(() => {});
+  }, [nativeMedia, error, video.id, playing, videoPixelSize.w, videoPixelSize.h]);
+
+  useEffect(() => {
+    if (!nativeMedia) return;
+    return () => {
+      void backend.setPipState(false, false, 16, 9).catch(() => {});
+    };
+  }, [nativeMedia]);
 
   // Keep screen awake on Android while watching inline video or livestream
   useEffect(() => {
@@ -3516,10 +3689,19 @@ function ShakaVideoPlayer({
     sw.dragY = 0;
     sw.velY = 0;
     const el = stageRef.current;
+    const hostEl = el?.parentElement;
     if (el) {
       el.classList.remove("is-swiping");
-      el.style.transform = "";
+      if (animate) {
+        el.classList.add("is-swipe-returning");
+        el.style.transform = "";
+        window.setTimeout(() => el.classList.remove("is-swipe-returning"), 260);
+      } else {
+        el.classList.remove("is-swipe-returning");
+        el.style.transform = "";
+      }
     }
+    hostEl?.classList.remove("is-swiping-host");
     if (animate) scheduleSurfaceSyncRef.current(280);
     else syncSurfaceNowRef.current();
   }, []);
@@ -4093,6 +4275,11 @@ function ShakaVideoPlayer({
           if ((s.videoWidth ?? 0) > 0 && (s.videoHeight ?? 0) > 0) {
             const aspect = s.videoWidth! / s.videoHeight!;
             if (Number.isFinite(aspect) && aspect > 0.2) setVideoAspect(aspect);
+            setVideoPixelSize((prev) =>
+              prev.w === s.videoWidth! && prev.h === s.videoHeight!
+                ? prev
+                : { w: s.videoWidth!, h: s.videoHeight! },
+            );
             setHasVideoFrame(true);
           } else if (s.playing && !isBufferingNow && pos > 0.25) {
             setHasVideoFrame(true);
@@ -4273,10 +4460,11 @@ function ShakaVideoPlayer({
   }, [nativeMedia, video.id, isFullscreen, minimized, isPinching, zoomScale, fillScale]);
 
   syncSurfaceNowRef.current = syncNativeSurfaceNow;
+  if (miniSurfaceTickRef) miniSurfaceTickRef.current = syncNativeSurfaceNow;
 
   useLayoutEffect(() => {
     syncNativeSurfaceNow();
-  }, [syncNativeSurfaceNow, miniLayoutKey, hasVideoFrame, loading, error]);
+  }, [syncNativeSurfaceNow, miniLayoutKey, hasVideoFrame, loading, error, fsChatOpen]);
 
   useEffect(() => {
     if (!nativeMedia) return;
@@ -4297,6 +4485,7 @@ function ShakaVideoPlayer({
       rafId = requestAnimationFrame(tick);
     };
     scheduleSurfaceSyncRef.current = scheduleAnimationSync;
+    if (miniSurfaceAnimRef) miniSurfaceAnimRef.current = scheduleAnimationSync;
 
     const onScrollOrResize = () => syncNativeSurfaceNow();
     const ro = new ResizeObserver(onScrollOrResize);
@@ -4328,6 +4517,8 @@ function ShakaVideoPlayer({
     mainEl?.addEventListener("scroll", onScrollOrResize, { passive: true });
     window.addEventListener("resize", onScrollOrResize);
     window.addEventListener("orientationchange", onOrient);
+    window.addEventListener("dmusic-orientation-changed", onOrient);
+    window.addEventListener("dmusic-pip-changed", onOrient);
     hostEl?.addEventListener("transitionend", onScrollOrResize);
     stageEl?.addEventListener("transitionend", onScrollOrResize);
     scheduleAnimationSync(360);
@@ -4339,10 +4530,12 @@ function ShakaVideoPlayer({
       mainEl?.removeEventListener("scroll", onScrollOrResize);
       window.removeEventListener("resize", onScrollOrResize);
       window.removeEventListener("orientationchange", onOrient);
+      window.removeEventListener("dmusic-orientation-changed", onOrient);
+      window.removeEventListener("dmusic-pip-changed", onOrient);
       hostEl?.removeEventListener("transitionend", onScrollOrResize);
       stageEl?.removeEventListener("transitionend", onScrollOrResize);
     };
-  }, [nativeMedia, minimized, isFullscreen, syncNativeSurfaceNow]);
+  }, [nativeMedia, minimized, isFullscreen, fsChatOpen, syncNativeSurfaceNow]);
 
   useEffect(() => {
     if (!nativeMedia) return;
@@ -4989,9 +5182,9 @@ function ShakaVideoPlayer({
   const applySwipeTransform = useCallback((rawDy: number) => {
     const el = stageRef.current;
     if (!el) return;
-    const clamped = rawDy <= 180 ? Math.max(0, rawDy) : 180 + (rawDy - 180) * 0.35;
-    const capped = Math.min(280, clamped);
-    const scale = Math.max(0.84, 1 - capped / 920);
+    const clamped = rawDy <= 110 ? Math.max(0, rawDy) : 110 + (rawDy - 110) * 0.22;
+    const capped = Math.min(148, clamped);
+    const scale = Math.max(0.88, 1 - capped / 1150);
     swipeRef.current.dragY = capped;
     el.style.transform = `translate3d(0, ${capped.toFixed(2)}px, 0) scale(${scale.toFixed(4)})`;
     if (swipeRef.current.rafId) return;
@@ -5004,11 +5197,12 @@ function ShakaVideoPlayer({
   const canSwipeDownRef = useRef(true);
   canSwipeDownRef.current = !minimized && !menuOpen && !moreOpen && scrubTime === null && zoomScale <= 1.04;
 
-  // Non-passive native touchmove listener prevents WebView scroll/pull-to-refresh
-  // jitter while actively dragging the video down or pinching to zoom.
+  // Non-passive native touch listeners prevent WebView scroll/pull-to-refresh
+  // jitter and guarantee swipe transform resets even if Android cancels touch.
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
+    const hostEl = el.parentElement;
     const onNativeTouchMove = (ev: TouchEvent) => {
       if (pinchRef.current.active && ev.touches.length === 2) {
         ev.preventDefault();
@@ -5019,12 +5213,14 @@ function ShakaVideoPlayer({
       const dx = touch.clientX - swipeRef.current.startX;
       const dy = touch.clientY - swipeRef.current.startY;
       if (!swipeRef.current.dragging) {
-        if (dy > 10 && Math.abs(dy) > Math.abs(dx) * 1.25) {
+        if (dy > 8 && Math.abs(dy) > Math.abs(dx) * 1.2) {
           swipeRef.current.dragging = true;
           swipeRef.current.lastY = touch.clientY;
           swipeRef.current.lastTs = performance.now();
           swipeRef.current.velY = 0;
+          el.classList.remove("is-swipe-returning");
           el.classList.add("is-swiping");
+          hostEl?.classList.add("is-swiping-host");
           if (tapTimerRef.current) {
             window.clearTimeout(tapTimerRef.current);
             tapTimerRef.current = null;
@@ -5047,13 +5243,18 @@ function ShakaVideoPlayer({
         applySwipeTransform(dy);
       }
     };
+    const onNativeTouchCancel = () => resetSwipeVisual(true);
     const onVisibility = () => {
       if (document.hidden) resetSwipeVisual(false);
     };
     el.addEventListener("touchmove", onNativeTouchMove, { passive: false });
+    el.addEventListener("touchcancel", onNativeTouchCancel, { passive: true });
+    window.addEventListener("blur", onVisibility);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       el.removeEventListener("touchmove", onNativeTouchMove);
+      el.removeEventListener("touchcancel", onNativeTouchCancel);
+      window.removeEventListener("blur", onVisibility);
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [applySwipeTransform, resetSwipeVisual]);
@@ -5556,10 +5757,12 @@ function ShakaVideoPlayer({
   ) : null;
 
   return (
-    <div className={`yt-player-wrap ${minimized ? "is-minimized" : ""}`}>
+    <div
+      className={`yt-player-wrap ${minimized ? "is-minimized" : ""} ${isFullscreen && isLive && fsChatOpen ? "has-fs-chat" : ""}`}
+    >
       <div
         ref={stageRef}
-        className={`yt-player-stage ${isFullscreen ? "is-fullscreen" : ""} ${minimized ? "is-minimized" : ""} ${controlsVisible || menuOpen || moreOpen || error ? "controls-shown" : ""}`}
+        className={`yt-player-stage ${isFullscreen ? "is-fullscreen" : ""} ${isFullscreen && isLive && fsChatOpen ? "has-fs-chat" : ""} ${minimized ? "is-minimized" : ""} ${controlsVisible || menuOpen || moreOpen || error ? "controls-shown" : ""}`}
         style={isFullscreen ? undefined : { borderColor: `${accent}26` }}
         onClick={handleSurfaceClick}
         onMouseDown={handleSurfaceMouseDown}
@@ -6164,6 +6367,37 @@ function ShakaVideoPlayer({
                   <Subtitles size={21} />
                 </button>
 
+                {isFullscreen && isLive && (
+                  <button
+                    type="button"
+                    className={`yt-ov-icon-btn yt-ctrl-interactive ${fsChatOpen ? "is-active" : ""}`}
+                    aria-label={fsChatOpen ? "Ẩn trò chuyện trực tiếp" : "Hiện trò chuyện trực tiếp"}
+                    onClick={() => setFsChatOpen((v) => !v)}
+                  >
+                    <MessageSquare size={20} />
+                  </button>
+                )}
+
+                {nativeMedia && (
+                  <button
+                    type="button"
+                    className="yt-ov-icon-btn yt-ctrl-interactive"
+                    aria-label="Thu nhỏ ra ngoài ứng dụng"
+                    title="Hình trong hình"
+                    onClick={() => {
+                      void backend.enterPip().then((entered) => {
+                        if (!entered) {
+                          onNotifyRef.current("Thiết bị này chưa hỗ trợ cửa sổ nổi PiP.");
+                        }
+                      }).catch(() => {
+                        onNotifyRef.current("Không thể mở cửa sổ nổi lúc này.");
+                      });
+                    }}
+                  >
+                    <PictureInPicture2 size={20} />
+                  </button>
+                )}
+
                 <button
                   type="button"
                   className="yt-ov-icon-btn yt-ctrl-interactive"
@@ -6663,6 +6897,28 @@ function ShakaVideoPlayer({
           </div>
         )}
       </div>
+      {isFullscreen && isLive && fsChatOpen && !minimized && (
+        <div
+          className="yt-fs-chat-dock"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <YouTubeLiveChat
+            key={video.id}
+            videoId={video.id}
+            channelId={channelId}
+            isLive={isLive}
+            viewerCount={viewerCount}
+            canSend={tvConnected}
+            variant="fs-side"
+            onClose={() => setFsChatOpen(false)}
+            onSignIn={() => {
+              applyFullscreen(false, true);
+              onSignIn?.();
+            }}
+            onNotify={onNotify}
+          />
+        </div>
+      )}
       {useSettingsBottomSheet && menuOpen && !minimized && !error &&
         typeof document !== "undefined" &&
         createPortal(

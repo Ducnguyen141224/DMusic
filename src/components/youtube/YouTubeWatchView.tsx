@@ -54,6 +54,8 @@ export function YouTubeWatchView({
   onChangeCommentsSort,
   onLoadMoreComments,
   tvConnected,
+  onSignIn,
+  suppressLiveChat = false,
   onNotify,
   upNext,
   deArrowEnabled,
@@ -96,6 +98,8 @@ export function YouTubeWatchView({
   onChangeCommentsSort: (sort: "top" | "newest") => void;
   onLoadMoreComments: () => void;
   tvConnected: boolean;
+  onSignIn?: () => void;
+  suppressLiveChat?: boolean;
   onNotify: (msg: string) => void;
   upNext: YtVideo[];
   deArrowEnabled: boolean;
@@ -110,6 +114,19 @@ export function YouTubeWatchView({
       <div className="yt-st-watch-main">
         <div className="yt-player-wrap">
           <div ref={playerSlotRef} className="yt-player-slot" />
+          {liveStreamNow && isMobile && !suppressLiveChat && (
+            <YouTubeLiveChat
+              key={watching.id}
+              videoId={watching.id}
+              channelId={channelId}
+              isLive={liveStreamNow}
+              viewerCount={watchDetail?.viewCount ?? watching.viewCount}
+              canSend={tvConnected}
+              variant="mobile-portrait"
+              onSignIn={onSignIn}
+              onNotify={onNotify}
+            />
+          )}
           {isMobile && chapters.length > 0 && (
             <div className="yt-chapters-strip" aria-label="Chương">
               {chapters.map((ch, idx) => (
@@ -229,17 +246,6 @@ export function YouTubeWatchView({
               )}
             </div>
           </div>
-
-          {liveStreamNow && isMobile && (
-            <YouTubeLiveChat
-              key={watching.id}
-              videoId={watching.id}
-              channelId={channelId}
-              isLive={liveStreamNow}
-              canSend={tvConnected}
-              onNotify={onNotify}
-            />
-          )}
 
           {(watchDetail?.viewCount ||
             watchDetail?.publishedText ||
@@ -369,13 +375,15 @@ export function YouTubeWatchView({
       </div>
 
       <aside className="yt-st-watch-side" aria-label="Tiếp theo">
-        {liveStreamNow && !isMobile && (
+        {liveStreamNow && !isMobile && !suppressLiveChat && (
           <YouTubeLiveChat
             key={watching.id}
             videoId={watching.id}
             channelId={channelId}
             isLive={liveStreamNow}
+            viewerCount={watchDetail?.viewCount ?? watching.viewCount}
             canSend={tvConnected}
+            onSignIn={onSignIn}
             onNotify={onNotify}
           />
         )}

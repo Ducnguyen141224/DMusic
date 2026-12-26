@@ -2,12 +2,17 @@ import {
   ChevronDown,
   ChevronUp,
   Crown,
+  MessageSquare,
   Send,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
+  Users,
+  X,
 } from "lucide-react";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { backend, backendMessage, native, type YtLiveChatMessage } from "../backend";
+import { formatCompactCount } from "./youtube/helpers";
 
 const DEMO_CHAT_MESSAGES: YtLiveChatMessage[] = [
   {
@@ -85,6 +90,10 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
   canSend = false,
   onNotify,
   defaultOpen = true,
+  viewerCount = null,
+  variant = "card",
+  onClose,
+  onSignIn,
 }: {
   videoId: string;
   channelId?: string;
@@ -92,9 +101,14 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
   canSend?: boolean;
   onNotify?: (msg: string) => void;
   defaultOpen?: boolean;
+  viewerCount?: number | null;
+  variant?: "card" | "mobile-portrait" | "fs-side";
+  onClose?: () => void;
+  onSignIn?: () => void;
 }) {
   const [open, setOpen] = useState(defaultOpen);
-  const [mode, setMode] = useState<"top" | "live">("top");
+  const [mode, setMode] = useState<"top" | "live">("live");
+  const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [messages, setMessages] = useState<YtLiveChatMessage[]>(() =>
     native ? [] : DEMO_CHAT_MESSAGES,
   );
@@ -202,7 +216,7 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
         if (res.topContinuation) modeContsRef.current.top = res.topContinuation;
         if (res.liveContinuation) modeContsRef.current.live = res.liveContinuation;
         contRef.current = res.continuation ?? null;
-        pollMsRef.current = Math.max(1500, Math.min(6000, res.pollMs || 2800));
+        pollMsRef.current = Math.max(1200, Math.min(5000, res.pollMs || 2000));
         appendBatch(res.messages);
         if (contRef.current && !res.isReplay) {
           timer = setTimeout(() => void poll(false), pollMsRef.current);
@@ -228,20 +242,61 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
     };
   }, [videoId, isLive, open, mode, scrollToBottom]);
 
+  const isSheetStyle = variant === "mobile-portrait" || variant === "fs-side";
+  const viewerLabel = viewerCount && viewerCount > 0 ? formatCompactCount(viewerCount) : "";
+  const modeLabel = mode === "top" ? "Tin nhắn hàng đầu" : "Tất cả tin nhắn";
+  const avatarTone = (name: string) => {
+    const tones = ["#e53935", "#8e24aa", "#3949ab", "#00897b", "#f4511e", "#d81b60", "#039be5", "#43a047"];
+    let h = 0;
+    for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) | 0;
+    return tones[Math.abs(h) % tones.length];
+  };
+
   if (!available) return null;
+
+  if (variant === "mobile-portrait" && !open) {
+    return (
+      <button
+        type="button"
+        className="yt-chat-collapsed-bar"
+        aria-label="Mở trò chuyện trực tiếp"
+        onClick={() => setOpen(true)}
+      >
+        <span className="yt-chat-collapsed-left">
+          <MessageSquare size={15} />
+          <strong>Trò chuyện trực tiếp</strong>
+          {viewerLabel && <span className="yt-chat-collapsed-count tabular-nums">{viewerLabel}</span>}
+        </span>
+        <span className="yt-chat-collapsed-cta">Xem</span>
+      </button>
+    );
+  }
 
   return (
     <section
-      className={`yt-live-chat ${open ? "is-open" : "is-collapsed"}`}
+      className={`yt-live-chat ${isSheetStyle ? `is-${variant}` : ""} ${open ? "is-open" : "is-collapsed"}`}
       aria-label="Trò chuyện trực tiếp"
     >
+      {variant === "mobile-portrait" && <span className="yt-chat-grabber" aria-hidden="true" />}
       <div className="yt-chat-head">
         <div className="yt-chat-title">
-          <strong>Trò chuyện trực tiếp</strong>
+          <strong>{isSheetStyle ? "Trò chuyện trực tiếp" : "Trò chuyện trực tiếp"}</strong>
+          {isSheetStyle && (
+            <span className="yt-chat-subtitle">
+              <span>{modeLabel}</span>
+              {viewerLabel && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <Users size={11} aria-hidden="true" />
+                  <span className="tabular-nums">{viewerLabel}</span>
+                </>
+              )}
+            </span>
+          )}
         </div>
 
         <div className="yt-chat-head-actions">
-          {open && (
+          {open && !isSheetStyle && (
             <div className="yt-chat-mode-switch" role="group" aria-label="Chế độ tin nhắn">
               <button
                 type="button"
@@ -274,15 +329,84 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
             </div>
           )}
 
-          <button
-            type="button"
-            className="yt-chat-toggle-btn"
-            aria-expanded={open}
-            aria-label={open ? "Thu gọn trò chuyện trực tiếp" : "Mở trò chuyện trực tiếp"}
-            onClick={() => setOpen((v) => !v)}
-          >
-            {open ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
-          </button>
+          {open && isSheetStyle && (
+            <div className="yt-chat-filter-wrap">
+              <button
+                type="button"
+                className="yt-chat-toggle-btn"
+                aria-label="Chọn chế độ trò chuyện"
+                aria-expanded={modeMenuOpen}
+                onClick={() => setModeMenuOpen((v) => !v)}
+              >
+                <SlidersHorizontal size={16} />
+              </button>
+              {modeMenuOpen && (
+                <div className="yt-chat-mode-popover" role="menu">
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={mode === "top"}
+                    className={mode === "top" ? "is-active" : ""}
+                    onClick={() => {
+                      setModeMenuOpen(false);
+                      if (mode !== "top") {
+                        contRef.current = null;
+                        seenIdsRef.current.clear();
+                        if (native) setMessages([]);
+                        setMode("top");
+                      }
+                    }}
+                  >
+                    <strong>Tin nhắn hàng đầu</strong>
+                    <small>Lọc bớt spam & tin nhắn ít liên quan</small>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={mode === "live"}
+                    className={mode === "live" ? "is-active" : ""}
+                    onClick={() => {
+                      setModeMenuOpen(false);
+                      if (mode !== "live") {
+                        contRef.current = null;
+                        seenIdsRef.current.clear();
+                        if (native) setMessages([]);
+                        setMode("live");
+                      }
+                    }}
+                  >
+                    <strong>Tất cả tin nhắn</strong>
+                    <small>Hiển thị mọi tin nhắn theo thời gian thực</small>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {isSheetStyle ? (
+            <button
+              type="button"
+              className="yt-chat-toggle-btn"
+              aria-label="Đóng trò chuyện trực tiếp"
+              onClick={() => {
+                setModeMenuOpen(false);
+                if (onClose) onClose();
+                else setOpen(false);
+              }}
+            >
+              <X size={18} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="yt-chat-toggle-btn"
+              aria-expanded={open}
+              aria-label={open ? "Thu gọn trò chuyện trực tiếp" : "Mở trò chuyện trực tiếp"}
+              onClick={() => setOpen((v) => !v)}
+            >
+              {open ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+            </button>
+          )}
         </div>
       </div>
 
@@ -361,7 +485,10 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
 
               return (
                 <div key={msg.id} className="yt-chat-row">
-                  <span className="yt-chat-avatar">
+                  <span
+                    className="yt-chat-avatar"
+                    style={!msg.authorAvatar ? { background: avatarTone(msg.authorName) } : undefined}
+                  >
                     {msg.authorAvatar ? (
                       <img src={msg.authorAvatar} alt="" referrerPolicy="no-referrer" />
                     ) : (
@@ -369,35 +496,33 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
                     )}
                   </span>
                   <div className="yt-chat-content">
-                    <div className="yt-chat-author-line">
-                      <span
-                        className={`yt-chat-author ${hasOwner ? "is-owner" : hasMod ? "is-mod" : hasMember ? "is-member" : ""}`}
-                      >
-                        {msg.authorName}
-                        {msg.badges.map((b, bi) =>
-                          b.iconUrl ? (
-                            <img
-                              key={bi}
-                              src={b.iconUrl}
-                              alt={b.label}
-                              title={b.label}
-                              className="yt-chat-badge-img"
-                              referrerPolicy="no-referrer"
-                            />
-                          ) : b.kind === "owner" ? (
-                            <Crown key={bi} size={11} aria-label={b.label} />
-                          ) : b.kind === "moderator" ? (
-                            <ShieldCheck key={bi} size={11} aria-label={b.label} />
-                          ) : (
-                            <Sparkles key={bi} size={11} aria-label={b.label} />
-                          ),
-                        )}
-                      </span>
-                      {formattedTime && (
-                        <span className="yt-chat-time">{formattedTime}</span>
+                    <span
+                      className={`yt-chat-author ${hasOwner ? "is-owner" : hasMod ? "is-mod" : hasMember ? "is-member" : ""}`}
+                    >
+                      {msg.authorName}
+                      {msg.badges.map((b, bi) =>
+                        b.iconUrl ? (
+                          <img
+                            key={bi}
+                            src={b.iconUrl}
+                            alt={b.label}
+                            title={b.label}
+                            className="yt-chat-badge-img"
+                            referrerPolicy="no-referrer"
+                          />
+                        ) : b.kind === "owner" ? (
+                          <Crown key={bi} size={11} aria-label={b.label} />
+                        ) : b.kind === "moderator" ? (
+                          <ShieldCheck key={bi} size={11} aria-label={b.label} />
+                        ) : (
+                          <Sparkles key={bi} size={11} aria-label={b.label} />
+                        ),
                       )}
-                    </div>
-                    <div className="yt-chat-text">
+                    </span>
+                    {!isSheetStyle && formattedTime && (
+                      <span className="yt-chat-time"> {formattedTime}</span>
+                    )}
+                    <span className={isSheetStyle ? "yt-chat-text-inline" : "yt-chat-text"}>
                       {msg.runs.map((r, i) =>
                         r.kind === "text" ? (
                           <span key={i}>{r.text}</span>
@@ -411,7 +536,7 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
                           />
                         ),
                       )}
-                    </div>
+                    </span>
                   </div>
                 </div>
               );
@@ -428,7 +553,7 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
             </button>
           )}
 
-          {canSend && channelId && isLive && (
+          {isLive && (canSend && channelId ? (
             <form
               className="yt-chat-composer"
               onSubmit={(e) => {
@@ -478,8 +603,8 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
               <input
                 type="text"
                 maxLength={200}
-                placeholder="Gửi tin nhắn trực tiếp…"
-                aria-label="Gửi tin nhắn trực tiếp"
+                placeholder="Nhập tin nhắn…"
+                aria-label="Nhập tin nhắn trực tiếp"
                 value={draft}
                 onChange={(e) => {
                   draftVersionRef.current++;
@@ -494,7 +619,17 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
                 <Send size={15} />
               </button>
             </form>
-          )}
+          ) : isSheetStyle ? (
+            <div className="yt-chat-composer is-readonly">
+              <button
+                type="button"
+                className="yt-chat-signin-pill"
+                onClick={onSignIn}
+              >
+                Đăng nhập để trò chuyện…
+              </button>
+            </div>
+          ) : null)}
         </div>
       )}
     </section>
