@@ -45,32 +45,47 @@ export function YouTubeTabStrip({
   return (
     <div className="yt-st-tabstrip" role="tablist" aria-label="Các tab YouTube">
       <div className="yt-st-tabstrip-scroll">
-        {tabs.map((tab) => {
+        {tabs.map((tab, index) => {
           const isActive = tab.id === activeTabId;
           return (
             <div
               key={tab.id}
-              role="tab"
-              tabIndex={isActive ? 0 : -1}
-              aria-selected={isActive}
               title={tab.title}
               className={`yt-st-tab ${isActive ? "is-active" : ""}`}
-              onClick={() => onSelect(tab.id)}
-              onMouseDown={(e) => {
+              onAuxClick={(e) => {
                 if (e.button === 1) {
                   e.preventDefault();
                   onClose(tab.id);
                 }
               }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  onSelect(tab.id);
-                }
-              }}
             >
-              {renderIcon(tab)}
-              <span className="yt-st-tab-title">{tab.title}</span>
+              <button
+                type="button"
+                role="tab"
+                tabIndex={isActive ? 0 : -1}
+                aria-selected={isActive}
+                className="yt-st-tab-main"
+                onClick={() => onSelect(tab.id)}
+                onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget) return;
+                  let targetIdx = -1;
+                  if (e.key === "ArrowRight") targetIdx = (index + 1) % tabs.length;
+                  else if (e.key === "ArrowLeft") targetIdx = (index - 1 + tabs.length) % tabs.length;
+                  else if (e.key === "Home") targetIdx = 0;
+                  else if (e.key === "End") targetIdx = tabs.length - 1;
+                  if (targetIdx >= 0) {
+                    e.preventDefault();
+                    const nextTab = tabs[targetIdx];
+                    onSelect(nextTab.id);
+                    const strip = e.currentTarget.closest(".yt-st-tabstrip-scroll");
+                    const buttons = strip?.querySelectorAll<HTMLButtonElement>("button[role='tab']");
+                    buttons?.[targetIdx]?.focus();
+                  }
+                }}
+              >
+                {renderIcon(tab)}
+                <span className="yt-st-tab-title">{tab.title}</span>
+              </button>
               <button
                 type="button"
                 className="yt-st-tab-close"

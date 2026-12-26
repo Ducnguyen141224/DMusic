@@ -3,6 +3,8 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
+  useState,
   useSyncExternalStore,
   type ReactNode,
 } from "react";
@@ -267,20 +269,81 @@ export function GlassActionButton(props: GlassActionButtonProps) {
   const {
     children,
     onAction,
+    pendingLabel = "Đang xử lý…",
+    successLabel = "Đã xong",
+    errorLabel = "Thử lại",
+    resetAfter = 1800,
+    resetKey,
+    onActionError,
     size = "md",
     className = "",
     material = "clear",
     icon,
+    disabled,
+    type = "button",
+    sweep: _sweep,
+    tint: _tint,
+    ...rest
   } = props;
+  const [phase, setPhase] = useState<"idle" | "pending" | "success" | "failed">("idle");
+  const timerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+  useEffect(() => {
+    setPhase("idle");
+  }, [resetKey]);
+  const label =
+    phase === "pending"
+      ? pendingLabel
+      : phase === "success"
+        ? successLabel
+        : phase === "failed"
+          ? errorLabel
+          : children;
   return (
     <button
-      type="button"
-      className={`css-glass-button css-glass-${size} ${material === "clear" ? "css-glass-clear" : ""} ${className}`}
+      {...rest}
+      type={type}
+      disabled={disabled || phase === "pending"}
+      aria-busy={phase === "pending" || undefined}
+      className={`css-glass-button css-glass-${size} ${material === "clear" ? "css-glass-clear" : ""} ${phase !== "idle" ? `is-${phase}` : ""} ${className}`}
       onClick={() => {
-        void onAction();
+        if (phase === "pending") return;
+        if (timerRef.current !== null) {
+          window.clearTimeout(timerRef.current);
+          timerRef.current = null;
+        }
+        setPhase("pending");
+        Promise.resolve()
+          .then(() => onAction())
+          .then(() => {
+            if (!mountedRef.current) return;
+            setPhase("success");
+            if (resetAfter && resetAfter > 0) {
+              timerRef.current = window.setTimeout(() => {
+                if (mountedRef.current) setPhase("idle");
+              }, resetAfter);
+            }
+          })
+          .catch((err) => {
+            if (!mountedRef.current) return;
+            onActionError?.(err);
+            setPhase("failed");
+            if (resetAfter && resetAfter > 0) {
+              timerRef.current = window.setTimeout(() => {
+                if (mountedRef.current) setPhase("idle");
+              }, resetAfter);
+            }
+          });
       }}
     >
-      {children}
+      {label}
       {icon}
     </button>
   );

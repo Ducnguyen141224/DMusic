@@ -23,6 +23,8 @@ export type YouTubeTabsState = {
   tabs: YouTubeBrowserTab[];
   activeTabId: string;
   playingTabId: string | null;
+  playingVideo: YtVideo | null;
+  videoPositions: Record<string, number>;
 };
 
 export const MAX_YT_TABS = 12;
@@ -97,6 +99,28 @@ export function createInitialTabsState(
     tabs: [home],
     activeTabId: home.id,
     playingTabId: null,
+    playingVideo: null,
+    videoPositions: {},
+  };
+}
+
+export function tryAddTab(
+  state: YouTubeTabsState,
+  route: YtTabRoute = { kind: "section", section: "home", category: "all" },
+  activate = true,
+  customId?: string,
+): { state: YouTubeTabsState; added: boolean } {
+  if (state.tabs.length >= MAX_YT_TABS) {
+    return { state, added: false };
+  }
+  const tab = createTab(route, customId);
+  return {
+    state: {
+      ...state,
+      tabs: [...state.tabs, tab],
+      activeTabId: activate ? tab.id : state.activeTabId,
+    },
+    added: true,
   };
 }
 
@@ -106,17 +130,9 @@ export function addTab(
   activate = true,
   customId?: string,
 ): YouTubeTabsState {
-  if (state.tabs.length >= MAX_YT_TABS) {
-    // Reuse the active tab if maxed out when activating; otherwise keep state unchanged.
-    if (!activate) return state;
-    return navigateActiveTab(state, route);
-  }
-  const tab = createTab(route, customId);
-  return {
-    tabs: [...state.tabs, tab],
-    activeTabId: activate ? tab.id : state.activeTabId,
-    playingTabId: state.playingTabId,
-  };
+  const res = tryAddTab(state, route, activate, customId);
+  if (res.added || !activate) return res.state;
+  return navigateActiveTab(state, route);
 }
 
 export function selectTab(
@@ -146,6 +162,8 @@ export function closeTab(
         tabs: [fresh],
         activeTabId: fresh.id,
         playingTabId: null,
+        playingVideo: closedPlayingTab ? null : state.playingVideo,
+        videoPositions: state.videoPositions,
       },
       closedPlayingTab,
     };
@@ -162,6 +180,8 @@ export function closeTab(
       tabs: remaining,
       activeTabId: nextActive,
       playingTabId: closedPlayingTab ? null : state.playingTabId,
+      playingVideo: closedPlayingTab ? null : state.playingVideo,
+      videoPositions: state.videoPositions,
     },
     closedPlayingTab,
   };
@@ -196,12 +216,21 @@ export function navigateActiveTab(
       title: tabLabelForRoute(route),
       isLive: route.kind === "watch" ? Boolean(route.video.isLive) : undefined,
       scrollTop: opts?.preserveScroll ?? 0,
-      resumeTime: route.kind === "watch" ? undefined : tab.resumeTime,
+      resumeTime:
+        route.kind === "watch"
+          ? state.videoPositions[route.video.id]
+          : undefined,
     };
   });
+  // Decouple playback session from active route: navigating the playing tab away keeps playingVideo alive!
+  const nextPlayingTabId =
+    state.playingTabId === state.activeTabId && route.kind !== "watch"
+      ? null
+      : state.playingTabId;
   return {
     ...state,
     tabs,
+    playingTabId: nextPlayingTabId,
   };
 }
 
@@ -219,9 +248,18 @@ export function goBackInActiveTab(state: YouTubeTabsState): YouTubeTabsState {
       title: tabLabelForRoute(prev),
       isLive: prev.kind === "watch" ? Boolean(prev.video.isLive) : undefined,
       scrollTop: 0,
+      resumeTime:
+        prev.kind === "watch"
+          ? state.videoPositions[prev.video.id]
+          : undefined,
     };
   });
-  return { ...state, tabs };
+  const nextPlayingTabId =
+    state.playingTabId === active.id &&
+    (prev.kind !== "watch" || prev.video.id !== state.playingVideo?.id)
+      ? null
+      : state.playingTabId;
+  return { ...state, tabs, playingTabId: nextPlayingTabId };
 }
 
 export function goForwardInActiveTab(state: YouTubeTabsState): YouTubeTabsState {
@@ -238,9 +276,18 @@ export function goForwardInActiveTab(state: YouTubeTabsState): YouTubeTabsState 
       title: tabLabelForRoute(next),
       isLive: next.kind === "watch" ? Boolean(next.video.isLive) : undefined,
       scrollTop: 0,
+      resumeTime:
+        next.kind === "watch"
+          ? state.videoPositions[next.video.id]
+          : undefined,
     };
   });
-  return { ...state, tabs };
+  const nextPlayingTabId =
+    state.playingTabId === active.id &&
+    (next.kind !== "watch" || next.video.id !== state.playingVideo?.id)
+      ? null
+      : state.playingTabId;
+  return { ...state, tabs, playingTabId: nextPlayingTabId };
 }
 
 export function updateTabMeta(
@@ -266,13 +313,73 @@ export function updateTabMeta(
   return changed ? { ...state, tabs } : state;
 }
 
+export function saveVideoPosition(
+  state: YouTubeTabsState,
+  videoId: string,
+  pos: number,
+): YouTubeTabsState {
+  if (!videoId || !Number.isFinite(pos) || pos <= 2) return state;
+  const rounded = Math.floor(pos);
+  if (state.videoPositions[videoId] === rounded) return state;
+  const nextPositions = { ...state.videoPositions, [videoId]: rounded };
+  const keys = Object.keys(nextPositions);
+  if (keys.length > 80) {
+    delete nextPositions[keys[0]];
+  }
+  const tabs = state.tabs.map((tab) =>
+    tab.route.kind === "watch" && tab.route.video.id === videoId
+      ? { ...tab, resumeTime: rounded }
+      : tab,
+  );
+  return { ...state, tabs, videoPositions: nextPositions };
+}
+
 export function setPlayingTab(
   state: YouTubeTabsState,
   tabId: string | null,
 ): YouTubeTabsState {
-  if (state.playingTabId === tabId) return state;
-  if (tabId !== null && !state.tabs.some((t) => t.id === tabId)) return state;
-  return { ...state, playingTabId: tabId };
+  if (tabId === null) {
+    if (state.playingTabId === null && state.playingVideo === null) return state;
+    return { ...state, playingTabId: null, playingVideo: null };
+  }
+  const target = state.tabs.find((t) => t.id === tabId);
+  if (!target) return state;
+  const nextVideo =
+    target.route.kind === "watch" ? target.route.video : state.playingVideo;
+  if (state.playingTabId === tabId && state.playingVideo?.id === nextVideo?.id) {
+    return state;
+  }
+  return { ...state, playingTabId: tabId, playingVideo: nextVideo };
+}
+
+export function advancePlayingVideo(
+  state: YouTubeTabsState,
+  nextVideo: YtVideo,
+): YouTubeTabsState {
+  const nextRoute: YtTabRoute = { kind: "watch", video: nextVideo };
+  const ownerId = state.playingTabId;
+  if (!ownerId) {
+    return { ...state, playingVideo: nextVideo };
+  }
+  const owner = state.tabs.find((t) => t.id === ownerId);
+  if (!owner || owner.route.kind !== "watch") {
+    return { ...state, playingVideo: nextVideo };
+  }
+  // Advance ONLY the playing owner tab; never hijack activeTabId (e.g. a user searching in another tab!).
+  const tabs = state.tabs.map((tab) => {
+    if (tab.id !== ownerId) return tab;
+    return {
+      ...tab,
+      route: nextRoute,
+      backStack: [...tab.backStack.slice(-24), { ...tab.route }],
+      forwardStack: [],
+      title: tabLabelForRoute(nextRoute),
+      isLive: Boolean(nextVideo.isLive),
+      scrollTop: 0,
+      resumeTime: state.videoPositions[nextVideo.id],
+    };
+  });
+  return { ...state, tabs, playingVideo: nextVideo };
 }
 
 const VALID_VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;

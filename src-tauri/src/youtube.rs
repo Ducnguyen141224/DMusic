@@ -2008,9 +2008,8 @@ const TV_AVATAR_MAP_KEY: &str = "yt:avatar_map";
 const TV_AVATAR_MAP_LIMIT: usize = 300;
 
 fn owner_lookup_key(v: &YtVideo) -> String {
-    let name = v.channel_name.trim().to_lowercase();
-    if !name.is_empty() && name != "youtube" {
-        format!("n:{name}")
+    if valid_channel_id(&v.channel_id) {
+        format!("c:{}", v.channel_id)
     } else {
         format!("v:{}", v.id)
     }
@@ -2041,11 +2040,26 @@ fn apply_cached_owners(
         })
         .collect();
 
+    // Only allow owner_map name fallback when a display name maps uniquely to one channel_id.
+    let mut owner_name_ids: HashMap<String, HashSet<String>> = HashMap::new();
+    for o in owner_map.values() {
+        let name_key = o.channel_name.trim().to_lowercase();
+        if !name_key.is_empty() && name_key != "youtube" && valid_channel_id(&o.channel_id) {
+            owner_name_ids
+                .entry(name_key)
+                .or_default()
+                .insert(o.channel_id.clone());
+        }
+    }
+
     for v in videos {
-        let sub_match = (!v.channel_id.is_empty())
+        let sub_match = (!v.channel_id.is_empty() && valid_channel_id(&v.channel_id))
             .then(|| sub_by_id.get(v.channel_id.as_str()).copied())
             .flatten()
             .or_else(|| {
+                if !v.channel_id.is_empty() {
+                    return None;
+                }
                 let key = v.channel_name.trim().to_lowercase();
                 if key.is_empty() || key == "youtube" {
                     None
@@ -2064,24 +2078,44 @@ fn apply_cached_owners(
                 v.channel_avatar = sub.avatar.clone();
             }
         }
-        if v.channel_avatar.is_empty() || v.channel_id.is_empty() || v.channel_name == "YouTube" {
-            let owner = (!v.channel_id.is_empty())
+        if v.channel_avatar.is_empty()
+            || v.channel_id.is_empty()
+            || v.channel_name == "YouTube"
+            || v.channel_name.is_empty()
+        {
+            let unique_name_key = if v.channel_id.is_empty() {
+                let name_key = v.channel_name.trim().to_lowercase();
+                (name_key != "youtube"
+                    && !name_key.is_empty()
+                    && owner_name_ids
+                        .get(&name_key)
+                        .is_some_and(|ids| ids.len() == 1))
+                .then(|| format!("n:{name_key}"))
+            } else {
+                None
+            };
+            let owner = (!v.channel_id.is_empty() && valid_channel_id(&v.channel_id))
                 .then(|| owner_map.get(&format!("c:{}", v.channel_id)))
                 .flatten()
-                .or_else(|| owner_map.get(&owner_lookup_key(v)))
-                .or_else(|| owner_map.get(&format!("v:{}", v.id)));
+                .or_else(|| owner_map.get(&format!("v:{}", v.id)))
+                .or_else(|| unique_name_key.as_deref().and_then(|k| owner_map.get(k)));
             if let Some(o) = owner {
-                if v.channel_id.is_empty() && valid_channel_id(&o.channel_id) {
-                    v.channel_id = o.channel_id.clone();
-                }
-                if (v.channel_name.is_empty() || v.channel_name == "YouTube")
-                    && !o.channel_name.is_empty()
-                    && o.channel_name != "YouTube"
-                {
-                    v.channel_name = o.channel_name.clone();
-                }
-                if v.channel_avatar.is_empty() && safe_artwork(&o.channel_avatar) {
-                    v.channel_avatar = o.channel_avatar.clone();
+                let compatible_id = v.channel_id.is_empty()
+                    || o.channel_id.is_empty()
+                    || v.channel_id == o.channel_id;
+                if compatible_id {
+                    if v.channel_id.is_empty() && valid_channel_id(&o.channel_id) {
+                        v.channel_id = o.channel_id.clone();
+                    }
+                    if (v.channel_name.is_empty() || v.channel_name == "YouTube")
+                        && !o.channel_name.is_empty()
+                        && o.channel_name != "YouTube"
+                    {
+                        v.channel_name = o.channel_name.clone();
+                    }
+                    if v.channel_avatar.is_empty() && safe_artwork(&o.channel_avatar) {
+                        v.channel_avatar = o.channel_avatar.clone();
+                    }
                 }
             }
         }
@@ -2115,12 +2149,18 @@ fn parse_next_video_owner(json: &serde_json::Value) -> Option<CachedVideoOwner> 
     }
     let owner = find_owner(json)?;
     let channel_name = owner
-        .pointer("/title/runs")
-        .and_then(serde_json::Value::as_array)
-        .map(|runs| {
-            runs.iter()
-                .filter_map(|r| r.get("text").and_then(serde_json::Value::as_str))
-                .collect::<String>()
+        .pointer("/title/simpleText")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            owner
+                .pointer("/title/runs")
+                .and_then(serde_json::Value::as_array)
+                .map(|runs| {
+                    runs.iter()
+                        .filter_map(|r| r.get("text").and_then(serde_json::Value::as_str))
+                        .collect::<String>()
+                })
         })
         .unwrap_or_default()
         .trim()
@@ -2242,16 +2282,30 @@ impl YouTube {
         }
 
         let mut updated = false;
-        while let Some(Ok((key, vid, Some(owner)))) = set.join_next().await {
+        while let Some(res) = set.join_next().await {
+            let Ok((key, vid, Some(owner))) = res else {
+                continue;
+            };
             if !owner.channel_avatar.is_empty() || !owner.channel_id.is_empty() {
-                if !owner.channel_id.is_empty() {
+                if valid_channel_id(&owner.channel_id) {
                     owner_map.insert(format!("c:{}", owner.channel_id), owner.clone());
                 }
-                if !owner.channel_name.is_empty() && owner.channel_name != "YouTube" {
-                    owner_map.insert(
-                        format!("n:{}", owner.channel_name.trim().to_lowercase()),
-                        owner.clone(),
-                    );
+                if !owner.channel_name.is_empty()
+                    && owner.channel_name != "YouTube"
+                    && valid_channel_id(&owner.channel_id)
+                {
+                    let name_key = format!("n:{}", owner.channel_name.trim().to_lowercase());
+                    let collides = owner_map
+                        .get(&name_key)
+                        .is_some_and(|existing| {
+                            !existing.channel_id.is_empty()
+                                && existing.channel_id != owner.channel_id
+                        });
+                    if !collides {
+                        owner_map.insert(name_key, owner.clone());
+                    } else {
+                        owner_map.remove(&name_key);
+                    }
                 }
                 owner_map.insert(key, owner.clone());
                 owner_map.insert(format!("v:{vid}"), owner);
@@ -2276,8 +2330,10 @@ impl YouTube {
     pub async fn home_feed(&self, store: &Store, refresh: bool) -> Result<YtFeedResult> {
         let tv_connected = yt_tv::is_connected(store);
         if tv_connected {
-            let tv_key = "yt:home:tv:v3";
-            let tv_cache = cached::<YtFeedResult>(store, tv_key)?;
+            let start_epoch = yt_tv::current_session_epoch();
+            let scope = yt_tv::session_cache_scope(store);
+            let tv_key = format!("yt:home:tv:v4:{scope}");
+            let tv_cache = cached::<YtFeedResult>(store, &tv_key)?;
             if let Some((mut cached, true)) = tv_cache
                 .as_ref()
                 .filter(|(c, _)| !refresh && !c.videos.is_empty())
@@ -2288,9 +2344,15 @@ impl YouTube {
             }
             match yt_tv::tv_home(&self.http, store, None).await {
                 Ok(mut res) if !res.videos.is_empty() => {
+                    if yt_tv::current_session_epoch() != start_epoch {
+                        return Err(AppError::AuthRequired);
+                    }
                     self.enrich_tv_videos(store, &mut res.videos).await;
+                    if yt_tv::current_session_epoch() != start_epoch {
+                        return Err(AppError::AuthRequired);
+                    }
                     let _ = store.cache_put_raw(
-                        tv_key,
+                        &tv_key,
                         &serde_json::to_string(&res).map_err(|_| AppError::Storage)?,
                     );
                     return Ok(res);
@@ -2299,6 +2361,9 @@ impl YouTube {
                 Err(err) => {
                     eprintln!("[youtube] TV home feed fallback: {err:?}");
                 }
+            }
+            if yt_tv::current_session_epoch() != start_epoch {
+                return Err(AppError::AuthRequired);
             }
             if let Some((mut stale, _)) = tv_cache.filter(|(c, _)| !c.videos.is_empty()) {
                 stale.source = CacheSource::StaleCache;
@@ -2659,8 +2724,10 @@ impl YouTube {
         include_shorts: bool,
     ) -> Result<YtFeedResult> {
         if yt_tv::is_connected(store) {
-            let tv_key = "yt:subs:tv:v2";
-            let tv_cache = cached::<YtFeedResult>(store, tv_key)?;
+            let start_epoch = yt_tv::current_session_epoch();
+            let scope = yt_tv::session_cache_scope(store);
+            let tv_key = format!("yt:subs:tv:v3:{scope}");
+            let tv_cache = cached::<YtFeedResult>(store, &tv_key)?;
             if let Some((mut cached, true)) = tv_cache
                 .as_ref()
                 .filter(|(c, _)| !refresh && !c.videos.is_empty())
@@ -2671,9 +2738,15 @@ impl YouTube {
             }
             match yt_tv::tv_subscriptions(&self.http, store, None, 4).await {
                 Ok(mut res) if !res.videos.is_empty() => {
+                    if yt_tv::current_session_epoch() != start_epoch {
+                        return Err(AppError::AuthRequired);
+                    }
                     self.enrich_tv_videos(store, &mut res.videos).await;
+                    if yt_tv::current_session_epoch() != start_epoch {
+                        return Err(AppError::AuthRequired);
+                    }
                     let _ = store.cache_put_raw(
-                        tv_key,
+                        &tv_key,
                         &serde_json::to_string(&res).map_err(|_| AppError::Storage)?,
                     );
                     return Ok(res);
@@ -2682,6 +2755,9 @@ impl YouTube {
                 Err(err) => {
                     eprintln!("[youtube] TV subscriptions feed fallback: {err:?}");
                 }
+            }
+            if yt_tv::current_session_epoch() != start_epoch {
+                return Err(AppError::AuthRequired);
             }
             if let Some((mut stale, _)) = tv_cache.filter(|(c, _)| !c.videos.is_empty()) {
                 stale.source = CacheSource::StaleCache;
@@ -3307,33 +3383,50 @@ impl YouTube {
 
     pub async fn history_feed(&self, store: &Store, refresh: bool) -> Result<YtFeedResult> {
         if yt_tv::is_connected(store) {
-            let tv_key = "yt:history:tv:v2";
-            let tv_cache = cached::<YtFeedResult>(store, tv_key)?;
+            let start_epoch = yt_tv::current_session_epoch();
+            let scope = yt_tv::session_cache_scope(store);
+            let tv_key = format!("yt:history:tv:v3:{scope}");
+            let tv_cache = cached::<YtFeedResult>(store, &tv_key)?;
             if let Some((mut cached, true)) = tv_cache
                 .as_ref()
-                .filter(|(c, _)| !refresh && !c.videos.is_empty())
+                .filter(|_| !refresh)
                 .cloned()
             {
                 cached.source = CacheSource::Cache;
                 return Ok(cached);
             }
             match yt_tv::tv_history(&self.http, store, None).await {
-                Ok(mut res) if !res.videos.is_empty() => {
-                    self.enrich_tv_videos(store, &mut res.videos).await;
+                Ok(mut res) => {
+                    if yt_tv::current_session_epoch() != start_epoch {
+                        return Err(AppError::AuthRequired);
+                    }
+                    if !res.videos.is_empty() {
+                        self.enrich_tv_videos(store, &mut res.videos).await;
+                    }
+                    if yt_tv::current_session_epoch() != start_epoch {
+                        return Err(AppError::AuthRequired);
+                    }
+                    // Always replace cache even when empty so deleted cloud history cannot resurrect!
                     let _ = store.cache_put_raw(
-                        tv_key,
+                        &tv_key,
                         &serde_json::to_string(&res).map_err(|_| AppError::Storage)?,
                     );
                     return Ok(res);
                 }
-                Ok(_) => {}
                 Err(err) => {
-                    eprintln!("[youtube] TV history fallback to local: {err:?}");
+                    if yt_tv::current_session_epoch() != start_epoch {
+                        return Err(AppError::AuthRequired);
+                    }
+                    eprintln!("[youtube] TV history error: {err:?}");
+                    if matches!(err, AppError::AuthRequired) {
+                        return Err(err);
+                    }
+                    if let Some((mut stale, _)) = tv_cache {
+                        stale.source = CacheSource::StaleCache;
+                        return Ok(stale);
+                    }
+                    return Err(err);
                 }
-            }
-            if let Some((mut stale, _)) = tv_cache.filter(|(c, _)| !c.videos.is_empty()) {
-                stale.source = CacheSource::StaleCache;
-                return Ok(stale);
             }
         }
         let local = store.list_yt_watch_history(100)?;
@@ -3357,7 +3450,13 @@ impl YouTube {
             return self.home_feed(store, refresh).await;
         }
         let tv_connected = yt_tv::is_connected(store);
-        let key = format!("yt:cat:v2:{cat}:{}", if tv_connected { "tv" } else { "web" });
+        let start_epoch = yt_tv::current_session_epoch();
+        let scope = if tv_connected {
+            yt_tv::session_cache_scope(store)
+        } else {
+            "web".to_owned()
+        };
+        let key = format!("yt:cat:v3:{cat}:{scope}");
         let cache = cached::<YtFeedResult>(store, &key)?;
         if let Some((mut cached, true)) = cache
             .as_ref()
@@ -3511,6 +3610,9 @@ impl YouTube {
 
         match res {
             Ok(data) if !data.videos.is_empty() => {
+                if tv_connected && yt_tv::current_session_epoch() != start_epoch {
+                    return Err(AppError::AuthRequired);
+                }
                 let _ = store.cache_put_raw(
                     &key,
                     &serde_json::to_string(&data).map_err(|_| AppError::Storage)?,
@@ -3519,6 +3621,9 @@ impl YouTube {
             }
             Ok(data) => Ok(data),
             Err(err) => {
+                if tv_connected && yt_tv::current_session_epoch() != start_epoch {
+                    return Err(AppError::AuthRequired);
+                }
                 if let Some((mut stale, _)) = cache.filter(|(c, _)| !c.videos.is_empty()) {
                     stale.source = CacheSource::StaleCache;
                     return Ok(stale);
@@ -3529,8 +3634,10 @@ impl YouTube {
     }
 
     pub async fn music_feed(&self, store: &Store, refresh: bool) -> Result<YtFeedResult> {
-        let key = "yt:music:tv:v3";
-        let cache = cached::<YtFeedResult>(store, key)?;
+        let start_epoch = yt_tv::current_session_epoch();
+        let scope = yt_tv::session_cache_scope(store);
+        let key = format!("yt:music:tv:v4:{scope}");
+        let cache = cached::<YtFeedResult>(store, &key)?;
         if let Some((mut cached, true)) = cache
             .as_ref()
             .filter(|(c, _)| !refresh && !c.videos.is_empty())
@@ -3541,15 +3648,24 @@ impl YouTube {
         }
         match yt_tv::tv_music(&self.http, store, None).await {
             Ok(mut res) if !res.videos.is_empty() => {
+                if yt_tv::current_session_epoch() != start_epoch {
+                    return Err(AppError::AuthRequired);
+                }
                 self.enrich_tv_videos(store, &mut res.videos).await;
+                if yt_tv::current_session_epoch() != start_epoch {
+                    return Err(AppError::AuthRequired);
+                }
                 let _ = store.cache_put_raw(
-                    key,
+                    &key,
                     &serde_json::to_string(&res).map_err(|_| AppError::Storage)?,
                 );
                 Ok(res)
             }
             Ok(res) => Ok(res),
             Err(err) => {
+                if yt_tv::current_session_epoch() != start_epoch {
+                    return Err(AppError::AuthRequired);
+                }
                 if let Some((mut stale, _)) = cache.filter(|(c, _)| !c.videos.is_empty()) {
                     stale.source = CacheSource::StaleCache;
                     return Ok(stale);
@@ -4670,5 +4786,87 @@ mod tests {
             assert_eq!(parsed.videos.len(), 1, "expected video from {path}");
             assert_eq!(parsed.videos[0].id, "dQw4w9WgXcQ");
         }
+    }
+
+    #[test]
+    fn c02_duplicate_channel_names_never_cross_contaminate_owner_or_avatar() {
+        let mut owner_map: HashMap<String, CachedVideoOwner> = HashMap::new();
+        owner_map.insert(
+            "c:UCaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            CachedVideoOwner {
+                channel_id: "UCaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                channel_name: "Same Name".to_owned(),
+                channel_avatar: "https://yt3.ggpht.com/a=s88".to_owned(),
+            },
+        );
+        owner_map.insert(
+            "c:UCbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+            CachedVideoOwner {
+                channel_id: "UCbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                channel_name: "Same Name".to_owned(),
+                channel_avatar: "https://yt3.ggpht.com/b=s88".to_owned(),
+            },
+        );
+        owner_map.insert(
+            "n:same name".to_owned(),
+            CachedVideoOwner {
+                channel_id: "UCaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                channel_name: "Same Name".to_owned(),
+                channel_avatar: "https://yt3.ggpht.com/a=s88".to_owned(),
+            },
+        );
+
+        let mut videos = vec![
+            YtVideo {
+                id: "vid00000001".to_owned(),
+                title: "A".to_owned(),
+                channel_id: "UCbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                channel_name: "Same Name".to_owned(),
+                channel_avatar: String::new(),
+                channel_verified: false,
+                thumbnail: String::new(),
+                duration: 60,
+                view_count: None,
+                published_at: None,
+                published_text: String::new(),
+                is_live: false,
+            },
+            YtVideo {
+                id: "vid00000002".to_owned(),
+                title: "Unknown ID".to_owned(),
+                channel_id: String::new(),
+                channel_name: "Same Name".to_owned(),
+                channel_avatar: String::new(),
+                channel_verified: false,
+                thumbnail: String::new(),
+                duration: 60,
+                view_count: None,
+                published_at: None,
+                published_text: String::new(),
+                is_live: false,
+            },
+        ];
+
+        assert_ne!(owner_lookup_key(&videos[0]), owner_lookup_key(&videos[1]));
+        apply_cached_owners(&mut videos, &[], &owner_map);
+        assert_eq!(videos[0].channel_avatar, "https://yt3.ggpht.com/b=s88");
+        assert!(videos[1].channel_avatar.is_empty());
+        assert!(videos[1].channel_id.is_empty());
+    }
+
+    #[tokio::test]
+    async fn c01_joinset_continues_draining_after_none_or_error() {
+        let mut set: tokio::task::JoinSet<Option<&'static str>> = tokio::task::JoinSet::new();
+        set.spawn(async { None });
+        set.spawn(async { Some("first_ok") });
+        set.spawn(async { Some("second_ok") });
+        let mut collected = Vec::new();
+        while let Some(res) = set.join_next().await {
+            if let Ok(Some(val)) = res {
+                collected.push(val);
+            }
+        }
+        collected.sort();
+        assert_eq!(collected, vec!["first_ok", "second_ok"]);
     }
 }

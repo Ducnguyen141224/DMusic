@@ -471,25 +471,47 @@ impl Store {
         if title.is_empty() || title.chars().count() > 512 {
             return Err(AppError::InvalidInput);
         }
-        let thumb = if video.thumbnail.is_empty() || safe_artwork(&video.thumbnail) {
+        let thumb = if video.thumbnail.len() <= 2048
+            && (video.thumbnail.is_empty() || safe_artwork(&video.thumbnail))
+        {
             video.thumbnail.as_str()
         } else {
             ""
         };
-        let avatar = if video.channel_avatar.is_empty() || safe_artwork(&video.channel_avatar) {
+        let avatar = if video.channel_avatar.len() <= 2048
+            && (video.channel_avatar.is_empty() || safe_artwork(&video.channel_avatar))
+        {
             video.channel_avatar.as_str()
         } else {
             ""
         };
+        let clean_channel_name: String = video
+            .channel_name
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(160)
+            .collect();
+        let clean_published: String = video
+            .published_text
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(120)
+            .collect();
         let progress = progress_sec.min(86_400) as i64;
         let mut db = self.db()?;
         let tx = db.transaction()?;
-        let prev: Option<(String, String, String, String, i64, Option<i64>, String, i64)> = tx
+        let prev: Option<(String, String, String, String, i64, Option<i64>, String, i64, i64)> = tx
             .query_row(
-                "SELECT channel_id, channel_name, channel_avatar, thumbnail, duration, view_count, published_text, progress_sec
+                "SELECT channel_id, channel_name, channel_avatar, thumbnail, duration, view_count, published_text, progress_sec, channel_verified
                  FROM yt_watch_history WHERE video_id=?1",
                 [&video.id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?)),
             )
             .optional()?;
         let (
@@ -501,27 +523,30 @@ impl Store {
             eff_view_count,
             eff_published_text,
             eff_progress,
-        ) = if let Some((pcid, pcname, pav, pth, pdur, pvc, ppub, pprog)) = prev {
+            eff_verified,
+        ) = if let Some((pcid, pcname, pav, pth, pdur, pvc, ppub, pprog, pver)) = prev {
             (
-                if !video.channel_id.is_empty() { video.channel_id.as_str() } else { &pcid }.to_owned(),
-                if !video.channel_name.is_empty() { video.channel_name.as_str() } else { &pcname }.to_owned(),
+                if !video.channel_id.is_empty() && valid_channel_id(&video.channel_id) { video.channel_id.as_str() } else { &pcid }.to_owned(),
+                if !clean_channel_name.is_empty() { clean_channel_name.as_str() } else { &pcname }.to_owned(),
                 if !avatar.is_empty() { avatar } else { &pav }.to_owned(),
                 if !thumb.is_empty() { thumb } else { &pth }.to_owned(),
                 if video.duration > 0 { video.duration as i64 } else { pdur },
                 video.view_count.map(|v| v as i64).or(pvc),
-                if !video.published_text.is_empty() { video.published_text.as_str() } else { &ppub }.to_owned(),
+                if !clean_published.is_empty() { clean_published.as_str() } else { &ppub }.to_owned(),
                 if progress > 0 { progress } else { pprog },
+                if video.channel_verified || pver != 0 { 1i64 } else { 0i64 },
             )
         } else {
             (
-                video.channel_id.clone(),
-                video.channel_name.clone(),
+                if valid_channel_id(&video.channel_id) { video.channel_id.clone() } else { String::new() },
+                clean_channel_name,
                 avatar.to_owned(),
                 thumb.to_owned(),
                 video.duration as i64,
                 video.view_count.map(|v| v as i64),
-                video.published_text.clone(),
+                clean_published,
                 progress,
+                if video.channel_verified { 1i64 } else { 0i64 },
             )
         };
         tx.execute("DELETE FROM yt_watch_history WHERE video_id=?1", [&video.id])?;
@@ -537,7 +562,7 @@ impl Store {
                 eff_channel_id,
                 eff_channel_name,
                 eff_avatar,
-                if video.channel_verified { 1i64 } else { 0i64 },
+                eff_verified,
                 eff_thumb,
                 eff_duration,
                 eff_view_count,

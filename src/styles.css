@@ -284,6 +284,11 @@ input {
   margin-top: 10px;
   flex-wrap: wrap;
 }
+html[data-effects="reduced"] .css-glass-panel,
+.reduced-effects .css-glass-panel {
+  -webkit-backdrop-filter: blur(14px) saturate(1.3);
+  backdrop-filter: blur(14px) saturate(1.3);
+}
 .css-glass-panel {
   background:
     linear-gradient(155deg, rgba(255, 255, 255, 0.085) 0%, rgba(22, 18, 34, 0.62) 48%, rgba(12, 11, 20, 0.7) 100%);

@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { YtTvStatus } from "../../backend";
+import { useBackHandler } from "../../backNavigation";
 
 export function YouTubeHeader({
   isMobile,
@@ -41,9 +42,11 @@ export function YouTubeHeader({
   tvPolling,
   tvDisconnecting,
   oauthSyncing,
+  legacyOAuthPresent,
   onSignIn,
   onSyncChannels,
   onDisconnect,
+  onDisconnectLegacyOAuth,
 }: {
   isMobile: boolean;
   sidebarOpen: boolean;
@@ -71,9 +74,11 @@ export function YouTubeHeader({
   tvPolling: boolean;
   tvDisconnecting: boolean;
   oauthSyncing: boolean;
+  legacyOAuthPresent?: boolean;
   onSignIn: () => void;
   onSyncChannels: () => void;
   onDisconnect: () => void;
+  onDisconnectLegacyOAuth?: () => void;
 }) {
   const [avatarFailed, setAvatarFailed] = useState<string>();
   const [accountOpen, setAccountOpen] = useState(false);
@@ -103,6 +108,12 @@ export function YouTubeHeader({
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [accountOpen]);
+
+  useBackHandler(() => {
+    if (!accountOpen) return false;
+    setAccountOpen(false);
+    return true;
+  });
 
   const renderAccountControl = () => {
     if (tvStatus?.connected) {
@@ -179,6 +190,18 @@ export function YouTubeHeader({
                 >
                   <LogOut size={15} /> Đăng xuất
                 </button>
+                {legacyOAuthPresent && onDisconnectLegacyOAuth && (
+                  <button
+                    type="button"
+                    className="popover-action-btn is-danger"
+                    onClick={() => {
+                      setAccountOpen(false);
+                      onDisconnectLegacyOAuth();
+                    }}
+                  >
+                    <LogOut size={15} /> Gỡ OAuth Google cũ
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -187,16 +210,29 @@ export function YouTubeHeader({
     }
 
     return (
-      <button
-        type="button"
-        className="yt-st-signin-btn"
-        aria-label="Sign in"
-        disabled={tvPolling || tvDisconnecting}
-        onClick={onSignIn}
-      >
-        <UserCircle2 size={16} />
-        <span>Sign in</span>
-      </button>
+      <div className="yt-st-account-wrap" ref={accountRef}>
+        <button
+          type="button"
+          className="yt-st-signin-btn"
+          aria-label="Sign in"
+          disabled={tvPolling || tvDisconnecting}
+          onClick={onSignIn}
+        >
+          <UserCircle2 size={16} />
+          <span>Sign in</span>
+        </button>
+        {legacyOAuthPresent && onDisconnectLegacyOAuth && (
+          <button
+            type="button"
+            className="yt-st-pill-btn"
+            style={{ marginLeft: 6 }}
+            title="Xóa thông tin đăng nhập Google OAuth cũ từ bản <= v0.6.3"
+            onClick={onDisconnectLegacyOAuth}
+          >
+            Gỡ OAuth cũ
+          </button>
+        )}
+      </div>
     );
   };
 
@@ -219,7 +255,7 @@ export function YouTubeHeader({
           type="search"
           aria-label="Tìm video hoặc kênh YouTube"
           placeholder={
-            isMobile ? "Tìm kiếm hoặc dán link..." : "Tìm kiếm hoặc dán link YouTube"
+            isMobile ? "Tìm hoặc dán link..." : "Tìm kiếm hoặc dán link YouTube"
           }
           value={searchInput}
           onFocus={() => onSuggestOpenChange(true)}

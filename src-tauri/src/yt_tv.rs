@@ -1,6 +1,9 @@
 use std::{
     collections::HashSet,
-    sync::OnceLock,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -8,6 +11,7 @@ use base64::Engine as _;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
 use crate::{
@@ -82,8 +86,26 @@ struct StoredTvSession {
     account: Option<TvAccount>,
 }
 
-static TV_TOKEN_CACHE: OnceLock<RwLock<Option<(String, Instant)>>> = OnceLock::new();
+static TV_TOKEN_CACHE: OnceLock<RwLock<Option<(String, Instant, Duration)>>> = OnceLock::new();
 static ACCOUNT_PROBE_BACKOFF: OnceLock<RwLock<Option<Instant>>> = OnceLock::new();
+static ACCOUNT_PROBE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static TV_SESSION_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+pub fn current_session_epoch() -> u64 {
+    TV_SESSION_EPOCH.load(Ordering::Acquire)
+}
+
+pub fn session_cache_scope(store: &Store) -> String {
+    let Some(session) = load_session(store) else {
+        return "none".to_owned();
+    };
+    let hash = Sha256::digest(session.refresh_token.as_bytes());
+    hash.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+fn account_probe_lock() -> &'static tokio::sync::Mutex<()> {
+    ACCOUNT_PROBE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 fn account_probe_backoff() -> &'static RwLock<Option<Instant>> {
     ACCOUNT_PROBE_BACKOFF.get_or_init(|| RwLock::new(None))
@@ -93,15 +115,19 @@ async fn clear_account_probe_backoff() {
     *account_probe_backoff().write().await = None;
 }
 
-fn tv_token_cache() -> &'static RwLock<Option<(String, Instant)>> {
+fn tv_token_cache() -> &'static RwLock<Option<(String, Instant, Duration)>> {
     TV_TOKEN_CACHE.get_or_init(|| RwLock::new(None))
 }
 
-async fn cache_token(token: &str) {
+async fn cache_token(token: &str, expires_in_secs: Option<u64>) {
     if token.is_empty() {
         return;
     }
-    *tv_token_cache().write().await = Some((token.to_owned(), Instant::now()));
+    let ttl = expires_in_secs
+        .map(|s| s.saturating_sub(120).clamp(60, 3300))
+        .map(Duration::from_secs)
+        .unwrap_or(ACCESS_TOKEN_TTL);
+    *tv_token_cache().write().await = Some((token.to_owned(), Instant::now(), ttl));
 }
 
 async fn clear_token_cache() {
@@ -135,42 +161,74 @@ fn load_session(store: &Store) -> Option<StoredTvSession> {
 }
 
 fn clear_tv_feed_cache(store: &Store) {
-    for key in [
+    for prefix in [
         "yt:home:tv",
         "yt:subs:tv",
         "yt:music:tv",
-        "yt:home:tv:v2",
-        "yt:home:tv:v3",
-        "yt:subs:tv:v2",
-        "yt:music:tv:v2",
-        "yt:music:tv:v3",
-        "yt:history:tv:v1",
-        "yt:history:tv:v2",
-        "yt:avatar_map",
+        "yt:history:tv",
+        "yt:cat:",
     ] {
-        let _ = store.cache_delete(key);
+        let _ = store.cache_delete_prefix(prefix);
     }
-    let _ = store.cache_delete_prefix("yt:cat:v1:");
-    let _ = store.cache_delete_prefix("yt:cat:v2:");
+    let _ = store.cache_delete("yt:avatar_map");
 }
 
-fn update_stored_account(store: &Store, account: &TvAccount) {
-    if let Ok(val) = serde_json::to_value(account) {
+fn clean_account_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+fn valid_account(acct: TvAccount) -> Option<TvAccount> {
+    let name = clean_account_text(&acct.name, 80);
+    let handle = clean_account_text(&acct.handle, 120);
+    let avatar = if acct.avatar.len() <= 2048 && safe_artwork(&acct.avatar) {
+        acct.avatar
+    } else {
+        String::new()
+    };
+    (!name.is_empty() || !avatar.is_empty()).then_some(TvAccount {
+        name,
+        handle,
+        avatar,
+    })
+}
+
+fn update_stored_account(store: &Store, account: &TvAccount, expected_epoch: u64) {
+    if current_session_epoch() != expected_epoch {
+        return;
+    }
+    let Some(clean) = valid_account(account.clone()) else {
+        return;
+    };
+    if let Ok(val) = serde_json::to_value(&clean) {
         let _ = store.set_setting(ACCOUNT_SETTING_KEY, &val);
     }
     #[cfg(target_os = "windows")]
     {
         if let Some(mut session) = load_session(store) {
-            session.account = Some(account.clone());
+            if current_session_epoch() != expected_epoch {
+                return;
+            }
+            session.account = Some(clean);
             if let (Ok(raw), Ok(entry)) = (serde_json::to_string(&session), tv_credential()) {
-                let _ = entry.set_password(&raw);
+                if entry.set_password(&raw).is_ok() {
+                    let _ = store.set_setting(SESSION_SETTING_KEY, &Value::Null);
+                }
             }
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
         if let Some(mut session) = load_session(store) {
-            session.account = Some(account.clone());
+            if current_session_epoch() != expected_epoch {
+                return;
+            }
+            session.account = Some(clean);
             if let Ok(val) = serde_json::to_value(&session) {
                 let _ = store.set_setting(SESSION_SETTING_KEY, &val);
             }
@@ -179,13 +237,14 @@ fn update_stored_account(store: &Store, account: &TvAccount) {
 }
 
 fn save_session(store: &Store, session: &StoredTvSession) -> Result<()> {
+    TV_SESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
     #[cfg(target_os = "windows")]
     {
         let raw = serde_json::to_string(session).map_err(|_| AppError::Storage)?;
         let entry = tv_credential().map_err(|_| AppError::Storage)?;
         entry.set_password(&raw).map_err(|_| AppError::Storage)?;
         let _ = store.set_setting(SESSION_SETTING_KEY, &Value::Null);
-        match session.account {
+        match session.account.clone().and_then(valid_account) {
             Some(ref acct) => {
                 if let Ok(val) = serde_json::to_value(acct) {
                     let _ = store.set_setting(ACCOUNT_SETTING_KEY, &val);
@@ -202,7 +261,7 @@ fn save_session(store: &Store, session: &StoredTvSession) -> Result<()> {
     {
         let val = serde_json::to_value(session).map_err(|_| AppError::Storage)?;
         store.set_setting(SESSION_SETTING_KEY, &val)?;
-        match session.account {
+        match session.account.clone().and_then(valid_account) {
             Some(ref acct) => {
                 if let Ok(val) = serde_json::to_value(acct) {
                     let _ = store.set_setting(ACCOUNT_SETTING_KEY, &val);
@@ -218,15 +277,18 @@ fn save_session(store: &Store, session: &StoredTvSession) -> Result<()> {
 }
 
 fn delete_session(store: &Store) -> Result<()> {
+    TV_SESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
     #[cfg(target_os = "windows")]
     {
-        if let Ok(entry) = tv_credential() {
-            let _ = entry.delete_credential();
+        match tv_credential()?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => (),
+            Err(_) => return Err(AppError::Storage),
         }
     }
     clear_tv_feed_cache(store);
     store.set_setting(SESSION_SETTING_KEY, &Value::Null)?;
     store.set_setting(ACCOUNT_SETTING_KEY, &Value::Null)?;
+    store.set_setting(SYNCED_SETTING_KEY, &Value::Null)?;
     Ok(())
 }
 
@@ -236,24 +298,34 @@ fn load_account(store: &Store) -> Option<TvAccount> {
         .ok()
         .flatten()
         .and_then(|v| serde_json::from_value::<TvAccount>(v).ok())
-        .filter(|a| !a.name.is_empty() || !a.avatar.is_empty())
+        .and_then(valid_account)
 }
 
 pub fn status(store: &Store) -> TvStatus {
     let session = load_session(store);
-    let last_synced_at = store
-        .setting(SYNCED_SETTING_KEY)
-        .ok()
-        .flatten()
-        .and_then(|v| v.as_u64());
+    let last_synced_at = if session.is_some() {
+        store
+            .setting(SYNCED_SETTING_KEY)
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_u64())
+    } else {
+        None
+    };
+    let account = session
+        .as_ref()
+        .and_then(|s| s.account.clone())
+        .and_then(valid_account)
+        .or_else(|| if session.is_some() { load_account(store) } else { None });
     TvStatus {
         connected: session.is_some(),
-        account: session.and_then(|s| s.account).or_else(|| load_account(store)),
+        account,
         last_synced_at,
     }
 }
 
 pub async fn status_with_profile(http: &Client, store: &Store) -> TvStatus {
+    let start_epoch = current_session_epoch();
     let mut st = status(store);
     if st.connected {
         let needs_profile = st
@@ -261,17 +333,33 @@ pub async fn status_with_profile(http: &Client, store: &Store) -> TvStatus {
             .as_ref()
             .is_none_or(|a| a.avatar.is_empty() || a.name.is_empty());
         if needs_profile {
+            let _probe_guard = account_probe_lock().lock().await;
+            if current_session_epoch() != start_epoch {
+                return status(store);
+            }
+            st = status(store);
+            let still_needs = st
+                .account
+                .as_ref()
+                .is_none_or(|a| a.avatar.is_empty() || a.name.is_empty());
             let cooling_down = account_probe_backoff()
                 .read()
                 .await
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(60));
-            if !cooling_down {
+            if still_needs && !cooling_down {
                 if let Some(tok) = current_access_token(http, store).await {
                     if let Some(acct) = fetch_account_info(http, &tok).await {
-                        update_stored_account(store, &acct);
-                        clear_account_probe_backoff().await;
+                        if current_session_epoch() != start_epoch {
+                            return status(store);
+                        }
+                        update_stored_account(store, &acct, start_epoch);
+                        if !acct.name.is_empty() && !acct.avatar.is_empty() {
+                            clear_account_probe_backoff().await;
+                        } else {
+                            *account_probe_backoff().write().await = Some(Instant::now());
+                        }
                         st.account = Some(acct);
-                    } else {
+                    } else if current_session_epoch() == start_epoch {
                         *account_probe_backoff().write().await = Some(Instant::now());
                     }
                 }
@@ -279,6 +367,77 @@ pub async fn status_with_profile(http: &Client, store: &Store) -> TvStatus {
         }
     }
     st
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyOAuthStatus {
+    pub present: bool,
+}
+
+#[cfg(target_os = "windows")]
+fn legacy_google_credential() -> Option<keyring::Entry> {
+    keyring::Entry::new("vn.dmusic.app", "google-youtube").ok()
+}
+
+pub fn legacy_oauth_status(store: &Store) -> LegacyOAuthStatus {
+    let has_setting = ["google_oauth", "google_connected", "google_profile"]
+        .iter()
+        .any(|k| {
+            store
+                .setting(k)
+                .ok()
+                .flatten()
+                .is_some_and(|v| !v.is_null() && v != Value::Bool(false))
+        });
+    #[cfg(target_os = "windows")]
+    let has_keyring = legacy_google_credential()
+        .and_then(|e| e.get_password().ok())
+        .is_some_and(|s| !s.is_empty());
+    #[cfg(not(target_os = "windows"))]
+    let has_keyring = false;
+    LegacyOAuthStatus {
+        present: has_setting || has_keyring,
+    }
+}
+
+pub async fn disconnect_legacy_oauth(store: &Store) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(entry) = legacy_google_credential() {
+            if let Ok(raw) = entry.get_password() {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(rt) = parsed
+                        .get("refresh_token")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Ok(http) = build_client() {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(6),
+                                http.post(REVOKE_URL).form(&[("token", rt)]).send(),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => (),
+                Err(_) => return Err(AppError::Storage),
+            }
+        }
+    }
+    for key in [
+        "google_oauth",
+        "google_connected",
+        "google_profile",
+        "google_last_sync",
+        "google_subscription_ids",
+    ] {
+        store.set_setting(key, &Value::Null)?;
+    }
+    Ok(())
 }
 
 pub fn is_connected(store: &Store) -> bool {
@@ -430,16 +589,28 @@ pub async fn poll_login(store: &Store, device_code: &str) -> Result<TvPollResult
         .ok_or(AppError::AuthRequired)?
         .to_owned();
 
-    let account = fetch_account_info(&http, &access_token).await;
-    cache_token(&access_token).await;
+    let expires_in = v.get("expires_in").and_then(Value::as_u64);
+    cache_token(&access_token, expires_in).await;
     clear_account_probe_backoff().await;
+    // Save session first so login completes immediately without blocking up to 48s on optional profile probes.
     save_session(
         store,
         &StoredTvSession {
             refresh_token,
-            account: account.clone(),
+            account: None,
         },
     )?;
+    let epoch = current_session_epoch();
+    let account = tokio::time::timeout(
+        Duration::from_secs(3),
+        fetch_account_info(&http, &access_token),
+    )
+    .await
+    .ok()
+    .flatten();
+    if let Some(ref acct) = account {
+        update_stored_account(store, acct, epoch);
+    }
 
     Ok(TvPollResult {
         status: "approved".to_owned(),
@@ -474,8 +645,8 @@ fn tv_refresh_lock() -> &'static tokio::sync::Mutex<()> {
 async fn current_access_token(http: &Client, store: &Store) -> Option<String> {
     {
         let guard = tv_token_cache().read().await;
-        if let Some((tok, created)) = guard.as_ref() {
-            if created.elapsed() < ACCESS_TOKEN_TTL && !tok.is_empty() {
+        if let Some((tok, created, ttl)) = guard.as_ref() {
+            if created.elapsed() < *ttl && !tok.is_empty() {
                 return Some(tok.clone());
             }
         }
@@ -483,12 +654,13 @@ async fn current_access_token(http: &Client, store: &Store) -> Option<String> {
     let _refresh_guard = tv_refresh_lock().lock().await;
     {
         let guard = tv_token_cache().read().await;
-        if let Some((tok, created)) = guard.as_ref() {
-            if created.elapsed() < ACCESS_TOKEN_TTL && !tok.is_empty() {
+        if let Some((tok, created, ttl)) = guard.as_ref() {
+            if created.elapsed() < *ttl && !tok.is_empty() {
                 return Some(tok.clone());
             }
         }
     }
+    let session_epoch = current_session_epoch();
     let session = load_session(store)?;
     let body = json!({
         "client_id": TV_CLIENT_ID,
@@ -505,6 +677,9 @@ async fn current_access_token(http: &Client, store: &Store) -> Option<String> {
     .ok()?;
     let status = resp.status();
     let v: Value = resp.json().await.unwrap_or_default();
+    if current_session_epoch() != session_epoch {
+        return None;
+    }
     if !status.is_success() {
         if v.get("error").and_then(Value::as_str) == Some("invalid_grant") {
             let _ = delete_session(store);
@@ -516,7 +691,7 @@ async fn current_access_token(http: &Client, store: &Store) -> Option<String> {
     if tok.is_empty() {
         return None;
     }
-    cache_token(&tok).await;
+    cache_token(&tok, v.get("expires_in").and_then(Value::as_u64)).await;
     Some(tok)
 }
 
@@ -646,6 +821,10 @@ pub async fn search_suggestions(
         .await
         .map_err(|_| AppError::Timeout)?
         .map_err(|_| AppError::ProviderUnavailable)?;
+    if resp.status().as_u16() == 401 {
+        clear_token_cache().await;
+        return Ok(Vec::new());
+    }
     if !resp.status().is_success() {
         return Ok(Vec::new());
     }
@@ -805,7 +984,7 @@ async fn probe_account_endpoint(
     body["context"] = if is_web { web_context() } else { tv_context() };
     let url = format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false");
     let resp = tokio::time::timeout(
-        Duration::from_secs(8),
+        Duration::from_millis(2500),
         http.post(&url)
             .header("User-Agent", if is_web { WEB_UA } else { TV_UA })
             .header("Authorization", format!("Bearer {token}"))
@@ -823,6 +1002,11 @@ async fn probe_account_endpoint(
     .ok()?
     .ok()?;
     let status = resp.status();
+    if status.as_u16() == 401 {
+        clear_token_cache().await;
+        eprintln!("[yt_tv] probe {endpoint} web={is_web} status=401");
+        return None;
+    }
     if !status.is_success() {
         eprintln!("[yt_tv] probe {endpoint} web={is_web} status={}", status.as_u16());
         return None;
@@ -842,7 +1026,7 @@ async fn probe_account_endpoint(
 
 async fn probe_google_userinfo(http: &Client, token: &str) -> Option<TvAccount> {
     let resp = tokio::time::timeout(
-        Duration::from_secs(8),
+        Duration::from_millis(2500),
         http.get("https://www.googleapis.com/oauth2/v2/userinfo")
             .header("Authorization", format!("Bearer {token}"))
             .send(),
@@ -851,23 +1035,18 @@ async fn probe_google_userinfo(http: &Client, token: &str) -> Option<TvAccount> 
     .ok()?
     .ok()?;
     let status = resp.status();
+    if status.as_u16() == 401 {
+        clear_token_cache().await;
+        eprintln!("[yt_tv] userinfo status=401");
+        return None;
+    }
     if !status.is_success() {
         eprintln!("[yt_tv] userinfo status={}", status.as_u16());
         return None;
     }
     let v: Value = resp.json().await.ok()?;
-    let name = v
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    let handle = v
-        .get("email")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
+    let name = clean_account_text(v.get("name").and_then(Value::as_str).unwrap_or_default(), 80);
+    let handle = clean_account_text(v.get("email").and_then(Value::as_str).unwrap_or_default(), 120);
     let avatar = v
         .get("picture")
         .and_then(Value::as_str)
@@ -880,65 +1059,78 @@ async fn probe_google_userinfo(http: &Client, token: &str) -> Option<TvAccount> 
         })
         .filter(|u| u.len() <= 2048 && safe_artwork(u))
         .unwrap_or_default();
-    if name.is_empty() && avatar.is_empty() {
-        return None;
-    }
-    Some(TvAccount { name, handle, avatar })
+    valid_account(TvAccount { name, handle, avatar })
 }
 
 async fn fetch_account_info(http: &Client, token: &str) -> Option<TvAccount> {
-    let mut merged = TvAccount::default();
-    let probes: [(&str, bool, Value); 5] = [
-        ("account/accounts_list", false, json!({})),
-        ("account/account_menu", false, json!({})),
-        ("account/accounts_list", true, json!({})),
-        ("account/account_menu", true, json!({})),
-        ("browse", true, json!({ "browseId": "FEwhat_to_watch" })),
-    ];
-    for (endpoint, is_web, body) in probes {
-        if let Some(found) = probe_account_endpoint(http, token, endpoint, is_web, body).await {
-            merge_account_info(&mut merged, found);
+    let inner = async {
+        let mut merged = TvAccount::default();
+        let probes: [(&str, bool, Value); 5] = [
+            ("account/accounts_list", false, json!({})),
+            ("account/account_menu", false, json!({})),
+            ("account/accounts_list", true, json!({})),
+            ("account/account_menu", true, json!({})),
+            ("browse", true, json!({ "browseId": "FEwhat_to_watch" })),
+        ];
+        for (endpoint, is_web, body) in probes {
+            if let Some(found) = probe_account_endpoint(http, token, endpoint, is_web, body).await {
+                // Only keep fields from one consistent account hit (never overwrite/mix conflicting identities).
+                if merged.name.is_empty() && merged.avatar.is_empty() {
+                    merged = found;
+                } else if (merged.handle.is_empty() || found.handle.is_empty() || merged.handle == found.handle)
+                    && (merged.name.is_empty() || found.name.is_empty() || merged.name == found.name)
+                {
+                    merge_account_info(&mut merged, found);
+                }
+            }
+            if !merged.name.is_empty() && !merged.avatar.is_empty() {
+                break;
+            }
         }
-        if !merged.name.is_empty() && !merged.avatar.is_empty() {
-            break;
+        if merged.name.is_empty() || merged.avatar.is_empty() {
+            if let Some(found) = probe_google_userinfo(http, token).await {
+                if merged.name.is_empty() && merged.avatar.is_empty() {
+                    merged = found;
+                } else if (merged.handle.is_empty() || found.handle.is_empty() || merged.handle == found.handle)
+                    && (merged.name.is_empty() || found.name.is_empty() || merged.name == found.name)
+                {
+                    merge_account_info(&mut merged, found);
+                }
+            }
         }
-    }
-    if merged.name.is_empty() || merged.avatar.is_empty() {
-        if let Some(found) = probe_google_userinfo(http, token).await {
-            merge_account_info(&mut merged, found);
-        }
-    }
+        merged
+    };
+    let merged = tokio::time::timeout(Duration::from_secs(6), inner)
+        .await
+        .unwrap_or_default();
+    let result = valid_account(merged);
     eprintln!(
         "[yt_tv] account_info has_name={} has_avatar={}",
-        !merged.name.is_empty(),
-        !merged.avatar.is_empty()
+        result.as_ref().is_some_and(|a| !a.name.is_empty()),
+        result.as_ref().is_some_and(|a| !a.avatar.is_empty())
     );
-    if !merged.name.is_empty() || !merged.avatar.is_empty() {
-        Some(merged)
-    } else {
-        None
-    }
+    result
 }
 
 fn extract_account_fields(h: &Value) -> Option<TvAccount> {
-    let name = h
-        .get("accountName")
-        .or_else(|| h.get("name"))
-        .or_else(|| h.get("title"))
-        .or_else(|| h.get("displayName"))
-        .map(extract_text)
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    let handle = h
-        .get("channelHandle")
-        .or_else(|| h.get("handle"))
-        .or_else(|| h.get("accountByline"))
-        .or_else(|| h.get("email"))
-        .map(extract_text)
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
+    let name = clean_account_text(
+        &h.get("accountName")
+            .or_else(|| h.get("name"))
+            .or_else(|| h.get("title"))
+            .or_else(|| h.get("displayName"))
+            .map(extract_text)
+            .unwrap_or_default(),
+        80,
+    );
+    let handle = clean_account_text(
+        &h.get("channelHandle")
+            .or_else(|| h.get("handle"))
+            .or_else(|| h.get("accountByline"))
+            .or_else(|| h.get("email"))
+            .map(extract_text)
+            .unwrap_or_default(),
+        120,
+    );
     let avatar = h
         .get("accountPhoto")
         .or_else(|| h.get("photo"))
@@ -947,52 +1139,57 @@ fn extract_account_fields(h: &Value) -> Option<TvAccount> {
         .or_else(|| h.get("image"))
         .and_then(best_json_thumb)
         .unwrap_or_default();
-    if name.is_empty() && avatar.is_empty() {
-        None
-    } else {
-        Some(TvAccount { name, handle, avatar })
-    }
+    valid_account(TvAccount { name, handle, avatar })
 }
 
 fn parse_account_info(v: &Value) -> Option<TvAccount> {
-    let mut merged = TvAccount::default();
-    // Prefer explicitly selected accountItem in accounts_list responses first.
+    // If any accountItem explicitly marks isSelected=true, strictly return that account alone
+    // (never borrow avatar/name from unselected sibling accounts!).
     let mut account_items = Vec::new();
     find_all(v, "accountItem", &mut account_items);
-    for h in account_items.iter().copied().filter(|node| node.get("isSelected").and_then(Value::as_bool) == Some(true)) {
-        if let Some(found) = extract_account_fields(h) {
-            merge_account_info(&mut merged, found);
+    let selected_items: Vec<&Value> = account_items
+        .iter()
+        .copied()
+        .filter(|node| node.get("isSelected").and_then(Value::as_bool) == Some(true))
+        .collect();
+    if !selected_items.is_empty() {
+        for h in selected_items {
+            if let Some(found) = extract_account_fields(h) {
+                return Some(found);
+            }
         }
+        return None;
     }
-    if !merged.name.is_empty() && !merged.avatar.is_empty() {
-        return Some(merged);
-    }
+
     for key in [
         "activeAccountHeaderRenderer",
         "googleAccountHeaderRenderer",
-        "accountItem",
         "accountItemRenderer",
         "topbarMenuButtonRenderer",
         "profileCardRenderer",
-        "channelHeaderRenderer",
-        "accountSectionListRenderer",
     ] {
         let mut nodes = Vec::new();
         find_all(v, key, &mut nodes);
         for h in nodes {
-            if let Some(found) = extract_account_fields(h) {
-                merge_account_info(&mut merged, found);
+            if h.get("isSelected").and_then(Value::as_bool) == Some(false) {
+                continue;
             }
-            if !merged.name.is_empty() && !merged.avatar.is_empty() {
-                return Some(merged);
+            if let Some(found) = extract_account_fields(h) {
+                return Some(found);
             }
         }
     }
-    if !merged.name.is_empty() || !merged.avatar.is_empty() {
-        Some(merged)
-    } else {
-        None
+
+    // Only accept unmarked accountItem entries when no selection flag exists at all.
+    for h in account_items {
+        if h.get("isSelected").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        if let Some(found) = extract_account_fields(h) {
+            return Some(found);
+        }
     }
+    None
 }
 
 // ───────────────────────── Public TV Feeds ─────────────────────────
@@ -1128,42 +1325,49 @@ pub async fn tv_history(
     store: &Store,
     continuation: Option<&str>,
 ) -> Result<YtFeedResult> {
-    let is_initial = continuation.is_none_or(str::is_empty);
-    let (mut videos, mut next_cont) = if is_initial {
-        match fetch_tv_pages(http, store, json!({ "browseId": "FEhistory" }), 2, 24).await {
-            Ok(res) => res,
-            Err(err) => {
-                eprintln!("[yt_tv] tv_history TVHTML5 error={err:?}");
-                (Vec::new(), None)
+    let Some(tok) = continuation.filter(|c| !c.is_empty()) else {
+        let mut tv_err: Option<AppError> = None;
+        let (mut videos, mut next_cont) =
+            match fetch_tv_pages(http, store, json!({ "browseId": "FEhistory" }), 2, 24).await {
+                Ok(res) => res,
+                Err(err) => {
+                    eprintln!("[yt_tv] tv_history TVHTML5 error={err:?}");
+                    tv_err = Some(err);
+                    (Vec::new(), None)
+                }
+            };
+        let tv_count = videos.len();
+        let mut web_count = 0;
+        if videos.is_empty() {
+            match web_browse_authed(http, store, json!({ "browseId": "FEhistory" })).await {
+                Ok(resp) => {
+                    let (web_videos, web_cont) = parse_tv_page(&resp);
+                    web_count = web_videos.len();
+                    videos = web_videos;
+                    next_cont = web_cont;
+                }
+                Err(web_err) => {
+                    eprintln!("[yt_tv] tv_history WEB fallback error={web_err:?}");
+                    if let Some(err) = tv_err {
+                        return Err(err);
+                    }
+                    return Err(web_err);
+                }
             }
         }
-    } else {
-        let tok = continuation.unwrap_or_default();
-        match tv_browse_authed(http, store, json!({ "continuation": tok })).await {
-            Ok(resp) => parse_tv_page(&resp),
-            Err(err) => {
-                eprintln!("[yt_tv] tv_history continuation TVHTML5 error={err:?}");
-                (Vec::new(), None)
-            }
-        }
+        eprintln!("[yt_tv] tv_history tv_count={tv_count} web_count={web_count}");
+        return Ok(YtFeedResult {
+            videos,
+            channels: Vec::new(),
+            source: CacheSource::Live,
+            continuation: next_cont,
+            feed_origin: Some("tv_history".to_owned()),
+        });
     };
-    let tv_count = videos.len();
-    let mut web_count = 0;
-    if videos.is_empty() {
-        let body = match continuation.filter(|c| !c.is_empty()) {
-            Some(tok) => json!({ "continuation": tok }),
-            None => json!({ "browseId": "FEhistory" }),
-        };
-        if let Ok(resp) = web_browse_authed(http, store, body).await {
-            let (web_videos, web_cont) = parse_tv_page(&resp);
-            web_count = web_videos.len();
-            if !web_videos.is_empty() {
-                videos = web_videos;
-                next_cont = web_cont;
-            }
-        }
-    }
-    eprintln!("[yt_tv] tv_history tv_count={tv_count} web_count={web_count}");
+
+    // Never pass a TVHTML5 continuation token to the WEB client; propagate error so UI can retry.
+    let resp = tv_browse_authed(http, store, json!({ "continuation": tok })).await?;
+    let (videos, next_cont) = parse_tv_page(&resp);
     Ok(YtFeedResult {
         videos,
         channels: Vec::new(),
@@ -1174,12 +1378,24 @@ pub async fn tv_history(
 }
 
 pub async fn sync_subscriptions(http: &Client, store: &Store) -> Result<Vec<Subscription>> {
+    let start_epoch = current_session_epoch();
     let resp = tv_browse_authed(http, store, json!({ "browseId": "FEsubscriptions" })).await?;
-    if let Some(tok) = current_access_token(http, store).await {
-        clear_account_probe_backoff().await;
-        if let Some(acct) = fetch_account_info(http, &tok).await {
-            update_stored_account(store, &acct);
+    if current_session_epoch() != start_epoch {
+        return Err(AppError::AuthRequired);
+    }
+    let needs_profile = status(store)
+        .account
+        .as_ref()
+        .is_none_or(|a| a.avatar.is_empty() || a.name.is_empty());
+    if needs_profile {
+        if let Some(tok) = current_access_token(http, store).await {
+            if let Some(acct) = fetch_account_info(http, &tok).await {
+                update_stored_account(store, &acct, start_epoch);
+            }
         }
+    }
+    if current_session_epoch() != start_epoch {
+        return Err(AppError::AuthRequired);
     }
     let extracted = parse_tv_subscribed_channels(&resp);
     if extracted.is_empty() {
@@ -2026,5 +2242,26 @@ mod tests {
         assert_eq!(acct.name, "Brand Active");
         assert_eq!(acct.handle, "@brandactive");
         assert_eq!(acct.avatar, "https://yt3.ggpht.com/brand=s88");
+    }
+
+    #[test]
+    fn selected_account_missing_avatar_never_borrows_from_unselected_account() {
+        let payload = json!({
+            "contents": [{
+                "accountItem": {
+                    "accountName": { "runs": [{ "text": "Wrong Unselected" }] },
+                    "accountPhoto": { "thumbnails": [{ "url": "https://yt3.ggpht.com/wrong=s88", "width": 88 }] },
+                    "isSelected": false
+                }
+            }, {
+                "accountItem": {
+                    "accountName": { "runs": [{ "text": "Selected No Photo" }] },
+                    "isSelected": true
+                }
+            }]
+        });
+        let acct = parse_account_info(&payload).unwrap();
+        assert_eq!(acct.name, "Selected No Photo");
+        assert!(acct.avatar.is_empty());
     }
 }

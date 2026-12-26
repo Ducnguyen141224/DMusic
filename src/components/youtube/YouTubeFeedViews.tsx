@@ -21,6 +21,8 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { useBackHandler } from "../../backNavigation";
 import type {
   Subscription,
   YtChannel,
@@ -266,11 +268,19 @@ export function YouTubeCardContextMenu({
     };
   }, [menu, onClose]);
 
-  if (!menu) return null;
-  const clampedX = Math.min(menu.x, window.innerWidth - 220);
-  const clampedY = Math.min(menu.y, window.innerHeight - 160);
+  useBackHandler(() => {
+    if (!menu) return false;
+    onClose();
+    return true;
+  });
 
-  return (
+  if (!menu || typeof document === "undefined") return null;
+  const rawX = Number.isFinite(menu.x) ? menu.x : 8;
+  const rawY = Number.isFinite(menu.y) ? menu.y : 8;
+  const clampedX = Math.min(rawX, window.innerWidth - 220);
+  const clampedY = Math.min(rawY, window.innerHeight - 160);
+
+  return createPortal(
     <div
       className="yt-st-ctx-menu"
       role="menu"
@@ -309,7 +319,8 @@ export function YouTubeCardContextMenu({
       >
         <Copy size={14} /> Sao chép liên kết
       </button>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -1012,8 +1023,8 @@ export function YouTubeHistoryView({
             <button
               type="button"
               className="yt-st-icon-btn"
-              aria-label={`Xóa ${v.title} khỏi lịch sử`}
-              title="Xóa khỏi lịch sử"
+              aria-label={`Xóa ${v.title} khỏi lịch sử thiết bị`}
+              title="Xóa khỏi lịch sử thiết bị"
               onClick={() => onRemoveWatch(v.id)}
             >
               <X size={15} />
@@ -1168,6 +1179,9 @@ export function YouTubeHistoryView({
         </div>
 
         <div className="yt-st-history-actions">
+          <p className="yt-st-history-scope-note muted">
+            Các nút xóa dưới đây chỉ xóa trên thiết bị này, không xóa lịch sử trên tài khoản YouTube.
+          </p>
           {onRefresh && (
             <button
               type="button"
@@ -1181,7 +1195,7 @@ export function YouTubeHistoryView({
           )}
           <button type="button" className="yt-st-pill-btn is-block" onClick={onClearWatch}>
             <Trash2 size={15} />
-            <span>Xóa toàn bộ lịch sử xem</span>
+            <span>Xóa lịch sử trên thiết bị</span>
           </button>
           <button type="button" className="yt-st-pill-btn is-block" onClick={onTogglePaused}>
             {paused ? <Play size={15} /> : <Pause size={15} />}

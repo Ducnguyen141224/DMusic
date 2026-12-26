@@ -386,6 +386,16 @@ async fn yt_tv_disconnect(store: State<'_, Store>) -> Result<()> {
 }
 
 #[tauri::command]
+fn yt_legacy_oauth_status(store: State<'_, Store>) -> Result<yt_tv::LegacyOAuthStatus> {
+    Ok(yt_tv::legacy_oauth_status(&store))
+}
+
+#[tauri::command]
+async fn yt_legacy_oauth_disconnect(store: State<'_, Store>) -> Result<()> {
+    yt_tv::disconnect_legacy_oauth(&store).await
+}
+
+#[tauri::command]
 async fn yt_tv_sync_channels(
     yt: State<'_, YouTube>,
     store: State<'_, Store>,
@@ -985,6 +995,8 @@ pub fn run() {
             yt_tv_start_login,
             yt_tv_poll_login,
             yt_tv_disconnect,
+            yt_legacy_oauth_status,
+            yt_legacy_oauth_disconnect,
             yt_tv_sync_channels,
             youtube_comments,
             youtube_search_suggestions,

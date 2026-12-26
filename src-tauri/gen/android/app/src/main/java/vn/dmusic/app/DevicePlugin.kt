@@ -255,7 +255,13 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                 .build()
             targetPlayer.setPlaybackSpeed(1.0f)
             targetPlayer.volume = 1.0f
-            targetPlayer.setMediaItem(item)
+            val isLive = args.optBoolean("live")
+            val startPosMs = if (!isLive) (args.optDouble("startPositionSec", 0.0) * 1000.0).toLong() else 0L
+            if (startPosMs > 2000L) {
+                targetPlayer.setMediaItem(item, startPosMs)
+            } else {
+                targetPlayer.setMediaItem(item)
+            }
             targetPlayer.shuffleModeEnabled = false
             targetPlayer.prepare()
             targetPlayer.play()

@@ -1303,8 +1303,21 @@ export default function App() {
       localStorage.setItem("dmusic-playlists", JSON.stringify(playlists));
   }, [playlists]);
   useEffect(() => {
-    document.documentElement.dataset.effects = reduced ? "reduced" : "full";
+    const syncEffects = () => {
+      const systemReduced =
+        typeof matchMedia === "function" &&
+        matchMedia("(prefers-reduced-motion: reduce)").matches;
+      document.documentElement.dataset.effects =
+        reduced || systemReduced ? "reduced" : "full";
+    };
+    syncEffects();
     localStorage.setItem("dmusic-reduced-effects", JSON.stringify(reduced));
+    const media =
+      typeof matchMedia === "function"
+        ? matchMedia("(prefers-reduced-motion: reduce)")
+        : null;
+    media?.addEventListener("change", syncEffects);
+    return () => media?.removeEventListener("change", syncEffects);
   }, [reduced]);
   useEffect(() => {
     document.documentElement.dataset.aura = auraTheme;
@@ -3745,17 +3758,22 @@ export default function App() {
           <div className="settings-group">
             <h2>Chủ đề ánh sáng Aura</h2>
             <p>
-              Chọn từ 12 bảng màu đa sắc hoặc tự pha bất kỳ màu nào với hiệu ứng sóng khúc xạ{" "}
-              <strong>sweepPage</strong>.
+              Chọn từ 12 bảng màu đa sắc hoặc tự pha bất kỳ màu nào với hiệu ứng sóng khúc xạ mượt mà.
             </p>
             <div className="aura-picker-grid">
               {AURA_THEME_LIST.map((t) => (
                 <button
                   key={t.id}
                   type="button"
+                  aria-pressed={auraTheme === t.id}
                   className={`aura-theme-card ${auraTheme === t.id ? "is-active" : ""}`}
                   onClick={(e) => changeAura(t.id, e.currentTarget)}
                 >
+                  {auraTheme === t.id && (
+                    <span className="aura-active-badge" aria-hidden="true">
+                      Đang dùng
+                    </span>
+                  )}
                   <span className="aura-swatches">
                     {t.swatchColors.map((hex, i) => (
                       <i key={i} style={{ background: hex }} />
@@ -3848,7 +3866,7 @@ export default function App() {
             <div className="setting-row">
               <span>
                 <strong>Kính động trực tiếp (Live Glass)</strong>
-                <small>Khúc xạ quang học theo thời gian thực cho các bề mặt kính.</small>
+                <small>Áp dụng cho thẻ xem trước / hiệu ứng kính động (4 panel khung dùng opt-in tĩnh để tiết kiệm GPU).</small>
               </span>
               <GlassSwitch
                 label="Kính động trực tiếp (Live Glass)"
@@ -4817,7 +4835,11 @@ export default function App() {
                 aria-label="Tìm bài hát, nghệ sĩ"
                 size="md"
                 value={query}
-                placeholder="Tìm bài hát, nghệ sĩ hoặc dán link SoundCloud..."
+                placeholder={
+                  android
+                    ? "Tìm nhạc hoặc dán link..."
+                    : "Tìm bài hát, nghệ sĩ hoặc dán link SoundCloud..."
+                }
                 clearable
                 clearLabel="Xóa tìm kiếm"
                 start={<Search size={18} />}

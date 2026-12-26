@@ -225,6 +225,23 @@
 .dmusic-glass-input {
   max-width: 100%;
 }
+.dmusic-glass-input input {
+  text-overflow: ellipsis;
+}
+.aura-theme-card {
+  position: relative;
+}
+.aura-active-badge {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.92);
+  color: #16111c;
+}
 
 /* High-contrast active label on light GlassTabs pills */
 .content-tabs [role="radio"][aria-checked="true"],
@@ -1478,8 +1495,11 @@
     margin-right: -11px;
     padding-right: 11px;
   }
+  .studio-toolbar .content-tabs {
+    padding-inline: 4px 6px;
+  }
   .studio-toolbar .content-tabs [role="radio"] {
-    padding: 0 11px;
+    padding: 0 12px;
     font-size: 12px;
   }
   .mobile-nav-glass > button {

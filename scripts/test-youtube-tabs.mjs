@@ -22,14 +22,17 @@ runInNewContext(outputText, {
 const {
   MAX_YT_TABS,
   addTab,
+  advancePlayingVideo,
   closeTab,
   createInitialTabsState,
   goBackInActiveTab,
   goForwardInActiveTab,
   navigateActiveTab,
   parseYouTubeUrlInput,
+  saveVideoPosition,
   selectTab,
   setPlayingTab,
+  tryAddTab,
   updateTabMeta,
 } = mod.exports;
 
@@ -140,4 +143,76 @@ test("parseYouTubeUrlInput handles watch, youtu.be, live, shorts, channel, and @
   });
   assert.equal(parseYouTubeUrlInput("nhạc lofi chill"), null);
   assert.equal(parseYouTubeUrlInput("https://example.com/watch?v=dQw4w9WgXcQ"), null);
+});
+
+test("W02: navigating playing watch tab to channel/search/home keeps playingVideo alive", () => {
+  let st = createInitialTabsState("t1");
+  const vidA = sampleVideo("vidAAAAAAA1", "Video A");
+  st = navigateActiveTab(st, { kind: "watch", video: vidA });
+  st = setPlayingTab(st, "t1");
+  assert.equal(st.playingVideo?.id, "vidAAAAAAA1");
+
+  st = navigateActiveTab(st, { kind: "channel", channelId: "UC_x5XG1OV2P6uZZ5FSM9Ttw", channelName: "Ch" });
+  assert.equal(st.playingTabId, null);
+  assert.equal(st.playingVideo?.id, "vidAAAAAAA1");
+
+  st = navigateActiveTab(st, { kind: "search", query: "lofi", searchKind: "videos" });
+  assert.equal(st.playingVideo?.id, "vidAAAAAAA1");
+
+  // Only explicit close clears playingVideo
+  st = setPlayingTab(st, null);
+  assert.equal(st.playingVideo, null);
+});
+
+test("W03: autoplay advances playing owner tab without hijacking active Search tab", () => {
+  let st = createInitialTabsState("t1");
+  const vidA = sampleVideo("vidAAAAAAA1", "Video A");
+  const vidB = sampleVideo("vidBBBBBBB2", "Video B");
+  st = navigateActiveTab(st, { kind: "watch", video: vidA });
+  st = setPlayingTab(st, "t1");
+  st = addTab(st, { kind: "search", query: "tin tức", searchKind: "videos" }, true, "t2");
+  assert.equal(st.activeTabId, "t2");
+
+  st = advancePlayingVideo(st, vidB);
+  assert.equal(st.activeTabId, "t2");
+  assert.equal(st.tabs[1].route.kind, "search");
+  assert.equal(st.tabs[1].route.query, "tin tức");
+  assert.equal(st.tabs[0].route.kind, "watch");
+  assert.equal(st.tabs[0].route.video.id, "vidBBBBBBB2");
+  assert.equal(st.playingTabId, "t1");
+  assert.equal(st.playingVideo?.id, "vidBBBBBBB2");
+});
+
+test("W10: per-video positions prevent Back/Forward from leaking another video's timestamp", () => {
+  let st = createInitialTabsState("t1");
+  const vidA = sampleVideo("vidAAAAAAA1", "Video A");
+  const vidB = sampleVideo("vidBBBBBBB2", "Video B");
+  st = navigateActiveTab(st, { kind: "watch", video: vidA });
+  st = setPlayingTab(st, "t1");
+  st = saveVideoPosition(st, vidA.id, 90);
+
+  st = navigateActiveTab(st, { kind: "watch", video: vidB });
+  st = setPlayingTab(st, "t1");
+  st = saveVideoPosition(st, vidB.id, 12);
+
+  st = goBackInActiveTab(st);
+  assert.equal(st.tabs[0].route.kind, "watch");
+  assert.equal(st.tabs[0].route.video.id, vidA.id);
+  assert.equal(st.tabs[0].resumeTime, 90);
+
+  st = goForwardInActiveTab(st);
+  assert.equal(st.tabs[0].route.video.id, vidB.id);
+  assert.equal(st.tabs[0].resumeTime, 12);
+});
+
+test("W16: tryAddTab reports added=false cleanly when MAX_YT_TABS is reached", () => {
+  let st = createInitialTabsState("t0");
+  for (let i = 1; i < MAX_YT_TABS; i++) {
+    const r = tryAddTab(st, { kind: "section", section: "home" }, false, `t${i}`);
+    assert.equal(r.added, true);
+    st = r.state;
+  }
+  const extra = tryAddTab(st, { kind: "watch", video: sampleVideo("vidCCCCCCC3", "Extra") }, false);
+  assert.equal(extra.added, false);
+  assert.equal(extra.state.tabs.length, MAX_YT_TABS);
 });

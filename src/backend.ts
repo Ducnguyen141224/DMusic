@@ -510,6 +510,8 @@ export const backend = {
   ytTvPollLogin: (deviceCode: string) =>
     invoke<YtTvPollResult>("yt_tv_poll_login", { deviceCode }),
   ytTvDisconnect: () => invoke<void>("yt_tv_disconnect"),
+  ytLegacyOAuthStatus: () => invoke<{ present: boolean }>("yt_legacy_oauth_status"),
+  ytLegacyOAuthDisconnect: () => invoke<void>("yt_legacy_oauth_disconnect"),
   ytTvSyncChannels: () => invoke<Subscription[]>("yt_tv_sync_channels"),
   ytComments: (id: string, continuation?: string | null, sort: "top" | "newest" = "top") =>
     invoke<YtCommentPage>("youtube_comments", {
@@ -567,8 +569,8 @@ export const backend = {
       ? { ...payload, sleepEpoch: androidSleepFence.capture() } : payload,
   }).then(state => { androidSleepFence.observe(state?.sleepEpoch); return state; }),
   startPlayer: (tracks: Track[], id: string, update = false) => invoke<void>("start_native_playback", { tracks, id, update }),
-  startVideo: (track: Track, playback: VideoPlayback, live: boolean, show: boolean, sleepEpoch: number) =>
-    invoke<{ started: boolean; sleepEpoch: number }>("start_native_video", { track, url: playback.url, kind: playback.kind, live, show, sleepEpoch })
+  startVideo: (track: Track, playback: VideoPlayback, live: boolean, show: boolean, sleepEpoch: number, startPositionSec = 0) =>
+    invoke<{ started: boolean; sleepEpoch: number }>("start_native_video", { track, url: playback.url, kind: playback.kind, live, show, sleepEpoch, startPositionSec })
       .then(reply => { androidSleepFence.observe(reply.sleepEpoch); return reply.started; }),
   saveBackup: () => invoke<boolean>("save_library_backup"),
   ytSubscriptionsFeed: (refresh = false, includeShorts = false) =>

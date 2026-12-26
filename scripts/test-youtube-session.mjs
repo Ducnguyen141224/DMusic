@@ -176,7 +176,7 @@ try {
     const footer = page.locator("footer.player");
     if (mobile) {
       // Contract test for unified Android inline Media3 Watch UI & surface hole-punch sync.
-      await expect(page.locator(".yt-watch-page .yt-player-slot")).toBeVisible();
+      await expect(page.locator(".yt-st-watch-layout .yt-player-slot")).toBeVisible();
       await expect(page.locator(".yt-player-portal-host .yt-player-stage .yt-native-surface")).toBeVisible();
       await expect(page.locator("video.yt-video-el")).toHaveCount(0);
       await expect(page.locator("html")).toHaveClass(/yt-native-hole/);
@@ -205,7 +205,7 @@ try {
       await expect(page.locator(".widget-deck-section")).toContainText("Video kiểm tra 1");
       await expect(footer.locator(".player-track-info strong")).toHaveText("Video kiểm tra 1");
       await footer.locator(".player-art").click();
-      await expect(page.locator(".yt-watch-page")).toBeVisible();
+      await expect(page.locator(".yt-st-watch-layout")).toBeVisible();
       assert.equal(await page.evaluate(() => window.sessionCommands.filter(c => c === "start_native_video").length), 1);
       await page.locator(".yt-player-stage button[aria-label='Quay lại']").click({ force: true });
       await page.getByRole("button", { name: "Đóng trình phát thu nhỏ", exact: true }).click({ force: true });
@@ -224,7 +224,7 @@ try {
     await video.evaluate(v => { window.sessionVideo = v; });
     const requests = await page.evaluate(() => window.sessionCommands.filter(c => c === "request_video_playback").length);
     const before = await video.evaluate(v => v.currentTime);
-    await (mobile ? page.locator(".yt-player-stage").getByRole("button", { name: "Quay lại", exact: true }) : page.locator(".yt-watch-topbar").getByRole("button", { name: "Quay lại", exact: true })).click({ force: true });
+    await (mobile ? page.locator(".yt-player-stage").getByRole("button", { name: "Quay lại", exact: true }) : page.getByRole("button", { name: "Thu nhỏ trình phát", exact: true })).click({ force: true });
     await expect(page.locator(".yt-player-portal-host")).toHaveClass(/is-minimized/);
     for (const tab of ["Trang chủ", "Widget", "YouTube", "Trang chủ"]) {
       await nav.getByRole("button", { name: mobile && tab === "Trang chủ" ? "Trang chủ" : new RegExp(`^${tab}`) }).click();
@@ -240,46 +240,37 @@ try {
       await expect.poll(() => video.evaluate(v => !v.paused)).toBe(true);
     }
     await footer.locator(".player-art").click();
-    await expect(page.locator(".yt-watch-page")).toBeVisible();
+    await expect(page.locator(".yt-st-watch-layout")).toBeVisible();
     assert(await video.evaluate(v => v === window.sessionVideo));
     if (!mobile) {
-      await expect(page.locator(".yt-watch-topbar .back-link")).toHaveCount(1);
-      await expect(page.locator(".yt-watch-topbar .back-link")).toHaveText("Quay lại");
-      const watchSearch = page.locator(".yt-watch-topbar .yt-watch-search");
+      const watchSearch = page.locator(".yt-st-header .yt-st-search-form");
       await expect(watchSearch).toBeVisible();
-      const [backBox, searchBox] = await Promise.all([
-        page.locator(".yt-watch-topbar .back-link").boundingBox(),
-        watchSearch.boundingBox(),
-      ]);
-      const gap = backBox && searchBox ? searchBox.x - (backBox.x + backBox.width) : -1;
-      assert(
-        gap >= 8 && gap <= 28,
-        `Desktop watch search bar should sit right next to Quay lại (${JSON.stringify({ backBox, searchBox, gap })})`,
-      );
       const ytWatchSearch = watchSearch.locator("input");
       await ytWatchSearch.fill("lofi");
       if (live) {
         const option = watchSearch.getByRole("option", { name: "lofi đề xuất" });
         await expect(option).toBeVisible();
         await ytWatchSearch.press("Tab");
+        await page.keyboard.press("Tab");
+        await page.keyboard.press("Tab");
         await expect(option).toBeFocused();
         await option.press("Enter");
       } else {
         await ytWatchSearch.press("Enter");
       }
       await expect(page.locator(".yt-player-portal-host")).toHaveClass(/is-minimized/);
-      await expect(page.locator(".yt-watch-page")).toHaveCount(0);
+      await expect(page.locator(".yt-st-watch-layout")).toHaveCount(0);
       assert(await video.evaluate(v => v === window.sessionVideo && !v.paused));
       await footer.locator(".player-art").click();
-      await expect(page.locator(".yt-watch-page")).toBeVisible();
+      await expect(page.locator(".yt-st-watch-layout")).toBeVisible();
       await page.getByRole("textbox", { name: "Tìm bài hát, nghệ sĩ", exact: true }).fill("kiểm tra");
       await expect(page.locator(".yt-player-portal-host")).toHaveClass(/is-minimized/);
       assert(await video.evaluate(v => v === window.sessionVideo && !v.paused));
       await footer.locator(".player-art").click();
       await expect(page.getByRole("textbox", { name: "Tìm bài hát, nghệ sĩ", exact: true })).toHaveValue("");
-      await expect(page.locator(".yt-watch-page")).toBeVisible();
+      await expect(page.locator(".yt-st-watch-layout")).toBeVisible();
     } else {
-      await expect(page.locator(".yt-watch-topbar .yt-watch-search")).toBeHidden();
+      await expect(page.locator(".yt-st-header .yt-st-search-form")).toBeVisible();
     }
     assert.equal(await page.evaluate(() => window.sessionCommands.filter(c => c === "request_video_playback").length), requests, "Restoring video fetched a new stream");
     await footer.locator(".transport-play").click();

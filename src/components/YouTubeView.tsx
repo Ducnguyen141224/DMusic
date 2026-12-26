@@ -79,14 +79,18 @@ import {
 } from "../youtubeExtras";
 import {
   addTab,
+  advancePlayingVideo,
   closeTab,
   createInitialTabsState,
   goBackInActiveTab,
   goForwardInActiveTab,
+  MAX_YT_TABS,
   navigateActiveTab,
   parseYouTubeUrlInput,
+  saveVideoPosition,
   selectTab,
   setPlayingTab,
+  tryAddTab,
   updateTabMeta,
   type YouTubeTabsState,
   type YtSection,
@@ -226,14 +230,13 @@ export const YouTubeView = memo(function YouTubeView({
   const playingTabObj = tabsState.playingTabId
     ? tabsState.tabs.find((t) => t.id === tabsState.playingTabId)
     : undefined;
-  const watching: YtVideo | null =
-    playingTabObj && playingTabObj.route.kind === "watch"
-      ? playingTabObj.route.video
-      : null;
+  const watching: YtVideo | null = tabsState.playingVideo;
   const watchingOnActiveTab =
     Boolean(watching) &&
-    currentTab.id === playingTabObj?.id &&
-    route.kind === "watch";
+    route.kind === "watch" &&
+    route.video.id === watching?.id;
+  const [legacyOAuthPresent, setLegacyOAuthPresent] = useState(false);
+  const channelInFlightRef = useRef<Set<string>>(new Set());
 
   const [isMobile, setIsMobile] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth <= 760 : false,
@@ -473,13 +476,15 @@ export const YouTubeView = memo(function YouTubeView({
       return;
     }
     try {
-      const [list, tv] = await Promise.all([
+      const [list, tv, legacy] = await Promise.all([
         backend.subscriptions(),
         backend.ytTvStatus().catch(() => null),
+        backend.ytLegacyOAuthStatus().catch(() => null),
       ]);
       if (tvAccountEpochRef.current === accountEpoch) {
         setSubscriptions(Array.isArray(list) ? list : []);
         if (tv) setTvStatus(tv);
+        if (legacy) setLegacyOAuthPresent(Boolean(legacy.present));
       }
     } catch (e) {
       if (tvAccountEpochRef.current === accountEpoch) onNotify(backendMessage(e));
@@ -582,24 +587,21 @@ export const YouTubeView = memo(function YouTubeView({
   );
 
   const withSavedResumeTime = useCallback((state: YouTubeTabsState): YouTubeTabsState => {
-    const pTabId = state.playingTabId;
-    if (!pTabId) return state;
+    const pv = state.playingVideo;
+    if (!pv) return state;
     const snap = youtubeTimeStore.getSnapshot();
     if (snap.position > 2 && Number.isFinite(snap.position)) {
-      return updateTabMeta(state, pTabId, { resumeTime: Math.floor(snap.position) });
+      return saveVideoPosition(state, pv.id, snap.position);
     }
     return state;
   }, []);
 
   const persistCurrentPlayingWatchProgress = useCallback(() => {
-    const pTabId = tabsStateRef.current.playingTabId;
-    if (!pTabId) return;
+    const pv = tabsStateRef.current.playingVideo;
+    if (!pv) return;
     const snap = youtubeTimeStore.getSnapshot();
     if (snap.position > 2 && Number.isFinite(snap.position)) {
-      const pTab = tabsStateRef.current.tabs.find((t) => t.id === pTabId);
-      if (pTab && pTab.route.kind === "watch") {
-        recordLocalWatch(pTab.route.video, Math.floor(snap.position));
-      }
+      recordLocalWatch(pv, Math.floor(snap.position));
     }
   }, [recordLocalWatch]);
 
@@ -897,10 +899,14 @@ export const YouTubeView = memo(function YouTubeView({
   const fetchChannelIntoState = useCallback(
     async (channelIdOrUrl: string, refresh = false) => {
       if (!channelIdOrUrl) return;
+      const inflightKey = `${channelIdOrUrl}:${refresh ? "1" : "0"}`;
+      if (!refresh && channelInFlightRef.current.has(inflightKey)) return;
+      channelInFlightRef.current.add(inflightKey);
       const request = ++channelReqRef.current;
       setChannelError("");
       setChannelLoading(true);
       if (!native) {
+        channelInFlightRef.current.delete(inflightKey);
         const match =
           DEMO_VIDEOS.find((v) => v.channelId === channelIdOrUrl) ??
           DEMO_VIDEOS[0];
@@ -941,6 +947,7 @@ export const YouTubeView = memo(function YouTubeView({
       } catch (e) {
         if (request === channelReqRef.current) setChannelError(backendMessage(e));
       } finally {
+        channelInFlightRef.current.delete(inflightKey);
         if (request === channelReqRef.current) setChannelLoading(false);
       }
     },
@@ -1203,8 +1210,25 @@ export const YouTubeView = memo(function YouTubeView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [watching?.id]);
 
+  function autoplayNextVideo(nextVideo: YtVideo) {
+    openVideoEpoch.current = androidSleepFence.capture();
+    persistCurrentPlayingWatchProgress();
+    const cur = tabsStateRef.current.playingVideo;
+    if (cur && cur.id !== nextVideo.id) {
+      watchHistoryRef.current = [...watchHistoryRef.current.slice(-19), cur];
+      setHasPrevVideo(true);
+    }
+    setTabsState((prev) => advancePlayingVideo(withSavedResumeTime(prev), nextVideo));
+    recordLocalWatch(nextVideo, 0);
+  }
+
   function openWatchInBackgroundTab(video: YtVideo) {
-    setTabsState((prev) => addTab(prev, { kind: "watch", video }, false));
+    const res = tryAddTab(tabsStateRef.current, { kind: "watch", video }, false);
+    if (!res.added) {
+      onNotify(`Đã đạt giới hạn ${MAX_YT_TABS} tab YouTube.`);
+      return;
+    }
+    setTabsState(res.state);
     onNotify(`Đã mở "${video.title}" trong tab mới.`);
   }
 
@@ -1295,6 +1319,10 @@ export const YouTubeView = memo(function YouTubeView({
   function handleNewTab() {
     setWatchDrawerOpen(false);
     setSuggestOpen(false);
+    if (tabsStateRef.current.tabs.length >= MAX_YT_TABS) {
+      onNotify(`Đã đạt giới hạn ${MAX_YT_TABS} tab YouTube.`);
+      return;
+    }
     if (watching && !minimized) {
       persistCurrentPlayingWatchProgress();
       setMinimized(true);
@@ -1320,11 +1348,14 @@ export const YouTubeView = memo(function YouTubeView({
         setMinimized(false);
         onScrollToTop();
       } else {
+        openVideoEpoch.current = androidSleepFence.capture();
         persistCurrentPlayingWatchProgress();
+        const nextVideo = target.route.video;
         setTabsState((prev) => {
           const saved = withSavedResumeTime(prev);
           return setPlayingTab(selectTab(saved, tabId), tabId);
         });
+        recordLocalWatch(nextVideo, 0);
         setMinimized(false);
         onScrollToTop();
       }
@@ -1339,7 +1370,29 @@ export const YouTubeView = memo(function YouTubeView({
     onScrollToTop();
   }
 
+  const restorePlayingVideo = useCallback(() => {
+    setTabsState((prev) => {
+      const pv = prev.playingVideo;
+      if (!pv) return prev;
+      if (prev.playingTabId) {
+        return selectTab(prev, prev.playingTabId);
+      }
+      const existingTab = prev.tabs.find(
+        (t) => t.route.kind === "watch" && t.route.video.id === pv.id,
+      );
+      if (existingTab) {
+        return setPlayingTab(selectTab(prev, existingTab.id), existingTab.id);
+      }
+      const next = navigateActiveTab(withSavedResumeTime(prev), { kind: "watch", video: pv });
+      return setPlayingTab(next, next.activeTabId);
+    });
+    setMinimized(false);
+    onRestoreTab?.();
+    onScrollToTop();
+  }, [onRestoreTab, onScrollToTop, withSavedResumeTime]);
+
   function closeWatch() {
+    persistCurrentPlayingWatchProgress();
     playerCtrlRef.current?.pause();
     playerCtrlRef.current = null;
     onPlaybackChange?.(null);
@@ -1359,7 +1412,7 @@ export const YouTubeView = memo(function YouTubeView({
     watchHistoryRef.current = [];
     setHasPrevVideo(false);
     lastWatchSyncRef.current = "";
-    setTabsState((prev) => setPlayingTab(prev, null));
+    setTabsState((prev) => setPlayingTab(withSavedResumeTime(prev), null));
     document.documentElement.classList.remove("yt-is-fullscreen", "yt-native-hole");
     if (android) {
       void backend.setVideoFullscreen(false).catch(() => {});
@@ -1367,10 +1420,11 @@ export const YouTubeView = memo(function YouTubeView({
   }
 
   function handleCloseTab(tabId: string) {
-    const baseState =
-      tabsStateRef.current.playingTabId && tabsStateRef.current.playingTabId !== tabId
-        ? withSavedResumeTime(tabsStateRef.current)
-        : tabsStateRef.current;
+    const willClosePlaying = tabsStateRef.current.playingTabId === tabId;
+    if (willClosePlaying) {
+      persistCurrentPlayingWatchProgress();
+    }
+    const baseState = withSavedResumeTime(tabsStateRef.current);
     const { state: next, closedPlayingTab } = closeTab(baseState, tabId);
     if (closedPlayingTab) {
       playerCtrlRef.current?.pause();
@@ -1378,11 +1432,19 @@ export const YouTubeView = memo(function YouTubeView({
       onPlaybackChange?.(null);
       youtubeTimeStore.setTime(0, 0);
       watchRequests.close();
+      rydReqRef.current++;
+      commentsReqRef.current++;
+      voteReqRef.current++;
+      votePendingRef.current = false;
+      setVotePending(false);
+      setCommentsLoading(false);
       setMinimized(false);
       setPlayerFullscreen(false);
       setSlotRect(null);
       setMiniDragPos(null);
       setWatchDetail(null);
+      watchHistoryRef.current = [];
+      setHasPrevVideo(false);
       lastWatchSyncRef.current = "";
       document.documentElement.classList.remove("yt-is-fullscreen", "yt-native-hole");
       if (android) {
@@ -1588,16 +1650,40 @@ export const YouTubeView = memo(function YouTubeView({
       typeof ResizeObserver !== "undefined" ? new ResizeObserver(schedule) : null;
     ro?.observe(slotEl);
     if (chromeRef.current) ro?.observe(chromeRef.current);
+    const rootEl = slotEl.closest(".yt-st-root");
+    if (rootEl) ro?.observe(rootEl);
+    const mo =
+      typeof MutationObserver !== "undefined" && rootEl
+        ? new MutationObserver(schedule)
+        : null;
+    if (mo && rootEl) mo.observe(rootEl, { childList: true });
     const mainEl = document.getElementById("main-content");
     mainEl?.addEventListener("scroll", schedule, { passive: true });
     window.addEventListener("resize", schedule, { passive: true });
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
       ro?.disconnect();
+      mo?.disconnect();
       mainEl?.removeEventListener("scroll", schedule);
       window.removeEventListener("resize", schedule);
     };
-  }, [watching?.id, watchingOnActiveTab, minimized, activeTab, playerFullscreen, theaterMode, isMobile, mobileTabsOpen]);
+  }, [watching?.id, watchingOnActiveTab, minimized, activeTab, playerFullscreen, theaterMode, isMobile, mobileTabsOpen, tvLoginCode]);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("yt-suppress-tv-modal", Boolean(tvLoginCode));
+    if (!tvLoginCode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        stopTvPoll();
+        setTvLoginCode(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      document.documentElement.classList.remove("yt-suppress-tv-modal");
+    };
+  }, [tvLoginCode, stopTvPoll]);
 
   useBackHandler(() => {
     if (!activeTab) return false;
@@ -1611,10 +1697,20 @@ export const YouTubeView = memo(function YouTubeView({
       return true;
     }
     if (watching && watchingOnActiveTab && !minimized) {
+      persistCurrentPlayingWatchProgress();
       setMinimized(true);
-      if (currentTab.backStack.length > 0) {
-        setTabsState((prev) => goBackInActiveTab(prev));
-      }
+      setSlotRect(null);
+      setTabsState((prev) => {
+        let next = withSavedResumeTime(prev);
+        for (let i = 0; i < 24; i++) {
+          const act = next.tabs.find((t) => t.id === next.activeTabId);
+          if (!act || act.backStack.length === 0) break;
+          next = goBackInActiveTab(next);
+          const after = next.tabs.find((t) => t.id === next.activeTabId);
+          if (after && after.route.kind !== "watch") break;
+        }
+        return next;
+      });
       return true;
     }
     if (currentTab.backStack.length > 0) {
@@ -1918,10 +2014,17 @@ export const YouTubeView = memo(function YouTubeView({
   );
 
   const handleCopyVideoLink = useCallback(
-    (v: YtVideo) => {
+    async (v: YtVideo) => {
       const url = `https://youtu.be/${v.id}`;
-      void navigator.clipboard?.writeText(url);
-      onNotify("Đã sao chép liên kết video.");
+      try {
+        if (typeof navigator?.clipboard?.writeText !== "function") {
+          throw new Error("clipboard_unavailable");
+        }
+        await navigator.clipboard.writeText(url);
+        onNotify("Đã sao chép liên kết video.");
+      } catch {
+        onNotify(`Không thể sao chép tự động: ${url}`);
+      }
     },
     [onNotify],
   );
@@ -2016,6 +2119,50 @@ export const YouTubeView = memo(function YouTubeView({
           onSelectVideo={(v) => openWatch(v)}
           onOpenVideoNewTab={(v) => openWatchInBackgroundTab(v)}
         />
+      );
+    }
+
+    if (route.kind === "watch" && (!watching || !watchingOnActiveTab || minimized)) {
+      const stoppedVideo = route.video;
+      return (
+        <div className="yt-st-stopped-watch">
+          <div className="yt-st-stopped-thumb">
+            <img
+              src={stoppedVideo.thumbnail || art.placeholder}
+              alt={stoppedVideo.title}
+              referrerPolicy="no-referrer"
+            />
+          </div>
+          <div className="yt-st-stopped-meta">
+            <h1>{stoppedVideo.title}</h1>
+            <p className="muted">{stoppedVideo.channelName || "YouTube"}</p>
+          </div>
+          <div className="yt-st-stopped-actions">
+            <button
+              type="button"
+              className="yt-st-cta-white"
+              onClick={() => openWatch(stoppedVideo)}
+            >
+              <Play size={15} fill="currentColor" /> Phát video này
+            </button>
+            {stoppedVideo.channelId && (
+              <button
+                type="button"
+                className="yt-st-pill-btn"
+                onClick={() => openChannel(stoppedVideo.channelId, stoppedVideo.channelName)}
+              >
+                Mở kênh
+              </button>
+            )}
+            <button
+              type="button"
+              className="yt-st-pill-btn"
+              onClick={() => navigateToSection("home", "all")}
+            >
+              Về Trang chủ
+            </button>
+          </div>
+        </div>
       );
     }
 
@@ -2296,9 +2443,19 @@ export const YouTubeView = memo(function YouTubeView({
           tvPolling={tvPolling}
           tvDisconnecting={tvDisconnecting}
           oauthSyncing={oauthSyncing}
+          legacyOAuthPresent={legacyOAuthPresent}
           onSignIn={() => void startTvLogin()}
           onSyncChannels={() => void handleTvSyncChannels()}
           onDisconnect={() => void handleTvDisconnect()}
+          onDisconnectLegacyOAuth={() => {
+            void backend
+              .ytLegacyOAuthDisconnect()
+              .then(() => {
+                setLegacyOAuthPresent(false);
+                onNotify("Đã gỡ thông tin đăng nhập Google OAuth cũ.");
+              })
+              .catch((e) => onNotify(backendMessage(e)));
+          }}
         />
 
         {showTabStrip && (
@@ -2327,63 +2484,78 @@ export const YouTubeView = memo(function YouTubeView({
         )}
       </div>
 
-      {tvLoginCode && (
-        <div
-          className="yt-st-tv-panel"
-          role="dialog"
-          aria-label="Kích hoạt YouTube TV"
-        >
-          <div className="yt-st-tv-panel-head">
-            <strong>Đăng nhập YouTube TV</strong>
-            <button
-              type="button"
-              className="yt-st-icon-btn"
-              aria-label="Hủy kết nối YouTube TV"
-              onClick={() => {
+      {tvLoginCode &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            className="yt-st-tv-backdrop"
+            role="presentation"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) {
                 stopTvPoll();
                 setTvLoginCode(null);
-              }}
+              }
+            }}
+          >
+            <div
+              className="yt-st-tv-panel"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Kích hoạt YouTube TV"
             >
-              <X size={15} />
-            </button>
-          </div>
-          <p>
-            Mở <strong>youtube.com/activate</strong> và nhập mã bên dưới để đồng bộ Trang chủ, Kênh đăng ký, Lịch sử và ảnh đại diện:
-          </p>
-          <div className="yt-st-tv-code-row">
-            <code className="yt-st-tv-user-code">{tvLoginCode.userCode}</code>
-            <button
-              type="button"
-              className="yt-st-pill-btn"
-              onClick={() => {
-                void navigator.clipboard?.writeText(tvLoginCode.userCode);
-                onNotify("Đã sao chép mã kích hoạt.");
-              }}
-            >
-              <Copy size={14} /> Chép mã
-            </button>
-            <a
-              href={tvLoginCode.verificationUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="yt-st-cta-white"
-              style={{ textDecoration: "none" }}
-              onClick={(e) => {
-                if (!native) return;
-                e.preventDefault();
-                void backend.openExternalUrl(tvLoginCode.verificationUrl).catch(() => {
-                  window.open(tvLoginCode.verificationUrl, "_blank", "noopener,noreferrer");
-                });
-              }}
-            >
-              <ExternalLink size={14} /> Mở trang kích hoạt
-            </a>
-          </div>
-          <small className="muted">
-            {tvPolling ? "Đang chờ bạn xác nhận trên trình duyệt..." : "Đã tạm dừng kiểm tra."}
-          </small>
-        </div>
-      )}
+              <div className="yt-st-tv-panel-head">
+                <strong>Đăng nhập YouTube TV</strong>
+                <button
+                  type="button"
+                  className="yt-st-icon-btn"
+                  aria-label="Hủy kết nối YouTube TV"
+                  onClick={() => {
+                    stopTvPoll();
+                    setTvLoginCode(null);
+                  }}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+              <p>
+                Mở <strong>youtube.com/activate</strong> và nhập mã bên dưới để đồng bộ Trang chủ, Kênh đăng ký, Lịch sử và ảnh đại diện:
+              </p>
+              <div className="yt-st-tv-code-row">
+                <code className="yt-st-tv-user-code">{tvLoginCode.userCode}</code>
+                <button
+                  type="button"
+                  className="yt-st-pill-btn"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(tvLoginCode.userCode);
+                    onNotify("Đã sao chép mã kích hoạt.");
+                  }}
+                >
+                  <Copy size={14} /> Chép mã
+                </button>
+                <a
+                  href={tvLoginCode.verificationUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="yt-st-cta-white"
+                  style={{ textDecoration: "none" }}
+                  onClick={(e) => {
+                    if (!native) return;
+                    e.preventDefault();
+                    void backend.openExternalUrl(tvLoginCode.verificationUrl).catch(() => {
+                      window.open(tvLoginCode.verificationUrl, "_blank", "noopener,noreferrer");
+                    });
+                  }}
+                >
+                  <ExternalLink size={14} /> Mở trang kích hoạt
+                </a>
+              </div>
+              <small className="muted">
+                {tvPolling ? "Đang chờ bạn xác nhận trên trình duyệt..." : "Đã tạm dừng kiểm tra."}
+              </small>
+            </div>
+          </div>,
+          document.body,
+        )}
 
       <div className="yt-st-body">
         {showSidebarOnDesktop && (
@@ -2458,12 +2630,7 @@ export const YouTubeView = memo(function YouTubeView({
                     ) {
                       return;
                     }
-                    if (tabsStateRef.current.playingTabId) {
-                      setTabsState((prev) =>
-                        prev.playingTabId ? selectTab(prev, prev.playingTabId) : prev,
-                      );
-                    }
-                    setMinimized(false);
+                    restorePlayingVideo();
                     onRestoreTab?.();
                     onScrollToTop();
                   }
@@ -2577,17 +2744,11 @@ export const YouTubeView = memo(function YouTubeView({
               onMinimize={() => setMinimized(true)}
               onExpand={() => {
                 if (Date.now() - miniSuppressExpandRef.current < 260) return;
-                if (tabsStateRef.current.playingTabId) {
-                  setTabsState((prev) =>
-                    prev.playingTabId ? selectTab(prev, prev.playingTabId) : prev,
-                  );
-                }
-                setMinimized(false);
-                onRestoreTab?.();
-                onScrollToTop();
+                restorePlayingVideo();
               }}
               onFullscreenChange={setPlayerFullscreen}
               onSelectVideo={(v) => openWatch(v)}
+              onAutoplayNext={autoplayNextVideo}
               onPreviousVideo={playPreviousVideo}
               onToggleSubscribe={
                 watchChannelId
@@ -2608,7 +2769,7 @@ export const YouTubeView = memo(function YouTubeView({
                 setAutoplayPref(next);
                 writeBoolPref("dmusic-yt-autoplay", next);
               }}
-              initialResumeTime={playingTabObj?.resumeTime}
+              initialResumeTime={watching ? tabsState.videoPositions[watching.id] ?? playingTabObj?.resumeTime : undefined}
               tabId={playingTabObj?.id}
             />
           </div>,
@@ -2748,6 +2909,7 @@ function ShakaVideoPlayer({
   onExpand,
   onFullscreenChange,
   onSelectVideo,
+  onAutoplayNext,
   onPreviousVideo,
   onToggleSubscribe,
   onPauseAudio,
@@ -2781,6 +2943,7 @@ function ShakaVideoPlayer({
   onExpand: () => void;
   onFullscreenChange?: (fs: boolean) => void;
   onSelectVideo: (v: YtVideo) => void;
+  onAutoplayNext?: (v: YtVideo) => void;
   onPreviousVideo: () => void;
   onToggleSubscribe?: () => void;
   onPauseAudio: () => void;
@@ -2821,6 +2984,7 @@ function ShakaVideoPlayer({
   const onPauseAudioRef = useRef(onPauseAudio);
   const onNotifyRef = useRef(onNotify);
   const onSelectVideoRef = useRef(onSelectVideo);
+  const onAutoplayNextRef = useRef(onAutoplayNext ?? onSelectVideo);
   const onBackRef = useRef(onBack);
   const onCloseRef = useRef(onClose);
   const onMinimizeRef = useRef(onMinimize);
@@ -2832,6 +2996,7 @@ function ShakaVideoPlayer({
   onPauseAudioRef.current = onPauseAudio;
   onNotifyRef.current = onNotify;
   onSelectVideoRef.current = onSelectVideo;
+  onAutoplayNextRef.current = onAutoplayNext ?? onSelectVideo;
   onBackRef.current = onBack;
   onCloseRef.current = onClose;
   onMinimizeRef.current = onMinimize;
@@ -3665,6 +3830,7 @@ function ShakaVideoPlayer({
             video.isLive,
             opts?.show ?? true,
             sleepEpoch,
+            !video.isLive && !opts?.forceRefresh ? initialResumeTime ?? 0 : 0,
           );
           if (started === false) {
             // Expiry won the race. Do not touch a newer selection or surface.
@@ -3933,7 +4099,7 @@ function ShakaVideoPlayer({
           if (s.ended && !nativeEndedSentRef.current && !liveRef.current) {
             nativeEndedSentRef.current = true;
             if (autoplayRef.current && upNextRef.current.length > 0) {
-              onSelectVideoRef.current(upNextRef.current[0]);
+              onAutoplayNextRef.current(upNextRef.current[0]);
             }
           } else if (!s.ended) {
             nativeEndedSentRef.current = false;
@@ -3979,7 +4145,9 @@ function ShakaVideoPlayer({
   const syncNativeSurfaceNow = useCallback(() => {
     if (!nativeMedia) return;
     const stageEl = stageRef.current;
-    const suppressed = document.documentElement.classList.contains("yt-suppress-native-surface");
+    const suppressed =
+      document.documentElement.classList.contains("yt-suppress-native-surface") ||
+      document.documentElement.classList.contains("yt-suppress-tv-modal");
     if (!stageEl || suppressed) {
       clearHoleCutouts();
       inlineVideoSurface.update(surfaceOwnerRef.current, { visible: false });
@@ -4737,7 +4905,7 @@ function ShakaVideoPlayer({
       }
     },
     previous: () => onPreviousVideo(),
-    next: () => { const next = upNextRef.current[0]; if (next) onSelectVideoRef.current(next); },
+    next: () => { const next = upNextRef.current[0]; if (next) onAutoplayNextRef.current(next); },
     restore: () => onExpandRef.current(),
   };
 
@@ -5078,8 +5246,48 @@ function ShakaVideoPlayer({
   };
 
   const useSettingsBottomSheet = !isFullscreen && (android || isCompactViewport);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (!useSettingsBottomSheet || !menuOpen) return;
+    prevFocusRef.current = document.activeElement as HTMLElement | null;
+    const sheet = sheetRef.current;
+    const focusables = () =>
+      Array.from(
+        sheet?.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), select:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ) ?? [],
+      );
+    const list = focusables();
+    list[0]?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setMenuOpen(false);
+        return;
+      }
+      if (e.key !== "Tab") return;
+      const items = focusables();
+      if (!items.length) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      prevFocusRef.current?.focus?.();
+    };
+  }, [useSettingsBottomSheet, menuOpen]);
   const settingsMenuNode = menuOpen ? (
               <div
+                ref={useSettingsBottomSheet ? sheetRef : undefined}
                 className={`yt-player-menu yt-ctrl-interactive${useSettingsBottomSheet ? " is-sheet" : ""}`}
                 role={useSettingsBottomSheet ? "dialog" : undefined}
                 aria-modal={useSettingsBottomSheet ? true : undefined}
@@ -5375,7 +5583,7 @@ function ShakaVideoPlayer({
               setPlaying(false);
               setControlsVisible(true);
               if (autoplayRef.current && upNextRef.current.length > 0) {
-                onSelectVideoRef.current(upNextRef.current[0]);
+                onAutoplayNextRef.current(upNextRef.current[0]);
               }
             }}
             onTimeUpdate={(e) => {
