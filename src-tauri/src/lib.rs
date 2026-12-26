@@ -158,6 +158,7 @@ async fn catalog_radio(
     title: Option<String>,
     artist: Option<String>,
     exclude_ids: Option<Vec<String>>,
+    exclude_titles: Option<Vec<String>>,
 ) -> Result<Vec<Track>> {
     let enabled = provider_enabled(&store)?;
     recommend::related_tracks(
@@ -169,6 +170,7 @@ async fn catalog_radio(
         title.as_deref(),
         artist.as_deref(),
         exclude_ids.as_deref().unwrap_or(&[]),
+        exclude_titles.as_deref().unwrap_or(&[]),
         enabled,
     )
     .await

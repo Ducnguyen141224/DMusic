@@ -33,7 +33,176 @@ export type AdvanceResult =
 
 const MAX_HISTORY = 100;
 
-function normalizeKeyText(value: string): string {
+const NOISE_PHRASES = [
+  "speed up",
+  "sped up",
+  "lo fi",
+  "bass boosted",
+  "bass boost",
+  "slowed reverb",
+  "slowed and reverb",
+  "nhac tre",
+  "nhac viet",
+  "tiktok trend",
+  "tiktok hot",
+  "full bass",
+  "ban goc",
+  "ban full",
+  "live session",
+] as const;
+
+// Never include "mono" (artist MONO) or single digits "1"/"2" ("Bài hát 1" vs "Bài hát 2").
+const NOISE_WORDS = new Set([
+  "official",
+  "music",
+  "video",
+  "mv",
+  "lyrics",
+  "lyric",
+  "audio",
+  "visualizer",
+  "remix",
+  "remixed",
+  "rmx",
+  "cover",
+  "live",
+  "acoustic",
+  "ver",
+  "version",
+  "feat",
+  "ft",
+  "featuring",
+  "hd",
+  "4k",
+  "hq",
+  "karaoke",
+  "instrumental",
+  "inst",
+  "beat",
+  "lofi",
+  "chill",
+  "slowed",
+  "reverb",
+  "speedup",
+  "nightcore",
+  "vinahouse",
+  "vietmix",
+  "nonstop",
+  "mashup",
+  "mixset",
+  "mix",
+  "8d",
+  "boosted",
+  "full",
+  "edit",
+  "flip",
+  "bootleg",
+  "vip",
+  "cut",
+  "short",
+  "extended",
+  "radio",
+  "prod",
+  "dj",
+  "ost",
+  "bgm",
+  "tiktok",
+  "trend",
+  "trending",
+  "deep",
+  "house",
+  "edm",
+  "piano",
+  "guitar",
+  "unplugged",
+  "original",
+  "remastered",
+  "deluxe",
+  "stereo",
+  "download",
+]);
+
+const SEGMENT_DERIVATIVE_KEYWORDS = [
+  "remix",
+  "rmx",
+  "cover",
+  "lofi",
+  "lo fi",
+  "speed",
+  "sped",
+  "slowed",
+  "reverb",
+  "vinahouse",
+  "vietmix",
+  "nightcore",
+  "acoustic",
+  "live",
+  "mashup",
+  "edit",
+  "ver",
+  "version",
+  "dj",
+  "prod",
+  "mix",
+  "beat",
+  "karaoke",
+  "instrumental",
+  "bootleg",
+  "flip",
+  "8d",
+  "nonstop",
+] as const;
+
+const VN_ARTIST_HINTS = [
+  "son tung",
+  "m tp",
+  "mono",
+  "hieuthuhai",
+  "tlinh",
+  "wren evans",
+  "soobin",
+  "binz",
+  "karik",
+  "amee",
+  "erik",
+  "masew",
+  "k icm",
+  "b ray",
+  "justatee",
+  "rhymastic",
+  "low g",
+  "obito",
+  "mck",
+  "grey d",
+  "chillies",
+  "mr siro",
+  "quan a p",
+  "hoang dung",
+  "duc phuc",
+  "hoa minzy",
+  "bich phuong",
+  "my tam",
+  "tang duy tan",
+  "phuong ly",
+  "truc nhan",
+  "phan manh quynh",
+  "bui anh tuan",
+  "noo phuoc thinh",
+  "khac viet",
+  "le bao binh",
+  "dat g",
+  "hoang thuy linh",
+  "thuy chi",
+  "huong tram",
+  "bao anh",
+  "toc tien",
+  "trung quan",
+  "van mai huong",
+  "anh tu",
+  "jack j97",
+];
+
+function foldDiacritics(value: string): string {
   return value
     .toLowerCase()
     .normalize("NFD")
@@ -41,19 +210,263 @@ function normalizeKeyText(value: string): string {
     .replace(/đ/g, "d");
 }
 
+function stripBracketGroups(raw: string): string {
+  let out = "";
+  let depth = 0;
+  for (const ch of raw) {
+    if (depth === 0 && (ch === "|" || ch === "•" || ch === "·" || ch === "~" || ch === "—" || ch === "–")) {
+      break;
+    }
+    if (ch === "(" || ch === "[" || ch === "{" || ch === "【" || ch === "「" || ch === "『") {
+      depth++;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}" || ch === "】" || ch === "」" || ch === "』") {
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) out += " ";
+      continue;
+    }
+    if (depth === 0) out += ch;
+  }
+  return out;
+}
+
+function isYearOrVerNoise(tok: string): boolean {
+  if (/^\d{4}$/.test(tok)) {
+    const year = Number(tok);
+    return year >= 2015 && year <= 2029;
+  }
+  return /^(?:ver|v)\d{1,2}$/.test(tok);
+}
+
+function normalizeSegmentTokens(segment: string): string[] {
+  const folded = foldDiacritics(segment)
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!folded) return [];
+  let padded = ` ${folded} `;
+  for (const phrase of NOISE_PHRASES) {
+    const needle = ` ${phrase} `;
+    while (padded.includes(needle)) {
+      padded = padded.replace(needle, " ");
+    }
+  }
+  let kept = padded
+    .trim()
+    .split(/\s+/)
+    .filter((tok) => tok && !NOISE_WORDS.has(tok));
+  if (kept.length > 1) {
+    const withoutYears = kept.filter((tok) => !isYearOrVerNoise(tok));
+    if (withoutYears.length) kept = withoutYears;
+  }
+  return kept;
+}
+
+function hasSegmentKeyword(segment: string, keywords: readonly string[]): boolean {
+  const normalized = ` ${foldDiacritics(segment).replace(/[^\p{L}\p{N}]+/gu, " ").replace(/\s+/g, " ").trim()} `;
+  return keywords.some((kw) => normalized.includes(` ${kw} `));
+}
+
+function segmentMatchesArtist(segment: string, artistFolded: string): boolean {
+  if (!artistFolded) return false;
+  const segNorm = foldDiacritics(segment)
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!segNorm) return false;
+  const parts = artistFolded
+    .split(/[,&×]/)
+    .map((p) => p.replace(/[^\p{L}\p{N}]+/gu, " ").replace(/\s+/g, " ").trim())
+    .filter((p) => p.length >= 2);
+  return parts.some(
+    (a) => a === segNorm || (a.length >= 4 && (segNorm.includes(a) || a.includes(segNorm))),
+  );
+}
+
+function isKnownVnArtistSegment(segment: string): boolean {
+  const norm = foldDiacritics(segment)
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!norm) return false;
+  if (norm.startsWith("dj ")) return true;
+  return VN_ARTIST_HINTS.some((tok) => norm === tok || (tok.length >= 5 && norm.includes(tok)));
+}
+
+function stripInlineCollabRemix(rawSegment: string): string {
+  const folded = foldDiacritics(rawSegment);
+  for (const sep of [" x ", " ft ", " ft. ", " feat ", " feat. ", " prod ", " prod. "]) {
+    const pos = folded.indexOf(sep);
+    if (pos >= 0) {
+      const tail = folded.slice(pos + sep.length);
+      if (
+        hasSegmentKeyword(tail, SEGMENT_DERIVATIVE_KEYWORDS) ||
+        sep.includes("feat") ||
+        sep.includes("ft") ||
+        sep.includes("prod")
+      ) {
+        const head = rawSegment.slice(0, pos).trim();
+        if (head) return head;
+      }
+    }
+  }
+  return rawSegment;
+}
+
+export function canonicalSongKey(title: string, artist = ""): string {
+  const noBrackets = stripBracketGroups(title);
+  const firstPart = noBrackets.split("//")[0]?.trim() ?? noBrackets.trim();
+  const artistFolded = foldDiacritics(artist);
+
+  let chosen = firstPart;
+  const dashIdx = firstPart.indexOf(" - ");
+  if (dashIdx >= 0) {
+    const left = firstPart.slice(0, dashIdx).trim();
+    const right = firstPart.slice(dashIdx + 3).trim();
+    const leftTokens = normalizeSegmentTokens(left);
+    const rightTokens = normalizeSegmentTokens(right);
+    const rightIsDerivative = hasSegmentKeyword(right, SEGMENT_DERIVATIVE_KEYWORDS);
+    const leftIsArtist =
+      segmentMatchesArtist(left, artistFolded) ||
+      (!rightIsDerivative && !isKnownVnArtistSegment(right) && isKnownVnArtistSegment(left));
+    const rightIsArtist = segmentMatchesArtist(right, artistFolded);
+    if (!rightTokens.length || rightIsDerivative || rightIsArtist) {
+      chosen = left;
+    } else if (leftIsArtist || !leftTokens.length) {
+      chosen = right;
+    } else {
+      chosen = left;
+    }
+  }
+
+  const stripped = stripInlineCollabRemix(chosen);
+  const tokens = normalizeSegmentTokens(stripped);
+  if (tokens.length) return tokens.join(" ");
+  const fallback = normalizeSegmentTokens(firstPart);
+  if (fallback.length) return fallback.join(" ");
+  return foldDiacritics(title).replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+export function isSameSongKey(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const ta = a.split(" ").filter(Boolean);
+  const tb = b.split(" ").filter(Boolean);
+  const [short, long] = ta.length <= tb.length ? [ta, tb] : [tb, ta];
+  const diff = long.length - short.length;
+  if (short.length < 2 || diff <= 0 || diff > 3) return false;
+  const shortChars = short.reduce((sum, t) => sum + t.length, 0);
+  if (shortChars < 7) return false;
+  const starts = short.every((tok, idx) => long[idx] === tok);
+  if (starts) return true;
+  const offset = long.length - short.length;
+  return short.every((tok, idx) => long[offset + idx] === tok);
+}
+
+export function isSameSong(
+  a: Pick<Track, "title" | "artist">,
+  b: Pick<Track, "title" | "artist">,
+): boolean {
+  return isSameSongKey(
+    canonicalSongKey(a.title, a.artist),
+    canonicalSongKey(b.title, b.artist),
+  );
+}
+
 export function normalizeTrackKey(track: Pick<Track, "title" | "artist">): string {
-  const cleanTitle = normalizeKeyText(track.title)
-    .replace(/\([^)]*\)|\[[^\]]*\]/g, " ")
-    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+  return canonicalSongKey(track.title, track.artist);
+}
+
+function primaryArtistKey(artist: string): string {
+  return foldDiacritics(artist.split(/[,&×]/)[0] ?? artist)
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
-  const safeTitle = cleanTitle || normalizeKeyText(track.title).replace(/\s+/g, " ").trim();
-  const cleanArtist = normalizeKeyText(track.artist)
-    .replace(/[^\p{L}\p{N}\s]/gu, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  const safeArtist = cleanArtist || normalizeKeyText(track.artist).replace(/\s+/g, " ").trim();
-  return `${safeTitle}::${safeArtist}`;
+}
+
+export function dedupeSongTracks<T extends Track>(tracks: readonly T[]): T[] {
+  const seenIds = new Set<string>();
+  const seenKeys: string[] = [];
+  const out: T[] = [];
+  for (const t of tracks) {
+    if (!t || !t.id || seenIds.has(t.id)) continue;
+    const key = canonicalSongKey(t.title, t.artist);
+    if (key && seenKeys.some((k) => isSameSongKey(k, key))) continue;
+    seenIds.add(t.id);
+    if (key) seenKeys.push(key);
+    out.push(t);
+  }
+  return out;
+}
+
+export function diversifyArtists<T extends Track>(tracks: readonly T[], maxItems: number): T[] {
+  const remaining = [...tracks];
+  const out: T[] = [];
+  const counts = new Map<string, number>();
+  let lastArtist = "";
+  while (out.length < maxItems && remaining.length > 0) {
+    let pickIdx = remaining.findIndex((t) => {
+      const a = primaryArtistKey(t.artist);
+      return (counts.get(a) ?? 0) < 2 && (!a || a !== lastArtist);
+    });
+    if (pickIdx < 0) {
+      pickIdx = remaining.findIndex((t) => {
+        const a = primaryArtistKey(t.artist);
+        return (counts.get(a) ?? 0) < 2;
+      });
+    }
+    if (pickIdx < 0) pickIdx = 0;
+    const [item] = remaining.splice(pickIdx, 1);
+    const a = primaryArtistKey(item.artist);
+    if (a) {
+      counts.set(a, (counts.get(a) ?? 0) + 1);
+      lastArtist = a;
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+export function buildPersonalMixQueue({
+  discover,
+  shortcuts,
+  newReleases = [],
+  favorites = [],
+  history = [],
+  rotation = 0,
+  limit = 24,
+}: {
+  discover: readonly Track[];
+  shortcuts: readonly Track[];
+  newReleases?: readonly Track[];
+  favorites?: readonly Track[];
+  history?: readonly Track[];
+  rotation?: number;
+  limit?: number;
+}): Track[] {
+  // Interleave ~2 discover : 1 shortcut/familiar, then new releases, then favorites/history fallback.
+  const interleaved: Track[] = [];
+  let di = 0;
+  let si = 0;
+  while (di < discover.length || si < shortcuts.length) {
+    for (let k = 0; k < 2 && di < discover.length; k++) {
+      interleaved.push(discover[di++]);
+    }
+    if (si < shortcuts.length) {
+      interleaved.push(shortcuts[si++]);
+    }
+  }
+  const deduped = dedupeSongTracks([
+    ...interleaved,
+    ...newReleases,
+    ...favorites,
+    ...history,
+  ]);
+  const diversified = diversifyArtists(deduped, Math.max(1, limit));
+  if (diversified.length <= 1 || rotation <= 0) return diversified;
+  const shift = rotation % diversified.length;
+  return [...diversified.slice(shift), ...diversified.slice(0, shift)];
 }
 
 export function fisherYates<T>(
@@ -363,14 +776,23 @@ export function appendRadioTracks(
 ): PlaybackQueueState {
   if (!candidates.length) return state;
   const seenIds = new Set(state.playQueue.map((t) => t.id));
-  const seenKeys = new Set(state.playQueue.map((t) => normalizeTrackKey(t)));
+  const seenKeys: string[] = state.playQueue
+    .map((t) => canonicalSongKey(t.title, t.artist))
+    .filter(Boolean);
+  for (const t of state.baseQueue) {
+    seenIds.add(t.id);
+    const k = canonicalSongKey(t.title, t.artist);
+    if (k && !seenKeys.some((existing) => isSameSongKey(existing, k))) {
+      seenKeys.push(k);
+    }
+  }
   const fresh: QueueEntry[] = [];
   for (const t of candidates) {
     if (!t || !t.id || seenIds.has(t.id)) continue;
-    const key = normalizeTrackKey(t);
-    if (seenKeys.has(key)) continue;
+    const key = canonicalSongKey(t.title, t.artist);
+    if (key && seenKeys.some((existing) => isSameSongKey(existing, key))) continue;
     seenIds.add(t.id);
-    seenKeys.add(key);
+    if (key) seenKeys.push(key);
     fresh.push({ ...t });
   }
   if (!fresh.length) return state;
@@ -399,17 +821,17 @@ export function injectDiscoverySuggestions(
     ...recentPlayedIds,
     ...state.dismissedDiscoveryIds,
   ]);
-  const blockedKeys = new Set<string>([
-    ...state.baseQueue.map((t) => normalizeTrackKey(t)),
-    ...state.playQueue.map((t) => normalizeTrackKey(t)),
-  ]);
+  const blockedKeys: string[] = [
+    ...state.baseQueue.map((t) => canonicalSongKey(t.title, t.artist)),
+    ...state.playQueue.map((t) => canonicalSongKey(t.title, t.artist)),
+  ].filter(Boolean);
 
   const pool = candidates.filter((c) => {
     if (!c || !c.id || blockedIds.has(c.id)) return false;
-    const key = normalizeTrackKey(c);
-    if (blockedKeys.has(key)) return false;
+    const key = canonicalSongKey(c.title, c.artist);
+    if (key && blockedKeys.some((existing) => isSameSongKey(existing, key))) return false;
     blockedIds.add(c.id);
-    blockedKeys.add(key);
+    if (key) blockedKeys.push(key);
     return true;
   });
 

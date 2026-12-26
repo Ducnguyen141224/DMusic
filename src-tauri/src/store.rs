@@ -1030,7 +1030,9 @@ impl Store {
                 if early_skip != 0 {
                     delta -= 2.0;
                 }
-                if bucket == target_bucket || ((bucket - target_bucket).abs() <= 2) {
+                let diff = (bucket - target_bucket).abs();
+                let circ = diff.min(24 - diff);
+                if circ <= 2 {
                     delta += 0.6;
                 }
                 *scores.entry(id).or_insert(0.0) += delta * decay;
@@ -1038,7 +1040,9 @@ impl Store {
         }
 
         {
-            let mut stmt = db.prepare("SELECT track_id, last_played, play_count FROM history LIMIT 100")?;
+            let mut stmt = db.prepare(
+                "SELECT track_id, last_played, play_count FROM history ORDER BY last_played DESC LIMIT 200",
+            )?;
             let iter = stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,

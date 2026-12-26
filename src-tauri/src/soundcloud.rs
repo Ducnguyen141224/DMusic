@@ -541,7 +541,7 @@ impl SoundCloud {
         if sc_id.is_empty() || sc_id.len() > 20 || !sc_id.bytes().all(|b| b.is_ascii_digit()) {
             return Err(AppError::InvalidInput);
         }
-        let key = format!("sc:related:{sc_id}");
+        let key = format!("sc:related:v2:{sc_id}");
         if let Some((raw, true)) = store.cache_get(&key)? {
             if let Ok(tracks) = serde_json::from_str::<Vec<Track>>(&raw) {
                 return Ok(tracks);
@@ -550,7 +550,7 @@ impl SoundCloud {
         let raw = self
             .get_json(
                 &format!("/tracks/{sc_id}/related"),
-                vec![("limit", "20".to_owned())],
+                vec![("limit", "40".to_owned())],
             )
             .await?;
         let mut seen = HashSet::new();

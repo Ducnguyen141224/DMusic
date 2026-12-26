@@ -105,6 +105,7 @@ import {
   advanceNext,
   appendManualTrack,
   appendRadioTracks,
+  buildPersonalMixQueue,
   initQueue,
   jumpToTrack,
   peekNextTrack,
@@ -616,6 +617,7 @@ export default function App() {
   const radioFetchingFor = useRef<string | null>(null);
   const radioModeRef = useRef(false);
   const autoRadioGenRef = useRef(0);
+  const personalMixSeqRef = useRef(0);
   const heard = useRef({ last: 0, total: 0 });
   const scroll = useRef<HTMLElement>(null);
   const ytRefreshRef = useRef<(() => Promise<void>) | null>(null);
@@ -1732,16 +1734,49 @@ export default function App() {
       .catch(() => {});
   }
 
-  function populateRelatedRadio(seed: Track, excludeIds: string[], replaceAfterSeed = false) {
+  function collectExcludeIdsAndTitles(
+    queueTracks: readonly Track[],
+    recentHistoryIds: readonly string[],
+  ): { excludeIds: string[]; excludeTitles: string[] } {
+    const idSet = new Set<string>();
+    const titleSet = new Set<string>();
+    for (const t of queueTracks) {
+      if (t?.id) idSet.add(t.id);
+      if (t?.title) titleSet.add(t.title);
+    }
+    for (const hid of recentHistoryIds.slice(0, 25)) {
+      if (!hid) continue;
+      idSet.add(hid);
+      const saved = trackById.get(hid);
+      if (saved?.title) titleSet.add(saved.title);
+    }
+    return {
+      excludeIds: [...idSet],
+      excludeTitles: [...titleSet].slice(0, 120),
+    };
+  }
+
+  function populateRelatedRadio(
+    seed: Track,
+    excludeIds: string[],
+    replaceAfterSeed = false,
+    excludeTitles?: string[],
+  ) {
     if (!native || !resolvedTrack(seed)) return;
     if (radioFetchingFor.current === seed.id && !replaceAfterSeed) return;
     radioFetchingFor.current = seed.id;
     const requestGeneration = pendingPlayback.current;
+    const mergedTitles = excludeTitles ?? collectExcludeIdsAndTitles(
+      queueStateRef.current.playQueue,
+      history,
+    ).excludeTitles;
+    const mergedIds = [...new Set([...excludeIds, ...history.slice(0, 25)])];
     void backend
       .radio(seed.id, {
         title: seed.title,
         artist: seed.artist,
-        excludeIds,
+        excludeIds: mergedIds,
+        excludeTitles: mergedTitles,
       })
       .then((related) => {
         if (
@@ -1982,18 +2017,41 @@ export default function App() {
   }
 
   function playPersonalMix() {
-    const seed =
-      (native
-        ? [
-            ...(homeRec?.discover ?? []),
-            ...(homeRec?.shortcuts ?? []),
-          ].map(decorate)
-        : tracks)[0] ?? current;
-    if (seed && seed.id !== "idle") {
-      choose(seed, native ? undefined : tracks, { radio: native });
-    } else {
-      openCollection(collections[0]);
+    if (!native) {
+      const mixQueue = buildPersonalMixQueue({
+        discover: tracks,
+        shortcuts: favoriteTracks,
+        rotation: personalMixSeqRef.current++,
+        limit: 24,
+      });
+      if (mixQueue.length) {
+        choose(mixQueue[0], mixQueue, { keepRadioMode: false });
+        showNotice(`Đang phát Mix của bạn (${mixQueue.length} bài).`);
+      } else {
+        openCollection(collections[0]);
+      }
+      return;
     }
+    const recentHistoryTracks = history
+      .slice(0, 25)
+      .map((id) => trackById.get(id))
+      .filter((t): t is Track => Boolean(t && resolvedTrack(t)));
+    const mixQueue = buildPersonalMixQueue({
+      discover: (homeRec?.discover ?? []).map(decorate),
+      shortcuts: (homeRec?.shortcuts ?? []).map(decorate),
+      newReleases: (homeRec?.newReleases ?? []).map(decorate),
+      favorites: favoriteTracks.filter(resolvedTrack),
+      history: recentHistoryTracks,
+      rotation: personalMixSeqRef.current++,
+      limit: 24,
+    });
+    if (!mixQueue.length) {
+      void refreshHomeRecommendations();
+      showNotice("Đang chuẩn bị Mix của bạn...");
+      return;
+    }
+    choose(mixQueue[0], mixQueue, { keepRadioMode: true });
+    showNotice(`Đang phát Mix của bạn (${mixQueue.length} bài).`);
   }
 
   function playFavoritesList() {
@@ -2253,11 +2311,16 @@ export default function App() {
       queueStateRef.current.repeatMode !== "off" ||
       playbackSourceRef.current === "youtube" ||
       currentTrackIdRef.current !== seed.id;
+    const { excludeIds, excludeTitles } = collectExcludeIdsAndTitles(
+      queueStateRef.current.playQueue,
+      history,
+    );
     void backend
       .radio(seed.id, {
         title: seed.title,
         artist: seed.artist,
-        excludeIds: queueStateRef.current.playQueue.map((x) => x.id),
+        excludeIds,
+        excludeTitles,
       })
       .then((related) => {
         if (isStale()) return;
@@ -2288,7 +2351,12 @@ export default function App() {
   function choose(
     track: Track,
     list?: Track[],
-    options?: { radio?: boolean; preserveQueueOrder?: boolean; previousAlreadyRecorded?: boolean },
+    options?: {
+      radio?: boolean;
+      keepRadioMode?: boolean;
+      preserveQueueOrder?: boolean;
+      previousAlreadyRecorded?: boolean;
+    },
   ) {
     ytControls.current?.pause();
     playbackSourceRef.current = "music";
@@ -2333,7 +2401,7 @@ export default function App() {
       commitQueueState(nextQueueState, false);
       populateRelatedRadio(track, [track.id], true);
     } else if (list) {
-      radioModeRef.current = false;
+      radioModeRef.current = Boolean(options?.keepRadioMode);
       nextQueueState = initQueue(list, track.id, {
         shuffle: cur.shuffle,
         repeatMode: cur.repeatMode,
@@ -2463,10 +2531,11 @@ export default function App() {
           (queueStateRef.current.playQueue.length <= 2 ||
             (idxInQueue >= 0 && idxInQueue >= queueStateRef.current.playQueue.length - 2))
         ) {
-          populateRelatedRadio(
-            track,
-            queueStateRef.current.playQueue.map((x) => x.id),
+          const { excludeIds, excludeTitles } = collectExcludeIdsAndTitles(
+            queueStateRef.current.playQueue,
+            history,
           );
+          populateRelatedRadio(track, excludeIds, false, excludeTitles);
         }
       }
     } catch (error) {
@@ -3413,6 +3482,19 @@ export default function App() {
           }
         } else if (!state.cycleEnded) {
           lastAndroidCycleEndId.current = null;
+          if (
+            radioModeRef.current &&
+            idxInPlay >= 0 &&
+            idxInPlay >= queueStateRef.current.playQueue.length - 2
+          ) {
+            const activeTrack = queueStateRef.current.playQueue[idxInPlay];
+            if (activeTrack && resolvedTrack(activeTrack)) {
+              populateRelatedRadio(
+                activeTrack,
+                queueStateRef.current.playQueue.map((x) => x.id),
+              );
+            }
+          }
         }
         if (state.eqPreset && EQ_PRESETS.some((p) => p.id === state.eqPreset)) {
           const pId = state.eqPreset;

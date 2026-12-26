@@ -1,5 +1,6 @@
 import type { CatalogEntry, CatalogSource, HomeRecommendations } from "./backend";
 import type { Track } from "./data";
+import { dedupeSongTracks, diversifyArtists } from "./playbackQueue.ts";
 
 export type DiscoverKind = "albums" | "playlists";
 export type DiscoverFilter = "all" | DiscoverKind;
@@ -176,17 +177,13 @@ export function sanitizePlaylistName(raw: string): string {
 }
 
 function uniqueTracks(lists: readonly (readonly Track[])[], limit = 25): Track[] {
-  const out: Track[] = [];
-  const seen = new Set<string>();
+  const flat: Track[] = [];
   for (const list of lists) {
     for (const track of list) {
-      if (!track?.id || seen.has(track.id)) continue;
-      seen.add(track.id);
-      out.push(track);
-      if (out.length === limit) return out;
+      if (track?.id) flat.push(track);
     }
   }
-  return out;
+  return diversifyArtists(dedupeSongTracks(flat), limit);
 }
 
 function coverFromTracks(tracks: readonly Track[]): string {
@@ -213,9 +210,16 @@ export function buildDynamicMixes({
   const recSource: CatalogSource = homeRec?.source ?? chartSource;
   const historySet = new Set(history);
   const byId = new Map(libraryTracks.map((track) => [track.id, track]));
+  const isRemoteMusic = (t: Track | undefined): t is Track =>
+    Boolean(
+      t &&
+        (t.id.startsWith("ytm:") ||
+          t.id.startsWith("sc:") ||
+          t.id.startsWith("audius:")),
+    );
   const familiarLibrary = uniqueTracks([
-    favorites.map((id) => byId.get(id)).filter((t): t is Track => Boolean(t && t.id.startsWith("ytm:"))),
-    history.map((id) => byId.get(id)).filter((t): t is Track => Boolean(t && t.id.startsWith("ytm:"))),
+    favorites.map((id) => byId.get(id)).filter(isRemoteMusic),
+    history.map((id) => byId.get(id)).filter(isRemoteMusic),
   ], 30);
 
   const mixes: DiscoverMix[] = [];

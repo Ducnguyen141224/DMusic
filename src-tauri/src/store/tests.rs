@@ -225,6 +225,74 @@ fn play_events_rank_affinity_and_suppress_early_skips() {
 }
 
 #[test]
+fn ranked_affinity_orders_recent_history_beyond_100_and_wraps_midnight_hour() {
+    let db = Store::open(Path::new(":memory:")).unwrap();
+    {
+        let mut conn = db.db().unwrap();
+        let tx = conn.transaction().unwrap();
+        let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0)).unwrap();
+        for i in 0..125 {
+            let id = format!("sc:{:08}", 1000 + i);
+            let t = Track {
+                id: id.clone(),
+                title: format!("Bài thử {i}"),
+                artist: format!("Ca sĩ {i}"),
+                image: String::new(),
+                duration: 180,
+                album: "SoundCloud".into(),
+            };
+            save_track(&tx, &t).unwrap();
+            // Old entries have smaller last_played; newest entry (124) is most recent.
+            let ts = now - (125 - i as i64) * 60;
+            tx.execute(
+                "INSERT INTO history(track_id, last_played, play_count) VALUES(?1, ?2, 1)",
+                params![id, ts],
+            )
+            .unwrap();
+        }
+        let midnight_a = Track {
+            id: "ytm:midnight001".into(),
+            title: "Bài Đêm 23h".into(),
+            artist: "Đêm".into(),
+            image: String::new(),
+            duration: 200,
+            album: String::new(),
+        };
+        let noon_b = Track {
+            id: "ytm:noon0000002".into(),
+            title: "Bài Trưa 12h".into(),
+            artist: "Trưa".into(),
+            image: String::new(),
+            duration: 200,
+            album: String::new(),
+        };
+        save_track(&tx, &midnight_a).unwrap();
+        save_track(&tx, &noon_b).unwrap();
+        tx.execute(
+            "INSERT INTO play_events(track_id, listened_sec, duration_sec, completed, early_skip, hour_bucket, played_at) VALUES(?1, 60, 200, 0, 0, 23, ?2)",
+            params![midnight_a.id, now - 30],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO play_events(track_id, listened_sec, duration_sec, completed, early_skip, hour_bucket, played_at) VALUES(?1, 60, 200, 0, 0, 12, ?2)",
+            params![noon_b.id, now - 30],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    let ranked_1am = db.ranked_affinity_tracks(1, 20).unwrap();
+    let pos_midnight = ranked_1am.iter().position(|(t, _)| t.id == "ytm:midnight001").unwrap();
+    let pos_noon = ranked_1am.iter().position(|(t, _)| t.id == "ytm:noon0000002").unwrap();
+    assert!(pos_midnight < pos_noon, "23h track should outrank 12h track at 01h via circular hour wrap");
+    let newest_sc = "sc:00001124";
+    assert!(
+        ranked_1am.iter().any(|(t, _)| t.id == newest_sc),
+        "history query must order by last_played DESC so track #124 is never dropped by LIMIT"
+    );
+}
+
+#[test]
 fn backup_byte_limits_match_ui_and_include_whitespace() {
     let limits: serde_json::Value = serde_json::from_str(include_str!("../../../src/backup-limits.json")).unwrap();
     assert_eq!(limits["maxBytes"].as_u64().unwrap(), MAX_BACKUP_BYTES as u64);

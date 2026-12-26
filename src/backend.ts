@@ -437,13 +437,14 @@ export const backend = {
     invoke<CatalogResults>("catalog_charts", { refresh }),
   radio: (
     id: string,
-    opts?: { title?: string; artist?: string; excludeIds?: string[] },
+    opts?: { title?: string; artist?: string; excludeIds?: string[]; excludeTitles?: string[] },
   ) =>
     invoke<Track[]>("catalog_radio", {
       id,
       title: opts?.title ?? null,
       artist: opts?.artist ?? null,
       excludeIds: opts?.excludeIds ?? null,
+      excludeTitles: opts?.excludeTitles ?? null,
     }),
   homeRecommendations: (localHour: number, refresh = false) =>
     invoke<HomeRecommendations>("get_home_recommendations", {

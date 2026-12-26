@@ -22,6 +22,25 @@ pub struct HomeRecommendations {
     pub source: CacheSource,
 }
 
+const NOISE_PHRASES: &[&str] = &[
+    "speed up",
+    "sped up",
+    "lo fi",
+    "bass boosted",
+    "bass boost",
+    "slowed reverb",
+    "slowed and reverb",
+    "nhac tre",
+    "nhac viet",
+    "tiktok trend",
+    "tiktok hot",
+    "full bass",
+    "ban goc",
+    "ban full",
+    "live session",
+];
+
+// IMPORTANT: Never include "mono" (artist MONO) or single digits "1"/"2" ("Bài hát 1" vs "Bài hát 2").
 const NOISE_WORDS: &[&str] = &[
     "official",
     "music",
@@ -32,6 +51,8 @@ const NOISE_WORDS: &[&str] = &[
     "audio",
     "visualizer",
     "remix",
+    "remixed",
+    "rmx",
     "cover",
     "live",
     "acoustic",
@@ -39,62 +60,380 @@ const NOISE_WORDS: &[&str] = &[
     "version",
     "feat",
     "ft",
+    "featuring",
     "hd",
     "4k",
+    "hq",
+    "karaoke",
+    "instrumental",
+    "inst",
+    "beat",
+    "lofi",
+    "chill",
+    "slowed",
+    "reverb",
+    "speedup",
+    "nightcore",
+    "vinahouse",
+    "vietmix",
+    "nonstop",
+    "mashup",
+    "mixset",
+    "mix",
+    "8d",
+    "boosted",
+    "full",
+    "edit",
+    "flip",
+    "bootleg",
+    "vip",
+    "cut",
+    "short",
+    "extended",
+    "radio",
+    "prod",
+    "dj",
+    "ost",
+    "bgm",
+    "tiktok",
+    "trend",
+    "trending",
+    "deep",
+    "house",
+    "edm",
+    "piano",
+    "guitar",
+    "unplugged",
+    "original",
+    "remastered",
+    "deluxe",
+    "stereo",
+    "download",
+];
+
+const DERIVATIVE_KEYWORDS: &[&str] = &[
+    "remix",
+    "remixed",
+    "rmx",
+    "speed up",
+    "sped up",
+    "speedup",
+    "slowed",
+    "reverb",
+    "nightcore",
+    "vinahouse",
+    "vietmix",
+    "nonstop",
+    "mashup",
+    "cover",
+    "8d",
+    "bass boost",
+    "bass boosted",
     "karaoke",
     "instrumental",
     "lofi",
-    "slowed",
-    "reverb",
-    "sped",
-    "up",
+    "lo fi",
+    "bootleg",
+    "flip",
+    "edit",
 ];
 
-pub fn normalize_title_key(raw: &str) -> String {
+const SEGMENT_DERIVATIVE_KEYWORDS: &[&str] = &[
+    "remix",
+    "rmx",
+    "cover",
+    "lofi",
+    "lo fi",
+    "speed",
+    "sped",
+    "slowed",
+    "reverb",
+    "vinahouse",
+    "vietmix",
+    "nightcore",
+    "acoustic",
+    "live",
+    "mashup",
+    "edit",
+    "ver",
+    "version",
+    "dj",
+    "prod",
+    "mix",
+    "beat",
+    "karaoke",
+    "instrumental",
+    "bootleg",
+    "flip",
+    "8d",
+    "nonstop",
+];
+
+pub fn fold_diacritics(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars().flat_map(|c| c.to_lowercase()) {
+        let mapped = match ch {
+            'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă' | 'ằ' | 'ắ'
+            | 'ặ' | 'ẳ' | 'ẵ' | 'ä' | 'å' | 'ā' => 'a',
+            'đ' => 'd',
+            'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' | 'ë' | 'ē' => 'e',
+            'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' | 'î' | 'ï' | 'ī' => 'i',
+            'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ' | 'ơ' | 'ờ' | 'ớ'
+            | 'ợ' | 'ở' | 'ỡ' | 'ö' | 'ø' | 'ō' => 'o',
+            'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' | 'û' | 'ü' | 'ū' => 'u',
+            'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' | 'ÿ' => 'y',
+            'ç' => 'c',
+            'ñ' => 'n',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+fn strip_bracket_groups(raw: &str) -> String {
     let mut cleaned = String::with_capacity(raw.len());
-    let mut paren_depth = 0u32;
-    let mut bracket_depth = 0u32;
+    let mut depth = 0u32;
     for ch in raw.chars() {
         match ch {
-            '|' => break,
-            '(' => {
-                paren_depth += 1;
-                continue;
+            '|' | '•' | '·' | '~' | '—' | '–' => {
+                if depth == 0 {
+                    break;
+                }
             }
-            ')' => {
-                paren_depth = paren_depth.saturating_sub(1);
-                continue;
+            '(' | '[' | '{' | '【' | '「' | '『' => {
+                depth += 1;
             }
-            '[' => {
-                bracket_depth += 1;
-                continue;
+            ')' | ']' | '}' | '】' | '」' | '』' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    cleaned.push(' ');
+                }
             }
-            ']' => {
-                bracket_depth = bracket_depth.saturating_sub(1);
-                continue;
+            _ => {
+                if depth == 0 {
+                    cleaned.push(ch);
+                }
             }
-            _ => {}
-        }
-        if paren_depth == 0 && bracket_depth == 0 {
-            cleaned.push(ch);
         }
     }
+    cleaned
+}
 
-    let head = cleaned.split(" - ").next().unwrap_or(&cleaned);
-    let tokens: Vec<String> = head
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|tok| !tok.is_empty())
-        .map(|tok| tok.to_lowercase())
-        .filter(|tok| !NOISE_WORDS.contains(&tok.as_str()))
+fn is_year_or_ver_noise(tok: &str) -> bool {
+    if tok.len() == 4 && tok.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(year) = tok.parse::<u32>() {
+            return (2015..=2029).contains(&year);
+        }
+    }
+    if let Some(rest) = tok.strip_prefix("ver").or_else(|| tok.strip_prefix('v')) {
+        if !rest.is_empty() && rest.len() <= 2 && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_segment_tokens(segment: &str) -> Vec<String> {
+    let folded = fold_diacritics(segment);
+    let mut spaced: String = folded
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
         .collect();
+    // Collapse whitespace so multi-word phrases match reliably.
+    let collapsed = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut padded = format!(" {collapsed} ");
+    for phrase in NOISE_PHRASES {
+        let needle = format!(" {phrase} ");
+        while padded.contains(&needle) {
+            padded = padded.replace(&needle, " ");
+        }
+    }
+    spaced.clear();
+    let raw_tokens: Vec<&str> = padded.split_whitespace().collect();
+    let mut kept: Vec<String> = Vec::with_capacity(raw_tokens.len());
+    for tok in &raw_tokens {
+        if NOISE_WORDS.contains(tok) {
+            continue;
+        }
+        kept.push((*tok).to_owned());
+    }
+    if kept.len() > 1 {
+        let without_years: Vec<String> = kept
+            .iter()
+            .filter(|t| !is_year_or_ver_noise(t))
+            .cloned()
+            .collect();
+        if !without_years.is_empty() {
+            kept = without_years;
+        }
+    }
+    kept
+}
+
+fn has_segment_keyword(segment: &str, keywords: &[&str]) -> bool {
+    let folded = fold_diacritics(segment);
+    let normalized = format!(
+        " {} ",
+        folded
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    keywords
+        .iter()
+        .any(|kw| normalized.contains(&format!(" {kw} ")))
+}
+
+fn segment_matches_artist(segment: &str, artist_folded: &str) -> bool {
+    if artist_folded.is_empty() {
+        return false;
+    }
+    let seg_norm = fold_diacritics(segment)
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if seg_norm.is_empty() {
+        return false;
+    }
+    let art_parts: Vec<String> = artist_folded
+        .split([',', '&', '×'])
+        .map(|p| {
+            p.chars()
+                .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|p| p.len() >= 2)
+        .collect();
+    art_parts
+        .iter()
+        .any(|a| a == &seg_norm || (a.len() >= 4 && (seg_norm.contains(a.as_str()) || a.contains(seg_norm.as_str()))))
+}
+
+fn is_known_vn_artist_segment(segment: &str) -> bool {
+    let folded = fold_diacritics(segment);
+    let trimmed = folded.trim();
+    if trimmed.starts_with("dj ") {
+        return true;
+    }
+    VN_HINT_TOKENS
+        .iter()
+        .any(|tok| {
+            let tf = fold_diacritics(tok);
+            !tf.is_empty() && (trimmed == tf || (tf.len() >= 5 && trimmed.contains(&tf)))
+        })
+}
+
+fn strip_inline_collab_remix(raw_segment: &str) -> String {
+    let lower = fold_diacritics(raw_segment);
+    for sep in [" x ", " ft ", " ft. ", " feat ", " feat. ", " prod ", " prod. "] {
+        if let Some(pos) = lower.find(sep) {
+            let tail = &lower[pos + sep.len()..];
+            if has_segment_keyword(tail, SEGMENT_DERIVATIVE_KEYWORDS)
+                || sep.contains("feat")
+                || sep.contains("ft")
+                || sep.contains("prod")
+            {
+                let byte_idx = raw_segment
+                    .char_indices()
+                    .nth(lower[..pos].chars().count())
+                    .map(|(i, _)| i)
+                    .unwrap_or(raw_segment.len());
+                let head = raw_segment[..byte_idx].trim();
+                if !head.is_empty() {
+                    return head.to_owned();
+                }
+            }
+        }
+    }
+    raw_segment.to_owned()
+}
+
+pub fn is_derivative_title(raw: &str) -> bool {
+    has_segment_keyword(raw, DERIVATIVE_KEYWORDS)
+}
+
+pub fn canonical_song_key(title: &str, artist: &str) -> String {
+    let no_brackets = strip_bracket_groups(title);
+    let first_part = no_brackets.split("//").next().unwrap_or(&no_brackets).trim();
+    let artist_folded = fold_diacritics(artist);
+
+    let chosen = if let Some((left_raw, right_raw)) = first_part.split_once(" - ") {
+        let left = left_raw.trim();
+        let right = right_raw.trim();
+        let left_tokens = normalize_segment_tokens(left);
+        let right_tokens = normalize_segment_tokens(right);
+        let right_is_derivative = has_segment_keyword(right, SEGMENT_DERIVATIVE_KEYWORDS);
+        let left_is_artist = segment_matches_artist(left, &artist_folded)
+            || (!right_is_derivative
+                && !is_known_vn_artist_segment(right)
+                && is_known_vn_artist_segment(left));
+        let right_is_artist = segment_matches_artist(right, &artist_folded);
+
+        if right_tokens.is_empty() || right_is_derivative || right_is_artist {
+            left
+        } else if left_is_artist || left_tokens.is_empty() {
+            right
+        } else {
+            left
+        }
+    } else {
+        first_part
+    };
+
+    let stripped = strip_inline_collab_remix(chosen);
+    let tokens = normalize_segment_tokens(&stripped);
     if tokens.is_empty() {
-        raw.chars()
-            .filter(|c| c.is_alphanumeric())
-            .flat_map(|c| c.to_lowercase())
-            .collect()
+        let fallback = normalize_segment_tokens(first_part);
+        if fallback.is_empty() {
+            fold_diacritics(title)
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect()
+        } else {
+            fallback.join(" ")
+        }
     } else {
         tokens.join(" ")
     }
+}
+
+pub fn normalize_title_key(raw: &str) -> String {
+    canonical_song_key(raw, "")
+}
+
+pub fn is_same_song_key(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let ta: Vec<&str> = a.split_whitespace().collect();
+    let tb: Vec<&str> = b.split_whitespace().collect();
+    let (short, long) = if ta.len() <= tb.len() {
+        (&ta, &tb)
+    } else {
+        (&tb, &ta)
+    };
+    let diff = long.len().saturating_sub(short.len());
+    if short.len() < 2 || diff == 0 || diff > 3 {
+        return false;
+    }
+    let short_chars: usize = short.iter().map(|t| t.chars().count()).sum();
+    if short_chars < 7 {
+        return false;
+    }
+    long.starts_with(short.as_slice()) || long.ends_with(short.as_slice())
 }
 
 fn primary_artist(artist: &str) -> String {
@@ -329,22 +668,62 @@ pub fn filter_and_diversify_radio_with_lang(
     max_items: usize,
     prefer_vietnamese: bool,
 ) -> Vec<Track> {
-    let mut seen_ids = HashSet::new();
-    let mut seen_titles = HashSet::new();
-    if let Some(key) = seed_title_key {
-        if !key.is_empty() {
-            seen_titles.insert(key.to_owned());
+    let exclude_keys: Vec<String> = seed_title_key
+        .filter(|k| !k.is_empty())
+        .map(|k| vec![k.to_owned()])
+        .unwrap_or_default();
+    filter_and_diversify_radio_strict(
+        candidates,
+        &exclude_keys,
+        exclude_ids,
+        max_items,
+        prefer_vietnamese,
+        false,
+    )
+}
+
+pub fn filter_and_diversify_radio_strict(
+    candidates: Vec<Track>,
+    exclude_keys: &[String],
+    exclude_ids: &HashSet<String>,
+    max_items: usize,
+    prefer_vietnamese: bool,
+    prefer_clean_originals: bool,
+) -> Vec<Track> {
+    let ordered: Vec<Track> = if prefer_clean_originals {
+        let mut clean = Vec::with_capacity(candidates.len());
+        let mut deriv = Vec::new();
+        for t in candidates {
+            if is_derivative_title(&t.title) {
+                deriv.push(t);
+            } else {
+                clean.push(t);
+            }
         }
-    }
+        clean.extend(deriv);
+        clean
+    } else {
+        candidates
+    };
+
+    let mut seen_ids = HashSet::new();
+    let mut seen_keys: Vec<String> = exclude_keys
+        .iter()
+        .filter(|k| !k.is_empty())
+        .cloned()
+        .collect();
 
     let mut filtered = Vec::new();
-    for track in candidates {
+    for track in ordered {
         if exclude_ids.contains(&track.id) || !seen_ids.insert(track.id.clone()) {
             continue;
         }
-        let title_key = normalize_title_key(&track.title);
-        if !title_key.is_empty() && !seen_titles.insert(title_key) {
+        let key = canonical_song_key(&track.title, &track.artist);
+        if !key.is_empty() && seen_keys.iter().any(|existing| is_same_song_key(existing, &key)) {
             continue;
+        }
+        if !key.is_empty() {
+            seen_keys.push(key);
         }
         filtered.push(track);
     }
@@ -359,7 +738,7 @@ pub fn filter_and_diversify_radio_with_lang(
     for t in filtered {
         if is_vietnamese_track(&t.title, &t.artist, &t.id) {
             vn_tier.push(t);
-        } else if t.id.starts_with("aud:") {
+        } else if t.id.starts_with("aud:") || t.id.starts_with("audius:") {
             aud_other.push(t);
         } else {
             yt_other.push(t);
@@ -374,6 +753,80 @@ pub fn filter_and_diversify_radio_with_lang(
     let mut other_tier = yt_other;
     other_tier.extend(aud_other);
     diversify_tier(other_tier, max_items)
+}
+
+fn push_unique_song_key(keys: &mut Vec<String>, key: String) {
+    if !key.is_empty() && !keys.iter().any(|k| is_same_song_key(k, &key)) {
+        keys.push(key);
+    }
+}
+
+pub fn pick_diverse_mix_seeds(
+    affinity: &[(Track, f64)],
+    skipped: &HashSet<String>,
+    max_seeds: usize,
+    rotate: bool,
+) -> Vec<Track> {
+    if max_seeds == 0 {
+        return Vec::new();
+    }
+    let mut eligible: Vec<Track> = affinity
+        .iter()
+        .map(|(t, _)| t.clone())
+        .filter(|t| {
+            remote_track_id(&t.id)
+                && !skipped.contains(&t.id)
+                && !(t.id.starts_with("yt:") && t.duration > 720)
+        })
+        .collect();
+    if rotate && eligible.len() >= 4 {
+        eligible.rotate_left(1);
+    }
+
+    let mut seeds = Vec::with_capacity(max_seeds.min(eligible.len()));
+    let mut used_artists: HashSet<String> = HashSet::new();
+    let mut used_keys: Vec<String> = Vec::new();
+    let mut used_ids: HashSet<String> = HashSet::new();
+
+    // Pass 1: strictly 1 seed per primary artist + distinct canonical song.
+    for track in &eligible {
+        if seeds.len() >= max_seeds {
+            break;
+        }
+        let a = primary_artist(&track.artist);
+        let key = canonical_song_key(&track.title, &track.artist);
+        if !a.is_empty() && used_artists.contains(&a) {
+            continue;
+        }
+        if !key.is_empty() && used_keys.iter().any(|k| is_same_song_key(k, &key)) {
+            continue;
+        }
+        if used_ids.insert(track.id.clone()) {
+            if !a.is_empty() {
+                used_artists.insert(a);
+            }
+            push_unique_song_key(&mut used_keys, key);
+            seeds.push(track.clone());
+        }
+    }
+
+    // Pass 2: if not enough distinct artists, fill remaining slots with distinct songs.
+    for track in eligible {
+        if seeds.len() >= max_seeds {
+            break;
+        }
+        let key = canonical_song_key(&track.title, &track.artist);
+        if used_ids.contains(&track.id) {
+            continue;
+        }
+        if !key.is_empty() && used_keys.iter().any(|k| is_same_song_key(k, &key)) {
+            continue;
+        }
+        used_ids.insert(track.id.clone());
+        push_unique_song_key(&mut used_keys, key);
+        seeds.push(track);
+    }
+    seeds
 }
 
 pub fn greeting_for_hour(hour: u8) -> (&'static str, &'static str) {
@@ -397,6 +850,7 @@ pub fn greeting_for_hour(hour: u8) -> (&'static str, &'static str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn related_tracks(
     catalog: &Catalog,
     audius: &Audius,
@@ -406,6 +860,7 @@ pub async fn related_tracks(
     seed_title: Option<&str>,
     seed_artist: Option<&str>,
     exclude_ids: &[String],
+    exclude_titles: &[String],
     provider_enabled: bool,
 ) -> Result<Vec<Track>> {
     let mut excluded: HashSet<String> = exclude_ids.iter().cloned().collect();
@@ -425,16 +880,67 @@ pub async fn related_tracks(
         .map(str::to_owned)
         .or_else(|| saved_track.as_ref().map(|t| t.artist.clone()))
         .unwrap_or_default();
-    let title_key = (!title.trim().is_empty()).then(|| normalize_title_key(&title));
+
+    let mut exclude_keys: Vec<String> = Vec::new();
+    if !title.trim().is_empty() {
+        push_unique_song_key(&mut exclude_keys, canonical_song_key(&title, &artist));
+    }
+    for raw_t in exclude_titles.iter().take(120) {
+        if !raw_t.trim().is_empty() {
+            push_unique_song_key(&mut exclude_keys, canonical_song_key(raw_t, ""));
+        }
+    }
+    for ex_id in exclude_ids.iter().take(80) {
+        if let Ok(Some(tr)) = store.track_by_id(ex_id) {
+            push_unique_song_key(&mut exclude_keys, canonical_song_key(&tr.title, &tr.artist));
+        }
+    }
 
     let seed_is_vn = is_vietnamese_track(&title, &artist, seed_id);
+    let prefer_clean_originals = !is_derivative_title(&title);
     let mut pool = Vec::new();
     if let Some(sc_id) = soundcloud_id(seed_id) {
         if let Ok(related) = soundcloud.related(store, sc_id).await {
             pool.extend(related);
         }
+        // Second-hop SoundCloud expansion when aggressive remix/duplicate filtering leaves < 8 distinct songs.
+        let initial_sc = filter_and_diversify_radio_strict(
+            pool.clone(),
+            &exclude_keys,
+            &excluded,
+            20,
+            seed_is_vn,
+            prefer_clean_originals,
+        );
+        if initial_sc.len() < 8 {
+            let mut hop_ids = Vec::new();
+            for t in &initial_sc {
+                if let Some(hop_sc_id) = soundcloud_id(&t.id) {
+                    if hop_sc_id != sc_id {
+                        hop_ids.push(hop_sc_id.to_owned());
+                        if hop_ids.len() >= 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+            for hop_sc_id in hop_ids {
+                if let Ok(more_sc) = soundcloud.related(store, &hop_sc_id).await {
+                    pool.extend(more_sc);
+                }
+            }
+        }
     }
-    if provider_enabled && pool.len() < 8 {
+    let mut diversified = filter_and_diversify_radio_strict(
+        pool.clone(),
+        &exclude_keys,
+        &excluded,
+        20,
+        seed_is_vn,
+        prefer_clean_originals,
+    );
+
+    if provider_enabled && diversified.len() < 8 {
         if let Some(vid) = video_id(seed_id) {
             if let Ok(radio) = catalog.radio(store, vid).await {
                 pool.extend(radio);
@@ -449,15 +955,15 @@ pub async fn related_tracks(
                 }
             }
         }
+        diversified = filter_and_diversify_radio_strict(
+            pool.clone(),
+            &exclude_keys,
+            &excluded,
+            20,
+            seed_is_vn,
+            prefer_clean_originals,
+        );
     }
-
-    let mut diversified = filter_and_diversify_radio_with_lang(
-        pool.clone(),
-        title_key.as_deref(),
-        &excluded,
-        20,
-        seed_is_vn,
-    );
 
     if diversified.len() < 8 {
         let mut fallback = Vec::new();
@@ -510,20 +1016,22 @@ pub async fn related_tracks(
 
         let mut combined_raw = pool;
         combined_raw.extend(fallback);
-        diversified = filter_and_diversify_radio_with_lang(
+        diversified = filter_and_diversify_radio_strict(
             combined_raw.clone(),
-            title_key.as_deref(),
+            &exclude_keys,
             &excluded,
             20,
             seed_is_vn,
+            prefer_clean_originals,
         );
         if diversified.is_empty() && !combined_raw.is_empty() {
-            diversified = filter_and_diversify_radio_with_lang(
+            diversified = filter_and_diversify_radio_strict(
                 combined_raw,
-                title_key.as_deref(),
+                &exclude_keys,
                 &excluded,
                 20,
                 false,
+                prefer_clean_originals,
             );
         }
     }
@@ -544,8 +1052,8 @@ pub async fn home_recommendations(
 ) -> Result<HomeRecommendations> {
     let hour = local_hour.min(23);
     let revision = store.history_revision()?;
-    // v2 may contain a stale snapshot written by an earlier app after clearing history.
-    let cache_key = format!("home_rec:v3:{revision}:{hour}");
+    // v4 isolates provider state and uses canonical song dedup + diverse seeds.
+    let cache_key = format!("home_rec:v4:{revision}:{hour}:{}", if provider_enabled { 1 } else { 0 });
     if !refresh {
         if let Ok(Some((json, true))) = store.cache_get(&cache_key) {
             if let Ok(mut cached) = serde_json::from_str::<HomeRecommendations>(&json) {
@@ -559,7 +1067,7 @@ pub async fn home_recommendations(
 
     let (greeting, subtitle) = greeting_for_hour(hour);
     let skipped = store.early_skipped_ids(200).unwrap_or_default();
-    let affinity = store.ranked_affinity_tracks(hour, 16).unwrap_or_default();
+    let affinity = store.ranked_affinity_tracks(hour, 24).unwrap_or_default();
 
     let mut charts_tracks = Vec::new();
     if provider_enabled {
@@ -573,46 +1081,54 @@ pub async fn home_recommendations(
         .map(|r| r.tracks)
         .unwrap_or_default();
 
-    // 1. Shortcuts (Nghe lại nhanh): top affinity tracks, padded with charts/audius on cold start
+    // 1. Shortcuts (Nghe lại nhanh): top affinity tracks, canonical song dedup + max 2 per artist
     let mut shortcuts = Vec::new();
     let mut shortcut_seen = HashSet::new();
-    let mut shortcut_titles = HashSet::new();
-    for (track, _) in &affinity {
+    let mut shortcut_keys: Vec<String> = Vec::new();
+    let mut shortcut_artist_counts: HashMap<String, usize> = HashMap::new();
+    for track in affinity
+        .iter()
+        .map(|(t, _)| t)
+        .chain(charts_tracks.iter())
+        .chain(audius_tracks.iter())
+    {
         if shortcuts.len() >= 8 {
             break;
         }
-        if skipped.contains(&track.id) {
+        if skipped.contains(&track.id) || shortcut_seen.contains(&track.id) {
             continue;
         }
-        let tk = normalize_title_key(&track.title);
-        if shortcut_seen.insert(track.id.clone()) && (tk.is_empty() || shortcut_titles.insert(tk)) {
-            shortcuts.push(track.clone());
-        }
-    }
-    for track in charts_tracks.iter().chain(audius_tracks.iter()) {
-        if shortcuts.len() >= 8 {
-            break;
-        }
-        if skipped.contains(&track.id) {
+        let artist_key = primary_artist(&track.artist);
+        if !artist_key.is_empty() && shortcut_artist_counts.get(&artist_key).copied().unwrap_or(0) >= 2 {
             continue;
         }
-        let tk = normalize_title_key(&track.title);
-        if shortcut_seen.insert(track.id.clone()) && (tk.is_empty() || shortcut_titles.insert(tk)) {
-            shortcuts.push(track.clone());
+        let tk = canonical_song_key(&track.title, &track.artist);
+        if !tk.is_empty() && shortcut_keys.iter().any(|k| is_same_song_key(k, &tk)) {
+            continue;
         }
+        shortcut_seen.insert(track.id.clone());
+        push_unique_song_key(&mut shortcut_keys, tk);
+        if !artist_key.is_empty() {
+            *shortcut_artist_counts.entry(artist_key).or_insert(0) += 1;
+        }
+        shortcuts.push(track.clone());
     }
 
-    // 2. Discover Mix (BaRT-inspired ~75% radio from top seeds + ~25% exploration)
-    let seeds: Vec<Track> = affinity
-        .iter()
-        .map(|(t, _)| t.clone())
-        .filter(|t| remote_track_id(&t.id) && !skipped.contains(&t.id))
-        .take(3)
-        .collect();
+    // 2. Discover Mix (diverse artist seeds, skip long videos >12m, rotate on refresh)
+    let seeds = pick_diverse_mix_seeds(&affinity, &skipped, 4, refresh);
+    let has_sc_seed = seeds.iter().any(|s| soundcloud_id(&s.id).is_some());
+    let seeds_mostly_derivative = !seeds.is_empty()
+        && seeds.iter().filter(|s| is_derivative_title(&s.title)).count() * 2 > seeds.len();
 
     let mut exploit_pool = Vec::new();
     let mut seed_excludes: Vec<String> = seeds.iter().map(|t| t.id.clone()).collect();
+    seed_excludes.extend(shortcut_seen.iter().cloned());
     seed_excludes.extend(skipped.iter().cloned());
+    let mut seed_exclude_titles: Vec<String> = shortcuts
+        .iter()
+        .chain(seeds.iter())
+        .map(|t| t.title.clone())
+        .collect();
 
     for seed in &seeds {
         if let Ok(rel) = related_tracks(
@@ -624,12 +1140,14 @@ pub async fn home_recommendations(
             Some(&seed.title),
             Some(&seed.artist),
             &seed_excludes,
+            &seed_exclude_titles,
             provider_enabled,
         )
         .await
         {
             for item in rel.into_iter().take(5) {
                 seed_excludes.push(item.id.clone());
+                seed_exclude_titles.push(item.title.clone());
                 exploit_pool.push(item);
             }
         }
@@ -640,6 +1158,7 @@ pub async fn home_recommendations(
     for s in &seeds {
         seen_discover_ids.insert(s.id.clone());
     }
+    seen_discover_ids.extend(shortcut_seen.iter().cloned());
     let user_prefers_vn = seeds.is_empty()
         || seeds
             .iter()
@@ -647,13 +1166,22 @@ pub async fn home_recommendations(
             .count()
             * 2
             >= seeds.len();
-    let explore_source: Vec<Track> = if !charts_tracks.is_empty() {
+
+    let mut explore_source: Vec<Track> = if !charts_tracks.is_empty() {
         charts_tracks.clone()
     } else {
-        audius_tracks.clone()
+        Vec::new()
     };
+    if has_sc_seed || !provider_enabled {
+        if let Ok(sc_home) = soundcloud.home(store, false).await {
+            explore_source.extend(sc_home.tracks);
+        }
+    }
+    if explore_source.is_empty() {
+        explore_source.extend(audius_tracks.clone());
+    }
     for t in &explore_source {
-        if !seen_discover_ids.contains(&t.id) && !shortcut_seen.contains(&t.id) {
+        if !seen_discover_ids.contains(&t.id) {
             explore_pool.push(t.clone());
         }
     }
@@ -662,7 +1190,7 @@ pub async fn home_recommendations(
     let mut combined_discover = Vec::new();
     let mut ei = 0;
     let mut xi = 0;
-    while combined_discover.len() < 24 && (ei < exploit_pool.len() || xi < explore_pool.len()) {
+    while combined_discover.len() < 36 && (ei < exploit_pool.len() || xi < explore_pool.len()) {
         for _ in 0..3 {
             if ei < exploit_pool.len() {
                 combined_discover.push(exploit_pool[ei].clone());
@@ -674,26 +1202,37 @@ pub async fn home_recommendations(
             xi += 1;
         }
     }
-    let mut discover = filter_and_diversify_radio_with_lang(
+    let mut blocked_discover_keys = shortcut_keys.clone();
+    for s in &seeds {
+        push_unique_song_key(&mut blocked_discover_keys, canonical_song_key(&s.title, &s.artist));
+    }
+    let mut discover = filter_and_diversify_radio_strict(
         combined_discover.clone(),
-        None,
+        &blocked_discover_keys,
         &seen_discover_ids,
         16,
         user_prefers_vn,
+        !seeds_mostly_derivative,
     );
     if user_prefers_vn && discover.len() < 6 {
-        discover = filter_and_diversify_radio_with_lang(
+        discover = filter_and_diversify_radio_strict(
             combined_discover,
-            None,
+            &blocked_discover_keys,
             &seen_discover_ids,
             16,
             false,
+            !seeds_mostly_derivative,
         );
     }
 
-    // 3. New Releases (from subscribed channels within 28 days, padded with top artists/charts)
+    // 3. New Releases (deduped against shortcuts & discover by canonical song key)
     let mut new_releases = Vec::new();
     let mut nr_seen = HashSet::new();
+    let mut nr_keys = blocked_discover_keys.clone();
+    for t in &discover {
+        nr_seen.insert(t.id.clone());
+        push_unique_song_key(&mut nr_keys, canonical_song_key(&t.title, &t.artist));
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -714,9 +1253,14 @@ pub async fn home_recommendations(
                         }
                     }
                     let id = format!("yt:{}", v.id);
-                    if skipped.contains(&id) || !nr_seen.insert(id.clone()) {
+                    if skipped.contains(&id) || shortcut_seen.contains(&id) || !nr_seen.insert(id.clone()) {
                         continue;
                     }
+                    let tk = canonical_song_key(&v.title, &v.channel_name);
+                    if !tk.is_empty() && nr_keys.iter().any(|k| is_same_song_key(k, &tk)) {
+                        continue;
+                    }
+                    push_unique_song_key(&mut nr_keys, tk);
                     music_vids.push(Track {
                         id,
                         title: v.title,
@@ -743,9 +1287,15 @@ pub async fn home_recommendations(
             }
             if let Ok(found) = catalog.search(store, artist, Kind::Tracks, false).await {
                 for t in found.tracks.into_iter().take(4) {
-                    if !skipped.contains(&t.id) && nr_seen.insert(t.id.clone()) {
-                        new_releases.push(t);
+                    if skipped.contains(&t.id) || shortcut_seen.contains(&t.id) || !nr_seen.insert(t.id.clone()) {
+                        continue;
                     }
+                    let tk = canonical_song_key(&t.title, &t.artist);
+                    if !tk.is_empty() && nr_keys.iter().any(|k| is_same_song_key(k, &tk)) {
+                        continue;
+                    }
+                    push_unique_song_key(&mut nr_keys, tk);
+                    new_releases.push(t);
                 }
             }
         }
@@ -755,9 +1305,15 @@ pub async fn home_recommendations(
             if new_releases.len() >= 8 {
                 break;
             }
-            if !skipped.contains(&t.id) && !shortcut_seen.contains(&t.id) && nr_seen.insert(t.id.clone()) {
-                new_releases.push(t.clone());
+            if skipped.contains(&t.id) || shortcut_seen.contains(&t.id) || !nr_seen.insert(t.id.clone()) {
+                continue;
             }
+            let tk = canonical_song_key(&t.title, &t.artist);
+            if !tk.is_empty() && nr_keys.iter().any(|k| is_same_song_key(k, &tk)) {
+                continue;
+            }
+            push_unique_song_key(&mut nr_keys, tk);
+            new_releases.push(t.clone());
         }
     }
 
@@ -888,5 +1444,80 @@ mod tests {
         );
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].id, "ytm:en1");
+    }
+
+    #[test]
+    fn soundcloud_canonical_dedup_catches_cross_artist_and_remix_variants() {
+        let base = canonical_song_key("Nơi Này Có Anh", "Sơn Tùng M-TP");
+        assert_eq!(base, "noi nay co anh");
+        assert_eq!(base, canonical_song_key("Sơn Tùng M-TP - Nơi Này Có Anh", "Nhạc Trẻ 24h"));
+        assert_eq!(base, canonical_song_key("Noi Nay Co Anh (Speed Up)", "Random Uploader"));
+        assert_eq!(base, canonical_song_key("Nơi Này Có Anh x Masew Remix", "Masew Fans"));
+        assert_eq!(base, canonical_song_key("Nơi Này Có Anh - DJ Nam Vinahouse 2026", "DJ Nam"));
+        assert_eq!(base, canonical_song_key("Nơi Này Có Anh [Slowed + Reverb]", "Lofi Zone"));
+        assert!(is_same_song_key(&base, &canonical_song_key("Nơi Này Có Anh Triple D", "Triple D")));
+
+        // Distinct songs must remain distinct (single digits, MONO artist, CJK, distinct modifiers)
+        assert_ne!(
+            canonical_song_key("Bài hát 1", "Ca sĩ A"),
+            canonical_song_key("Bài hát 2", "Ca sĩ A")
+        );
+        assert!(!is_same_song_key(
+            &canonical_song_key("Mưa", "Ca sĩ A"),
+            &canonical_song_key("Mưa Đêm", "Ca sĩ A")
+        ));
+        assert_ne!(
+            canonical_song_key("春", "Artist"),
+            canonical_song_key("夏", "Artist")
+        );
+        assert_eq!(canonical_song_key("Waiting For You", "MONO"), "waiting for you");
+    }
+
+    #[test]
+    fn radio_strict_prefers_clean_original_and_drops_duplicates() {
+        let candidates = vec![
+            mk("sc:1", "Cắt Đôi Nỗi Sầu (DJ Remix 2026)", "Uploader 1"),
+            mk("sc:2", "Tăng Duy Tân - Cắt Đôi Nỗi Sầu", "Uploader 2"),
+            mk("sc:3", "Bên Trên Tầng Lầu (Speed Up)", "Uploader 3"),
+            mk("sc:4", "Bên Trên Tầng Lầu", "Tăng Duy Tân"),
+            mk("sc:5", "Nàng Thơ", "Hoàng Dũng"),
+        ];
+        let exclude_keys = vec![canonical_song_key("Cắt Đôi Nỗi Sầu", "Tăng Duy Tân")];
+        let out = filter_and_diversify_radio_strict(
+            candidates,
+            &exclude_keys,
+            &HashSet::new(),
+            10,
+            true,
+            true,
+        );
+        let ids: Vec<&str> = out.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&"sc:4"), "clean original must beat Speed Up variant");
+        assert!(!ids.contains(&"sc:3"), "Speed Up variant of same song must be dropped");
+        assert!(ids.contains(&"sc:5"));
+    }
+
+    #[test]
+    fn pick_diverse_mix_seeds_diversifies_artists_skips_long_videos_and_rotates() {
+        let mut long_yt = mk("yt:longvid1234", "Podcast Dài", "Host");
+        long_yt.duration = 3600;
+        let affinity = vec![
+            (long_yt, 20.0),
+            (mk("ytm:aaaaaaaaaa1", "Bài A1", "Nghệ sĩ A"), 10.0),
+            (mk("ytm:aaaaaaaaaa2", "Bài A2", "Nghệ sĩ A"), 9.0),
+            (mk("sc:100000001", "Bài B1", "Nghệ sĩ B"), 8.0),
+            (mk("ytm:cccccccccc1", "Bài C1", "Nghệ sĩ C"), 7.0),
+            (mk("ytm:dddddddddd1", "Bài D1", "Nghệ sĩ D"), 6.0),
+        ];
+        let seeds0 = pick_diverse_mix_seeds(&affinity, &HashSet::new(), 4, false);
+        assert_eq!(
+            seeds0.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["ytm:aaaaaaaaaa1", "sc:100000001", "ytm:cccccccccc1", "ytm:dddddddddd1"]
+        );
+
+        let seeds1 = pick_diverse_mix_seeds(&affinity, &HashSet::new(), 4, true);
+        assert_eq!(seeds1[0].id, "ytm:aaaaaaaaaa2", "refresh rotates seed order");
+        assert_eq!(seeds1.len(), 4);
     }
 }
