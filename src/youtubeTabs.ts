@@ -13,6 +13,8 @@ export type YouTubeBrowserTab = {
   route: YtTabRoute;
   backStack: YtTabRoute[];
   forwardStack: YtTabRoute[];
+  backScrolls?: number[];
+  forwardScrolls?: number[];
   title: string;
   isLive?: boolean;
   scrollTop: number;
@@ -190,7 +192,7 @@ export function closeTab(
 export function navigateActiveTab(
   state: YouTubeTabsState,
   route: YtTabRoute,
-  opts?: { replace?: boolean; preserveScroll?: number },
+  opts?: { replace?: boolean; preserveScroll?: number; fromScroll?: number },
 ): YouTubeTabsState {
   const tabs = state.tabs.map((tab) => {
     if (tab.id !== state.activeTabId) return tab;
@@ -208,11 +210,17 @@ export function navigateActiveTab(
     const nextBack = opts?.replace
       ? tab.backStack
       : [...tab.backStack.slice(-24), { ...tab.route }];
+    const prevBackScrolls = tab.backScrolls ?? tab.backStack.map(() => 0);
+    const nextBackScrolls = opts?.replace
+      ? prevBackScrolls
+      : [...prevBackScrolls.slice(-24), Math.max(0, Math.round(opts?.fromScroll ?? tab.scrollTop ?? 0))];
     return {
       ...tab,
       route,
       backStack: nextBack,
       forwardStack: opts?.replace ? tab.forwardStack : [],
+      backScrolls: nextBackScrolls,
+      forwardScrolls: opts?.replace ? tab.forwardScrolls : [],
       title: tabLabelForRoute(route),
       isLive: route.kind === "watch" ? Boolean(route.video.isLive) : undefined,
       scrollTop: opts?.preserveScroll ?? 0,
@@ -234,10 +242,17 @@ export function navigateActiveTab(
   };
 }
 
-export function goBackInActiveTab(state: YouTubeTabsState): YouTubeTabsState {
+export function goBackInActiveTab(
+  state: YouTubeTabsState,
+  currentScroll?: number,
+): YouTubeTabsState {
   const active = state.tabs.find((t) => t.id === state.activeTabId);
   if (!active || active.backStack.length === 0) return state;
   const prev = active.backStack[active.backStack.length - 1];
+  const prevBackScrolls = active.backScrolls ?? active.backStack.map(() => 0);
+  const restoredScroll = prevBackScrolls[prevBackScrolls.length - 1] ?? 0;
+  const prevForwardScrolls = active.forwardScrolls ?? active.forwardStack.map(() => 0);
+  const leavingScroll = Math.max(0, Math.round(currentScroll ?? active.scrollTop ?? 0));
   const tabs = state.tabs.map((tab) => {
     if (tab.id !== active.id) return tab;
     return {
@@ -245,9 +260,11 @@ export function goBackInActiveTab(state: YouTubeTabsState): YouTubeTabsState {
       route: prev,
       backStack: tab.backStack.slice(0, -1),
       forwardStack: [...tab.forwardStack.slice(-24), tab.route],
+      backScrolls: prevBackScrolls.slice(0, -1),
+      forwardScrolls: [...prevForwardScrolls.slice(-24), leavingScroll],
       title: tabLabelForRoute(prev),
       isLive: prev.kind === "watch" ? Boolean(prev.video.isLive) : undefined,
-      scrollTop: 0,
+      scrollTop: restoredScroll,
       resumeTime:
         prev.kind === "watch"
           ? state.videoPositions[prev.video.id]
@@ -262,10 +279,17 @@ export function goBackInActiveTab(state: YouTubeTabsState): YouTubeTabsState {
   return { ...state, tabs, playingTabId: nextPlayingTabId };
 }
 
-export function goForwardInActiveTab(state: YouTubeTabsState): YouTubeTabsState {
+export function goForwardInActiveTab(
+  state: YouTubeTabsState,
+  currentScroll?: number,
+): YouTubeTabsState {
   const active = state.tabs.find((t) => t.id === state.activeTabId);
   if (!active || active.forwardStack.length === 0) return state;
   const next = active.forwardStack[active.forwardStack.length - 1];
+  const prevForwardScrolls = active.forwardScrolls ?? active.forwardStack.map(() => 0);
+  const restoredScroll = prevForwardScrolls[prevForwardScrolls.length - 1] ?? 0;
+  const prevBackScrolls = active.backScrolls ?? active.backStack.map(() => 0);
+  const leavingScroll = Math.max(0, Math.round(currentScroll ?? active.scrollTop ?? 0));
   const tabs = state.tabs.map((tab) => {
     if (tab.id !== active.id) return tab;
     return {
@@ -273,9 +297,11 @@ export function goForwardInActiveTab(state: YouTubeTabsState): YouTubeTabsState 
       route: next,
       backStack: [...tab.backStack.slice(-24), tab.route],
       forwardStack: tab.forwardStack.slice(0, -1),
+      backScrolls: [...prevBackScrolls.slice(-24), leavingScroll],
+      forwardScrolls: prevForwardScrolls.slice(0, -1),
       title: tabLabelForRoute(next),
       isLive: next.kind === "watch" ? Boolean(next.video.isLive) : undefined,
-      scrollTop: 0,
+      scrollTop: restoredScroll,
       resumeTime:
         next.kind === "watch"
           ? state.videoPositions[next.video.id]

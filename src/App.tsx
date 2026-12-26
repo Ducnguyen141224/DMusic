@@ -844,9 +844,14 @@ export default function App() {
     let rafId = 0;
     let timerId: number | undefined;
     let inFlight = false;
+    let pending = false;
     const win = getCurrentWindow();
     const syncMax = () => {
-      if (!active || inFlight) return;
+      if (!active) return;
+      if (inFlight) {
+        pending = true;
+        return;
+      }
       inFlight = true;
       void win
         .isMaximized()
@@ -856,6 +861,10 @@ export default function App() {
         .catch(() => {})
         .finally(() => {
           inFlight = false;
+          if (pending && active) {
+            pending = false;
+            syncMax();
+          }
         });
     };
     const scheduleSyncMax = () => {
@@ -1967,9 +1976,8 @@ export default function App() {
   }
 
   function playFavoritesList() {
-    const favList = allTracks.filter((t) => favorites.includes(t.id));
-    if (favList.length) {
-      choose(favList[0], favList);
+    if (favoriteTracks.length) {
+      choose(favoriteTracks[0], favoriteTracks);
       navigate("favorites");
     } else {
       navigate("favorites");
@@ -1981,7 +1989,7 @@ export default function App() {
     const pl = playlists.find((p) => p.id === playlistId);
     if (!pl) return;
     const list = pl.ids
-      .map((id) => allTracks.find((t) => t.id === id))
+      .map((id) => trackById.get(id))
       .filter((t): t is Track => Boolean(t));
     if (list.length) {
       choose(list[0], list);
@@ -2002,8 +2010,12 @@ export default function App() {
     ) {
       return;
     }
+    const now = Date.now();
+    for (const [k, ts] of failedPreloadRef.current) {
+      if (now - ts >= 60_000) failedPreloadRef.current.delete(k);
+    }
     const lastFailAt = failedPreloadRef.current.get(nextTrack.id);
-    if (lastFailAt && Date.now() - lastFailAt < 60_000) {
+    if (lastFailAt && now - lastFailAt < 60_000) {
       return;
     }
     const targetDeck = getStandbyDeck();
@@ -2055,6 +2067,10 @@ export default function App() {
         if (!attached && preloadedNextRef.current?.trackId === nextTrack.id) {
           preloadedNextRef.current = null;
           failedPreloadRef.current.set(nextTrack.id, Date.now());
+          if (failedPreloadRef.current.size > 64) {
+            const firstKey = failedPreloadRef.current.keys().next().value;
+            if (firstKey !== undefined) failedPreloadRef.current.delete(firstKey);
+          }
         }
       } else {
         detachHlsDeck(targetDeck);
@@ -2066,6 +2082,10 @@ export default function App() {
       }
     } catch {
       failedPreloadRef.current.set(nextTrack.id, Date.now());
+      if (failedPreloadRef.current.size > 64) {
+        const firstKey = failedPreloadRef.current.keys().next().value;
+        if (firstKey !== undefined) failedPreloadRef.current.delete(firstKey);
+      }
       // Preload failure falls back safely to on-demand play at track end.
     } finally {
       if (preloadingForIdRef.current === nextTrack.id) {
@@ -3168,7 +3188,7 @@ export default function App() {
           playing: ytActive ? ytPlayback.playing : playing,
           position: pos,
           duration: dur,
-          liked: ytActive ? false : liked,
+          liked: ytActive ? favoritesSet.has(ytPlayback.id) : liked,
           accent: trackAccent,
           quickPicks: widgetQuickPicks,
           queue: widgetQueuePayload,
@@ -3425,8 +3445,15 @@ export default function App() {
     onOpenFullPlayer: openWidgetFullPlayer,
   };
 
+  const [visibleTrackCap, setVisibleTrackCap] = useState(120);
+  useEffect(() => {
+    setVisibleTrackCap(120);
+  }, [page, selectedPlaylist, query, collection?.id]);
+
   function trackRows(list: Track[], options?: { radioOnSelect?: boolean }) {
     const startRadio = Boolean(options?.radioOnSelect);
+    const displayed = list.length > visibleTrackCap ? list.slice(0, visibleTrackCap) : list;
+    const remaining = list.length - displayed.length;
     return list.length ? (
       <div className="track-table">
         <div className="table-heading">
@@ -3437,7 +3464,7 @@ export default function App() {
           <Clock3 size={15} />
           <span />
         </div>
-        {list.map((track, i) => (
+        {displayed.map((track, i) => (
           <div
             className={`track-row ${track.id === current.id ? "current-track" : ""}`}
             key={track.id}
@@ -3628,6 +3655,17 @@ export default function App() {
             </div>
           </div>
         ))}
+        {remaining > 0 && (
+          <div style={{ display: "flex", justifyContent: "center", padding: "12px 0" }}>
+            <button
+              type="button"
+              className="secondary-action"
+              onClick={() => setVisibleTrackCap((prev) => prev + 120)}
+            >
+              Hiện thêm {Math.min(120, remaining)} bài ({remaining} còn lại)
+            </button>
+          </div>
+        )}
       </div>
     ) : (
       <div className="empty-state">

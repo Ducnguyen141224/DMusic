@@ -83,8 +83,17 @@ export function createInlineVideoSurfaceWriter(
       if (!unchanged) write(surface);
     },
     rebind(currentOwner: symbol) {
-      // Media3 was detached when music took over, even if the CSS bounds never changed.
-      if (owner === currentOwner && desired.visible) write(desired);
+      // Media3 was detached when music took over or PiP exited, even if CSS bounds never changed.
+      if (owner === currentOwner) {
+        key = null;
+        if (desired.visible) write(desired);
+        else write({ visible: false });
+      } else if (owner === null) {
+        key = null;
+      }
+    },
+    invalidate() {
+      key = null;
     },
     release(currentOwner: symbol) {
       if (owner !== currentOwner) return;

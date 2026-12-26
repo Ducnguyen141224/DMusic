@@ -79,6 +79,8 @@ pub struct TvPollResult {
     pub account: Option<TvAccount>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub committed: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -92,22 +94,65 @@ static TV_TOKEN_CACHE: OnceLock<RwLock<Option<(String, Instant, Duration)>>> = O
 static ACCOUNT_PROBE_BACKOFF: OnceLock<RwLock<Option<Instant>>> = OnceLock::new();
 static ACCOUNT_PROBE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static TV_SESSION_EPOCH: AtomicU64 = AtomicU64::new(1);
-static TV_LOGIN_EPOCH: AtomicU64 = AtomicU64::new(1);
+static TV_LOGIN_GLOBAL_EPOCH: AtomicU64 = AtomicU64::new(1);
+static TV_LOGIN_ATTEMPT_SEQ: AtomicU64 = AtomicU64::new(1);
+static TV_CANCELLED_ATTEMPTS: OnceLock<std::sync::Mutex<HashSet<u64>>> = OnceLock::new();
+static TV_LOGIN_COMMIT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 pub fn current_session_epoch() -> u64 {
     TV_SESSION_EPOCH.load(Ordering::Acquire)
 }
 
-pub fn current_login_epoch() -> u64 {
-    TV_LOGIN_EPOCH.load(Ordering::Acquire)
+pub fn current_login_global_epoch() -> u64 {
+    TV_LOGIN_GLOBAL_EPOCH.load(Ordering::Acquire)
 }
 
-pub fn cancel_login() -> u64 {
-    TV_LOGIN_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
+fn cancelled_attempts() -> &'static std::sync::Mutex<HashSet<u64>> {
+    TV_CANCELLED_ATTEMPTS.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
 }
 
-fn login_epoch_active(expected: Option<u64>) -> bool {
-    expected.is_none_or(|ep| current_login_epoch() == ep)
+fn login_commit_lock() -> &'static tokio::sync::Mutex<()> {
+    TV_LOGIN_COMMIT_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+pub fn begin_login_attempt() -> u64 {
+    TV_LOGIN_ATTEMPT_SEQ.fetch_add(1, Ordering::AcqRel)
+}
+
+pub fn cancel_login(attempt_id: Option<u64>) -> u64 {
+    match attempt_id {
+        Some(id) if id > 0 => {
+            if let Ok(mut set) = cancelled_attempts().lock() {
+                if set.len() >= 128 {
+                    let drop_keys: Vec<u64> = set.iter().copied().take(64).collect();
+                    for k in drop_keys {
+                        set.remove(&k);
+                    }
+                }
+                set.insert(id);
+            }
+            current_login_global_epoch()
+        }
+        _ => {
+            if let Ok(mut set) = cancelled_attempts().lock() {
+                set.clear();
+            }
+            TV_LOGIN_GLOBAL_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
+        }
+    }
+}
+
+fn login_attempt_active(attempt_id: Option<u64>, global_epoch: u64) -> bool {
+    if current_login_global_epoch() != global_epoch {
+        return false;
+    }
+    match attempt_id {
+        Some(id) if id > 0 => cancelled_attempts()
+            .lock()
+            .map(|set| !set.contains(&id))
+            .unwrap_or(false),
+        _ => true,
+    }
 }
 
 pub fn session_cache_scope(store: &Store) -> String {
@@ -496,7 +541,14 @@ fn random_device_id() -> String {
     format!("{}{}", u1.simple(), u2.simple())[..32].to_owned()
 }
 
-pub async fn start_login() -> Result<TvDeviceCode> {
+pub async fn start_login(requested_attempt: Option<u64>) -> Result<TvDeviceCode> {
+    let attempt_id = requested_attempt
+        .filter(|id| *id > 0)
+        .unwrap_or_else(begin_login_attempt);
+    let start_global = current_login_global_epoch();
+    if !login_attempt_active(Some(attempt_id), start_global) {
+        return Err(AppError::AuthDenied);
+    }
     let http = build_client()?;
     let body = json!({
         "client_id": TV_CLIENT_ID,
@@ -510,6 +562,9 @@ pub async fn start_login() -> Result<TvDeviceCode> {
         .send()
         .await
         .map_err(|_| AppError::ProviderUnavailable)?;
+    if !login_attempt_active(Some(attempt_id), start_global) {
+        return Err(AppError::AuthDenied);
+    }
     if !resp.status().is_success() {
         return Err(AppError::ProviderUnavailable);
     }
@@ -528,14 +583,16 @@ pub async fn start_login() -> Result<TvDeviceCode> {
         .to_owned();
     let mut activate = url::Url::parse(ACTIVATE_URL).map_err(|_| AppError::ProviderUnavailable)?;
     activate.query_pairs_mut().append_pair("user_code", &user_code);
-    let login_epoch = cancel_login();
+    if !login_attempt_active(Some(attempt_id), start_global) {
+        return Err(AppError::AuthDenied);
+    }
     Ok(TvDeviceCode {
         device_code,
         user_code,
         verification_url: activate.into(),
         interval: v.get("interval").and_then(Value::as_u64).unwrap_or(5).max(3),
         expires_in: v.get("expires_in").and_then(Value::as_u64).unwrap_or(1800),
-        login_epoch,
+        login_epoch: attempt_id,
     })
 }
 
@@ -567,11 +624,13 @@ pub async fn poll_login(
     if code.is_empty() || code.len() > 512 {
         return Err(AppError::InvalidInput);
     }
-    if !login_epoch_active(login_epoch) {
+    let start_global = current_login_global_epoch();
+    if !login_attempt_active(login_epoch, start_global) {
         return Ok(TvPollResult {
             status: "cancelled".to_owned(),
             account: None,
             error: None,
+            committed: Some(false),
         });
     }
     let http = build_client()?;
@@ -582,11 +641,12 @@ pub async fn poll_login(
         .send()
         .await
         .map_err(|_| AppError::ProviderUnavailable)?;
-    if !login_epoch_active(login_epoch) {
+    if !login_attempt_active(login_epoch, start_global) {
         return Ok(TvPollResult {
             status: "cancelled".to_owned(),
             account: None,
             error: None,
+            committed: Some(false),
         });
     }
     let status = resp.status();
@@ -608,6 +668,7 @@ pub async fn poll_login(
             status: mapped.to_owned(),
             account: None,
             error: detail,
+            committed: None,
         });
     }
 
@@ -623,55 +684,49 @@ pub async fn poll_login(
         .filter(|s| !s.is_empty())
         .ok_or(AppError::AuthRequired)?
         .to_owned();
-
-    if !login_epoch_active(login_epoch) {
-        return Ok(TvPollResult {
-            status: "cancelled".to_owned(),
-            account: None,
-            error: None,
-        });
-    }
     let expires_in = v.get("expires_in").and_then(Value::as_u64);
-    cache_token(&access_token, expires_in).await;
-    clear_account_probe_backoff().await;
-    // Save session first so login completes immediately without blocking up to 48s on optional profile probes.
-    if !login_epoch_active(login_epoch) {
-        return Ok(TvPollResult {
-            status: "cancelled".to_owned(),
-            account: None,
-            error: None,
-        });
-    }
-    save_session(
-        store,
-        &StoredTvSession {
-            refresh_token,
-            account: None,
-        },
-    )?;
-    let epoch = current_session_epoch();
-    let account = tokio::time::timeout(
-        Duration::from_secs(3),
-        fetch_account_info(&http, &access_token),
-    )
-    .await
-    .ok()
-    .flatten();
-    if login_epoch_active(login_epoch) {
-        if let Some(ref acct) = account {
-            update_stored_account(store, acct, epoch);
+
+    // Atomic commit boundary: persist DB session FIRST, then publish token cache under lock.
+    let session_epoch = {
+        let _commit_guard = login_commit_lock().lock().await;
+        if !login_attempt_active(login_epoch, start_global) {
+            return Ok(TvPollResult {
+                status: "cancelled".to_owned(),
+                account: None,
+                error: None,
+                committed: Some(false),
+            });
         }
+        save_session(
+            store,
+            &StoredTvSession {
+                refresh_token,
+                account: None,
+            },
+        )?;
+        cache_token(&access_token, expires_in).await;
+        clear_account_probe_backoff().await;
+        current_session_epoch()
+    };
+
+    // Retain any partial account fields gathered before the outer 3s login deadline (D05).
+    let account =
+        fetch_account_info_with_deadline(&http, &access_token, Duration::from_secs(3)).await;
+    if let Some(ref acct) = account {
+        update_stored_account(store, acct, session_epoch);
     }
 
     Ok(TvPollResult {
         status: "approved".to_owned(),
         account,
         error: None,
+        committed: Some(true),
     })
 }
 
 pub async fn disconnect(store: &Store) -> Result<()> {
-    cancel_login();
+    let _commit_guard = login_commit_lock().lock().await;
+    cancel_login(None);
     if let Some(session) = load_session(store) {
         if let Ok(http) = build_client() {
             let _ = tokio::time::timeout(
@@ -1114,7 +1169,11 @@ async fn probe_google_userinfo(http: &Client, token: &str) -> Option<TvAccount> 
     valid_account(TvAccount { name, handle, avatar })
 }
 
-async fn fetch_account_info(http: &Client, token: &str) -> Option<TvAccount> {
+async fn fetch_account_info_with_deadline(
+    http: &Client,
+    token: &str,
+    deadline: Duration,
+) -> Option<TvAccount> {
     let partial = std::sync::Arc::new(std::sync::Mutex::new(TvAccount::default()));
     let partial_ref = partial.clone();
     let merge_into_partial = |found: TvAccount| {
@@ -1157,7 +1216,7 @@ async fn fetch_account_info(http: &Client, token: &str) -> Option<TvAccount> {
             }
         }
     };
-    let _ = tokio::time::timeout(Duration::from_secs(6), inner).await;
+    let _ = tokio::time::timeout(deadline, inner).await;
     let merged = partial.lock().map(|m| m.clone()).unwrap_or_default();
     let result = valid_account(merged);
     eprintln!(
@@ -1166,6 +1225,10 @@ async fn fetch_account_info(http: &Client, token: &str) -> Option<TvAccount> {
         result.as_ref().is_some_and(|a| !a.avatar.is_empty())
     );
     result
+}
+
+async fn fetch_account_info(http: &Client, token: &str) -> Option<TvAccount> {
+    fetch_account_info_with_deadline(http, token, Duration::from_secs(6)).await
 }
 
 fn extract_account_fields(h: &Value) -> Option<TvAccount> {
@@ -1382,13 +1445,22 @@ fn tag_history_cursor(source: &str, tok: Option<String>) -> Option<String> {
         .map(|t| format!("{source}:{t}"))
 }
 
-fn parse_history_cursor(raw: &str) -> (&str, &str) {
+fn parse_history_cursor(raw: &str) -> Result<(&str, &str)> {
     if let Some(t) = raw.strip_prefix("web:") {
-        ("web", t)
+        let trimmed = t.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput);
+        }
+        Ok(("web", trimmed))
     } else if let Some(t) = raw.strip_prefix("tv:") {
-        ("tv", t)
+        let trimmed = t.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput);
+        }
+        Ok(("tv", trimmed))
     } else {
-        ("tv", raw)
+        // Reject untagged legacy cursors so an old WEB token is never sent to TVHTML5.
+        Err(AppError::InvalidInput)
     }
 }
 
@@ -1439,7 +1511,7 @@ pub async fn tv_history(
         });
     };
 
-    let (source, tok) = parse_history_cursor(raw_tok);
+    let (source, tok) = parse_history_cursor(raw_tok)?;
     let resp = if source == "web" {
         web_browse_authed(http, store, json!({ "continuation": tok })).await?
     } else {
@@ -2349,18 +2421,27 @@ mod tests {
             tag_history_cursor("web", Some("abc123".to_owned())),
             Some("web:abc123".to_owned())
         );
-        assert_eq!(parse_history_cursor("web:abc123"), ("web", "abc123"));
-        assert_eq!(parse_history_cursor("tv:xyz789"), ("tv", "xyz789"));
-        assert_eq!(parse_history_cursor("legacy_tok"), ("tv", "legacy_tok"));
+        assert_eq!(parse_history_cursor("web:abc123").ok(), Some(("web", "abc123")));
+        assert_eq!(parse_history_cursor("tv:xyz789").ok(), Some(("tv", "xyz789")));
+        assert!(parse_history_cursor("legacy_tok").is_err());
+        assert!(parse_history_cursor("web:").is_err());
     }
 
     #[test]
     fn login_epoch_cancel_invalidates_previous_epoch() {
-        let ep = cancel_login();
-        assert!(login_epoch_active(Some(ep)));
-        let next = cancel_login();
-        assert!(next > ep);
-        assert!(!login_epoch_active(Some(ep)));
-        assert!(login_epoch_active(Some(next)));
+        let g = current_login_global_epoch();
+        let a = begin_login_attempt();
+        let b = begin_login_attempt();
+        assert!(login_attempt_active(Some(a), g));
+        assert!(login_attempt_active(Some(b), g));
+        // Cancelling older attempt A must never cancel newer attempt B!
+        cancel_login(Some(a));
+        assert!(!login_attempt_active(Some(a), g));
+        assert!(login_attempt_active(Some(b), g));
+        // Global disconnect cancel invalidates everything prior.
+        let next_g = cancel_login(None);
+        assert!(next_g > g);
+        assert!(!login_attempt_active(Some(b), g));
+        assert!(login_attempt_active(Some(begin_login_attempt()), next_g));
     }
 }

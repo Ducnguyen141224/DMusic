@@ -1,4 +1,5 @@
 import { createPortal } from "react-dom";
+import { listen } from "@tauri-apps/api/event";
 import {
   mergeSubscriptionChannelVideos,
   resolveWatchIsLive,
@@ -266,14 +267,18 @@ export const YouTubeView = memo(function YouTubeView({
     route.kind === "watch" &&
     route.video.id === watching?.id;
   const [legacyOAuthPresent, setLegacyOAuthPresent] = useState(false);
-  const channelInFlightMapRef = useRef(new Map<string, Promise<YtChannelPage>>());
+  const channelSeqRef = useRef(new Map<string, number>());
   const activeChannelIdRef = useRef<string | null>(null);
   activeChannelIdRef.current = activeRouteChannelId;
-  const tabScrollTopsRef = useRef(new Map<string, number>());
   const tvLoginEpochRef = useRef<number | null>(null);
-  const closeAnimTimerRef = useRef<number | null>(null);
+  const closingGhostTimerRef = useRef<number | null>(null);
+  const closingGhostSeqRef = useRef(0);
   const miniEnterTimerRef = useRef<number | null>(null);
-  const [closingMini, setClosingMini] = useState(false);
+  const [closingMiniGhost, setClosingMiniGhost] = useState<{
+    key: number;
+    thumbnail: string;
+    corner: "br" | "bl" | "tr" | "tl";
+  } | null>(null);
   const [minimizingEnter, setMinimizingEnter] = useState(false);
 
   const [isMobile, setIsMobile] = useState(() => isPhoneViewport());
@@ -325,8 +330,14 @@ export const YouTubeView = memo(function YouTubeView({
   const channelPage = activeRouteChannelId
     ? channelPages[activeRouteChannelId] ?? null
     : null;
-  const [channelLoading, setChannelLoading] = useState(false);
-  const [channelError, setChannelError] = useState("");
+  const [channelLoadingMap, setChannelLoadingMap] = useState<Record<string, boolean>>({});
+  const [channelErrorMap, setChannelErrorMap] = useState<Record<string, string>>({});
+  const channelLoading = activeRouteChannelId
+    ? Boolean(channelLoadingMap[activeRouteChannelId])
+    : false;
+  const channelError = activeRouteChannelId
+    ? channelErrorMap[activeRouteChannelId] ?? ""
+    : "";
 
   const [cardMenu, setCardMenu] = useState<{
     video: YtVideo;
@@ -600,11 +611,12 @@ export const YouTubeView = memo(function YouTubeView({
   }, []);
 
   const cancelTvLogin = useCallback(() => {
+    const attemptToCancel = tvLoginEpochRef.current;
     stopTvPoll();
     tvLoginEpochRef.current = null;
     setTvLoginCode(null);
-    if (native) {
-      void backend.ytTvCancelLogin().catch(() => {});
+    if (native && attemptToCancel !== null) {
+      void backend.ytTvCancelLogin(attemptToCancel).catch(() => {});
     }
   }, [stopTvPoll]);
 
@@ -623,15 +635,13 @@ export const YouTubeView = memo(function YouTubeView({
     setSlotRect(null);
   }, []);
 
-  const saveCurrentTabScroll = useCallback(() => {
+  const readCurrentScrollTop = useCallback((): number => {
     const mainEl = document.getElementById("main-content");
-    if (!mainEl) return;
-    tabScrollTopsRef.current.set(tabsStateRef.current.activeTabId, mainEl.scrollTop);
+    return mainEl ? Math.max(0, Math.round(mainEl.scrollTop)) : 0;
   }, []);
 
-  const restoreTabScroll = useCallback(
-    (tabId: string) => {
-      const target = tabScrollTopsRef.current.get(tabId) ?? 0;
+  const applyScrollTop = useCallback(
+    (target: number) => {
       if (target <= 0) {
         onScrollToTop();
         return;
@@ -647,7 +657,7 @@ export const YouTubeView = memo(function YouTubeView({
   useEffect(
     () => () => {
       stopTvPoll();
-      if (closeAnimTimerRef.current) window.clearTimeout(closeAnimTimerRef.current);
+      if (closingGhostTimerRef.current) window.clearTimeout(closingGhostTimerRef.current);
       if (miniEnterTimerRef.current) window.clearTimeout(miniEnterTimerRef.current);
     },
     [stopTvPoll],
@@ -756,12 +766,18 @@ export const YouTubeView = memo(function YouTubeView({
     }
     try {
       const gen = tvPollGenRef.current;
-      const code = await backend.ytTvStartLogin();
+      const reservedAttempt = await backend.ytTvBeginLogin();
       if (tvPollGenRef.current !== gen) {
-        void backend.ytTvCancelLogin().catch(() => {});
+        void backend.ytTvCancelLogin(reservedAttempt).catch(() => {});
         return;
       }
-      tvLoginEpochRef.current = code.loginEpoch || null;
+      tvLoginEpochRef.current = reservedAttempt;
+      const code = await backend.ytTvStartLogin(reservedAttempt);
+      if (tvPollGenRef.current !== gen) {
+        void backend.ytTvCancelLogin(reservedAttempt).catch(() => {});
+        return;
+      }
+      tvLoginEpochRef.current = code.loginEpoch || reservedAttempt;
       setTvLoginCode(code);
       setTvPolling(true);
       void backend.openExternalUrl(code.verificationUrl).catch(() => {
@@ -1041,26 +1057,36 @@ export const YouTubeView = memo(function YouTubeView({
     const complete = page.liveTabComplete !== false && page.source !== "stale_cache";
     setChannelPillCache((previous) => {
       if ((previous[id]?.request ?? 0) > request) return previous;
-      return {
-        ...previous,
-        [id]: {
-          videos: page.videos,
-          request,
-          liveOrder: page.source === "live" && complete ? request : 0,
-          complete,
-        },
-      };
+      return putBoundedRecord(
+        previous,
+        [
+          [
+            id,
+            {
+              videos: page.videos,
+              request,
+              liveOrder: page.source === "live" && complete ? request : 0,
+              complete,
+            },
+          ],
+        ],
+        16,
+      );
     });
   }, []);
 
   const fetchChannelIntoState = useCallback(
     async (channelIdOrUrl: string, refresh = false) => {
       if (!channelIdOrUrl) return;
-      const inflightKey = `${channelIdOrUrl}:${refresh ? "1" : "0"}`;
-      if (activeChannelIdRef.current === channelIdOrUrl) {
-        setChannelError("");
-        setChannelLoading(true);
-      }
+      const seq = (channelSeqRef.current.get(channelIdOrUrl) ?? 0) + 1;
+      channelSeqRef.current.set(channelIdOrUrl, seq);
+      setChannelErrorMap((prev) => {
+        if (!prev[channelIdOrUrl]) return prev;
+        const next = { ...prev };
+        delete next[channelIdOrUrl];
+        return next;
+      });
+      setChannelLoadingMap((prev) => ({ ...prev, [channelIdOrUrl]: true }));
       if (!native) {
         const match =
           DEMO_VIDEOS.find((v) => v.channelId === channelIdOrUrl) ??
@@ -1090,41 +1116,48 @@ export const YouTubeView = memo(function YouTubeView({
             16,
           ),
         );
-        if (activeChannelIdRef.current === channelIdOrUrl) setChannelLoading(false);
+        setChannelLoadingMap((prev) => ({
+          ...prev,
+          [channelIdOrUrl]: false,
+          [demoPage.channel.id]: false,
+        }));
         return;
       }
 
-      let promise = channelInFlightMapRef.current.get(inflightKey);
       const liveRequest = ++liveEvidenceRequest.current;
-      if (!promise) {
-        promise = backend.ytChannel(channelIdOrUrl, refresh);
-        channelInFlightMapRef.current.set(inflightKey, promise);
-      }
       try {
-        const page = await promise;
+        const page = await backend.ytChannel(channelIdOrUrl, refresh);
+        if (channelSeqRef.current.get(channelIdOrUrl) !== seq) return;
+        const canonicalId = page.channel.id;
         setChannelPages((prev) =>
           putBoundedRecord(
             prev,
             [
               [channelIdOrUrl, page],
-              [page.channel.id, page],
+              [canonicalId, page],
             ],
             16,
           ),
         );
         cacheChannelPill(page, liveRequest);
-        if (activeChannelIdRef.current === channelIdOrUrl) {
-          setChannelError("");
-          setChannelLoading(false);
-        }
+        setChannelErrorMap((prev) => {
+          const next = { ...prev };
+          delete next[channelIdOrUrl];
+          delete next[canonicalId];
+          return next;
+        });
       } catch (e) {
-        if (activeChannelIdRef.current === channelIdOrUrl) {
-          setChannelError(backendMessage(e));
-          setChannelLoading(false);
-        }
+        if (channelSeqRef.current.get(channelIdOrUrl) !== seq) return;
+        setChannelErrorMap((prev) => ({
+          ...prev,
+          [channelIdOrUrl]: backendMessage(e),
+        }));
       } finally {
-        if (channelInFlightMapRef.current.get(inflightKey) === promise) {
-          channelInFlightMapRef.current.delete(inflightKey);
+        if (channelSeqRef.current.get(channelIdOrUrl) === seq) {
+          setChannelLoadingMap((prev) => ({
+            ...prev,
+            [channelIdOrUrl]: false,
+          }));
         }
       }
     },
@@ -1135,6 +1168,87 @@ export const YouTubeView = memo(function YouTubeView({
     void loadSubscriptions();
     void refreshLocalHistoryState();
   }, [loadSubscriptions, refreshLocalHistoryState]);
+
+  useEffect(() => {
+    if (!native) return;
+    let active = true;
+    const unlistenPromise = listen<
+      Array<{
+        videoId: string;
+        channelId: string;
+        channelName: string;
+        channelAvatar: string;
+      }>
+    >("dmusic-yt-avatars-updated", (event) => {
+      if (!active || !Array.isArray(event.payload) || !event.payload.length) return;
+      const byVideo = new Map<
+        string,
+        { channelId: string; channelName: string; channelAvatar: string }
+      >();
+      for (const p of event.payload) {
+        if (p?.videoId) {
+          byVideo.set(p.videoId, {
+            channelId: p.channelId || "",
+            channelName: p.channelName || "",
+            channelAvatar: p.channelAvatar || "",
+          });
+        }
+      }
+      if (!byVideo.size) return;
+      const patchFeed = (feed: YtFeedResult): YtFeedResult => {
+        let changed = false;
+        const videos = feed.videos.map((v) => {
+          const patch = byVideo.get(v.id);
+          if (!patch) return v;
+          const nextId = !v.channelId && patch.channelId ? patch.channelId : v.channelId;
+          const nextName =
+            (!v.channelName || v.channelName === "YouTube") &&
+            patch.channelName &&
+            patch.channelName !== "YouTube"
+              ? patch.channelName
+              : v.channelName;
+          const nextAvatar =
+            !v.channelAvatar && patch.channelAvatar ? patch.channelAvatar : v.channelAvatar;
+          if (
+            nextId === v.channelId &&
+            nextName === v.channelName &&
+            nextAvatar === v.channelAvatar
+          ) {
+            return v;
+          }
+          changed = true;
+          return {
+            ...v,
+            channelId: nextId,
+            channelName: nextName,
+            channelAvatar: nextAvatar,
+          };
+        });
+        return changed ? { ...feed, videos } : feed;
+      };
+      setHomeFeeds((prev) => {
+        let any = false;
+        const next: Record<string, YtFeedResult> = {};
+        for (const [k, f] of Object.entries(prev)) {
+          const patched = patchFeed(f);
+          if (patched !== f) any = true;
+          next[k] = patched;
+        }
+        return any ? next : prev;
+      });
+      setSubsFeedSnapshot((prev) => {
+        if (!prev) return prev;
+        const patched = patchFeed(prev.feed);
+        return patched === prev.feed ? prev : { ...prev, feed: patched };
+      });
+      setCloudHistory((prev) => (prev ? patchFeed(prev) : prev));
+      setSearchResult((prev) => (prev ? patchFeed(prev) : prev));
+    });
+    return () => {
+      active = false;
+      void unlistenPromise.then((fn) => fn());
+    };
+  }, []);
 
   useEffect(() => {
     const refresh = appliedFeedRevisionRef.current !== tvAccountRevision;
@@ -1344,13 +1458,8 @@ export const YouTubeView = memo(function YouTubeView({
     video: YtVideo,
     opts?: { fromHistory?: boolean; inNewTab?: boolean },
   ) {
-    if (closeAnimTimerRef.current) {
-      window.clearTimeout(closeAnimTimerRef.current);
-      closeAnimTimerRef.current = null;
-    }
-    setClosingMini(false);
+    const leavingScroll = readCurrentScrollTop();
     setMinimizingEnter(false);
-    saveCurrentTabScroll();
     openVideoEpoch.current = androidSleepFence.capture();
     onPauseAudio();
     onScrollToTop();
@@ -1375,7 +1484,7 @@ export const YouTubeView = memo(function YouTubeView({
         const nextState = addTab(saved, nextRoute, true);
         return setPlayingTab(nextState, nextState.activeTabId);
       }
-      const nextState = navigateActiveTab(saved, nextRoute);
+      const nextState = navigateActiveTab(saved, nextRoute, { fromScroll: leavingScroll });
       return setPlayingTab(nextState, saved.activeTabId);
     });
     setMinimized(false);
@@ -1418,14 +1527,15 @@ export const YouTubeView = memo(function YouTubeView({
 
   function openChannel(channelIdOrUrl: string, name?: string, inNewTab = false) {
     if (!channelIdOrUrl) return;
-    saveCurrentTabScroll();
+    const leavingScroll = readCurrentScrollTop();
     const nextRoute: YtTabRoute = {
       kind: "channel",
       channelId: channelIdOrUrl,
       channelName: name,
     };
     if (inNewTab) {
-      const res = tryAddTab(withSavedResumeTime(tabsStateRef.current), nextRoute, true);
+      const saved = updateTabMeta(withSavedResumeTime(tabsStateRef.current), tabsStateRef.current.activeTabId, { scrollTop: leavingScroll });
+      const res = tryAddTab(saved, nextRoute, true);
       if (!res.added) {
         onNotify(`Đã đạt giới hạn ${MAX_YT_TABS} tab YouTube.`);
         return;
@@ -1446,12 +1556,12 @@ export const YouTubeView = memo(function YouTubeView({
     if (watching && !minimized) {
       enterMinimizedSmooth();
     }
-    setTabsState((prev) => navigateActiveTab(withSavedResumeTime(prev), nextRoute));
+    setTabsState((prev) => navigateActiveTab(withSavedResumeTime(prev), nextRoute, { fromScroll: leavingScroll }));
     void fetchChannelIntoState(channelIdOrUrl, false);
   }
 
   function navigateToSection(section: YtSection, category?: string) {
-    saveCurrentTabScroll();
+    const leavingScroll = readCurrentScrollTop();
     onScrollToTop();
     setWatchDrawerOpen(false);
     setSelectedChannelId(null);
@@ -1459,11 +1569,15 @@ export const YouTubeView = memo(function YouTubeView({
       enterMinimizedSmooth();
     }
     setTabsState((prev) =>
-      navigateActiveTab(withSavedResumeTime(prev), {
-        kind: "section",
-        section,
-        category: section === "home" ? category ?? "all" : undefined,
-      }),
+      navigateActiveTab(
+        withSavedResumeTime(prev),
+        {
+          kind: "section",
+          section,
+          category: section === "home" ? category ?? "all" : undefined,
+        },
+        { fromScroll: leavingScroll },
+      ),
     );
   }
 
@@ -1495,17 +1609,21 @@ export const YouTubeView = memo(function YouTubeView({
       return;
     }
     recordLocalSearch(trimmed);
-    saveCurrentTabScroll();
+    const leavingScroll = readCurrentScrollTop();
     if (watching && !minimized) {
       enterMinimizedSmooth();
     }
     onScrollToTop();
     setTabsState((prev) =>
-      navigateActiveTab(withSavedResumeTime(prev), {
-        kind: "search",
-        query: trimmed,
-        searchKind: "videos",
-      }),
+      navigateActiveTab(
+        withSavedResumeTime(prev),
+        {
+          kind: "search",
+          query: trimmed,
+          searchKind: "videos",
+        },
+        { fromScroll: leavingScroll },
+      ),
     );
   }
 
@@ -1516,14 +1634,14 @@ export const YouTubeView = memo(function YouTubeView({
       onNotify(`Đã đạt giới hạn ${MAX_YT_TABS} tab YouTube.`);
       return;
     }
-    saveCurrentTabScroll();
+    const leavingScroll = readCurrentScrollTop();
     if (watching && !minimized) {
       persistCurrentPlayingWatchProgress();
       enterMinimizedSmooth();
     }
     setTabsState((prev) =>
       addTab(
-        withSavedResumeTime(prev),
+        updateTabMeta(withSavedResumeTime(prev), prev.activeTabId, { scrollTop: leavingScroll }),
         { kind: "section", section: "home", category: "all" },
         true,
       ),
@@ -1534,19 +1652,21 @@ export const YouTubeView = memo(function YouTubeView({
   function handleSelectTab(tabId: string) {
     const target = tabsStateRef.current.tabs.find((t) => t.id === tabId);
     if (!target) return;
-    saveCurrentTabScroll();
+    const leavingScroll = readCurrentScrollTop();
     setWatchDrawerOpen(false);
     if (target.route.kind === "watch") {
       if (target.id === tabsStateRef.current.playingTabId) {
-        setTabsState((prev) => selectTab(prev, tabId));
+        setTabsState((prev) =>
+          selectTab(updateTabMeta(prev, prev.activeTabId, { scrollTop: leavingScroll }), tabId),
+        );
         setMinimized(false);
-        restoreTabScroll(tabId);
+        applyScrollTop(target.scrollTop ?? 0);
       } else {
         openVideoEpoch.current = androidSleepFence.capture();
         persistCurrentPlayingWatchProgress();
         const nextVideo = target.route.video;
         setTabsState((prev) => {
-          const saved = withSavedResumeTime(prev);
+          const saved = updateTabMeta(withSavedResumeTime(prev), prev.activeTabId, { scrollTop: leavingScroll });
           return setPlayingTab(selectTab(saved, tabId), tabId);
         });
         recordLocalWatch(nextVideo, 0);
@@ -1559,16 +1679,13 @@ export const YouTubeView = memo(function YouTubeView({
     if (watching && !minimized) {
       enterMinimizedSmooth();
     }
-    setTabsState((prev) => selectTab(withSavedResumeTime(prev), tabId));
-    restoreTabScroll(tabId);
+    setTabsState((prev) =>
+      selectTab(updateTabMeta(withSavedResumeTime(prev), prev.activeTabId, { scrollTop: leavingScroll }), tabId),
+    );
+    applyScrollTop(target.scrollTop ?? 0);
   }
 
   const restorePlayingVideo = useCallback(() => {
-    if (closeAnimTimerRef.current) {
-      window.clearTimeout(closeAnimTimerRef.current);
-      closeAnimTimerRef.current = null;
-    }
-    setClosingMini(false);
     setMinimizingEnter(false);
     setTabsState((prev) => {
       const pv = prev.playingVideo;
@@ -1591,11 +1708,6 @@ export const YouTubeView = memo(function YouTubeView({
   }, [onRestoreTab, onScrollToTop, withSavedResumeTime]);
 
   function finalizeCloseWatch(snapshotPos?: number, snapshotVideoId?: string) {
-    if (closeAnimTimerRef.current) {
-      window.clearTimeout(closeAnimTimerRef.current);
-      closeAnimTimerRef.current = null;
-    }
-    setClosingMini(false);
     setMinimizingEnter(false);
     const snapBefore = tabsStateRef.current;
     const savedPos =
@@ -1632,6 +1744,7 @@ export const YouTubeView = memo(function YouTubeView({
           : prev;
       return setPlayingTab(saved, null);
     });
+    miniSurfaceReleaseRef.current();
     clearHoleCutouts();
     document.documentElement.classList.remove("yt-is-fullscreen", "yt-native-hole");
     if (android) {
@@ -1643,29 +1756,26 @@ export const YouTubeView = memo(function YouTubeView({
   function closeWatch() {
     persistCurrentPlayingWatchProgress();
     const savedPos = youtubeTimeStore.getSnapshot().position;
-    const savedVidId = tabsStateRef.current.playingVideo?.id ?? "";
-    playerCtrlRef.current?.pause();
-    clearHoleCutouts();
-    if (android && minimized) {
-      miniSurfaceReleaseRef.current();
-      void backend.setPipState(false, false, 16, 9, "").catch(() => {});
-      setClosingMini(true);
-      if (closeAnimTimerRef.current) window.clearTimeout(closeAnimTimerRef.current);
-      closeAnimTimerRef.current = window.setTimeout(() => {
-        finalizeCloseWatch(savedPos, savedVidId);
-      }, 135);
-      return;
+    const closingVideo = tabsStateRef.current.playingVideo;
+    const savedVidId = closingVideo?.id ?? "";
+    // Spawn lightweight visual ghost so logical close commits immediately (zero race with Next/new video/closeTab!).
+    if (android && minimized && closingVideo) {
+      const ghostKey = ++closingGhostSeqRef.current;
+      setClosingMiniGhost({
+        key: ghostKey,
+        thumbnail: closingVideo.thumbnail || art.placeholder,
+        corner: miniCorner,
+      });
+      if (closingGhostTimerRef.current) window.clearTimeout(closingGhostTimerRef.current);
+      closingGhostTimerRef.current = window.setTimeout(() => {
+        closingGhostTimerRef.current = null;
+        setClosingMiniGhost((prev) => (prev?.key === ghostKey ? null : prev));
+      }, 150);
     }
     finalizeCloseWatch(savedPos, savedVidId);
   }
 
   function handleCloseTab(tabId: string) {
-    if (closeAnimTimerRef.current) {
-      window.clearTimeout(closeAnimTimerRef.current);
-      closeAnimTimerRef.current = null;
-    }
-    setClosingMini(false);
-    tabScrollTopsRef.current.delete(tabId);
     const willClosePlaying = tabsStateRef.current.playingTabId === tabId;
     const savedPos = youtubeTimeStore.getSnapshot().position;
     const savedVidId = tabsStateRef.current.playingVideo?.id ?? "";
@@ -1700,6 +1810,7 @@ export const YouTubeView = memo(function YouTubeView({
       watchHistoryRef.current = [];
       setHasPrevVideo(false);
       lastWatchSyncRef.current = "";
+      miniSurfaceReleaseRef.current();
       clearHoleCutouts();
       document.documentElement.classList.remove("yt-is-fullscreen", "yt-native-hole");
       if (android) {
@@ -1716,9 +1827,9 @@ export const YouTubeView = memo(function YouTubeView({
   }
 
   function handleHistoryBack() {
-    saveCurrentTabScroll();
+    const leavingScroll = readCurrentScrollTop();
     const saved = withSavedResumeTime(tabsStateRef.current);
-    const next = goBackInActiveTab(saved);
+    const next = goBackInActiveTab(saved, leavingScroll);
     if (next === saved) return;
     setTabsState(next);
     const nextActive = next.tabs.find((t) => t.id === next.activeTabId);
@@ -1727,13 +1838,13 @@ export const YouTubeView = memo(function YouTubeView({
     } else if (watching && !minimized) {
       enterMinimizedSmooth();
     }
-    restoreTabScroll(next.activeTabId);
+    applyScrollTop(nextActive?.scrollTop ?? 0);
   }
 
   function handleHistoryForward() {
-    saveCurrentTabScroll();
+    const leavingScroll = readCurrentScrollTop();
     const saved = withSavedResumeTime(tabsStateRef.current);
-    const next = goForwardInActiveTab(saved);
+    const next = goForwardInActiveTab(saved, leavingScroll);
     if (next === saved) return;
     setTabsState(next);
     const nextActive = next.tabs.find((t) => t.id === next.activeTabId);
@@ -1742,7 +1853,7 @@ export const YouTubeView = memo(function YouTubeView({
     } else if (watching && !minimized) {
       enterMinimizedSmooth();
     }
-    restoreTabScroll(next.activeTabId);
+    applyScrollTop(nextActive?.scrollTop ?? 0);
   }
 
   useEffect(() => {
@@ -2058,21 +2169,27 @@ export const YouTubeView = memo(function YouTubeView({
     subsFeedSnapshot?.liveOrder,
   ]);
 
+  const deArrowMapRef = useRef(deArrowMap);
+  deArrowMapRef.current = deArrowMap;
+
   useEffect(() => {
     if (!deArrowEnabled || !native) return;
+    // Cap scan to active watch + first 48 visible cards and omit deArrowMap from deps so LRU eviction never triggers a loop (N03).
     const candidates = [
       ...(watching?.id ? [watching.id] : []),
-      ...displayedVideos.map((v) => v.id),
+      ...displayedVideos.slice(0, 48).map((v) => v.id),
     ];
     const unique = [...new Set(candidates)];
     const ids = unique
-      .filter((id) => !(id in deArrowMap) && !deArrowRequestedRef.current.has(id))
+      .filter(
+        (id) => !(id in deArrowMapRef.current) && !deArrowRequestedRef.current.has(id),
+      )
       .slice(0, 36);
     if (!ids.length) return;
     for (const id of ids) deArrowRequestedRef.current.add(id);
-    if (deArrowRequestedRef.current.size > 400) {
+    if (deArrowRequestedRef.current.size > 1000) {
       deArrowRequestedRef.current = new Set(
-        [...deArrowRequestedRef.current].slice(-250),
+        [...deArrowRequestedRef.current].slice(-800),
       );
     }
     let cancelled = false;
@@ -2085,7 +2202,7 @@ export const YouTubeView = memo(function YouTubeView({
         }
         if (batch && Object.keys(batch).length > 0) {
           setDeArrowMap((prev) =>
-            putBoundedRecord(prev, Object.entries(batch), 200),
+            putBoundedRecord(prev, Object.entries(batch), 400),
           );
         }
       })
@@ -2095,7 +2212,7 @@ export const YouTubeView = memo(function YouTubeView({
     return () => {
       cancelled = true;
     };
-  }, [deArrowEnabled, displayedVideos, deArrowMap, watching?.id]);
+  }, [deArrowEnabled, displayedVideos, watching?.id]);
 
   const loadMoreFeed = useCallback(async () => {
     const cont = activeFeed?.continuation;
@@ -2946,7 +3063,7 @@ export const YouTubeView = memo(function YouTubeView({
         createPortal(
           <div
             ref={miniPortalHostRef}
-            className={`yt-player-portal-host is-st-watch ${minimized ? "is-minimized" : "is-full"} ${minimized && minimizingEnter ? "is-minimizing-enter" : ""} ${closingMini ? "is-closing" : ""} ${playerFullscreen ? "is-fs" : ""}`}
+            className={`yt-player-portal-host is-st-watch ${minimized ? "is-minimized" : "is-full"} ${minimized && minimizingEnter ? "is-minimizing-enter" : ""} ${playerFullscreen ? "is-fs" : ""}`}
             data-corner={minimized ? miniCorner : undefined}
             style={portalStyle}
             onClick={
@@ -3157,6 +3274,23 @@ export const YouTubeView = memo(function YouTubeView({
               }}
               initialResumeTime={watching ? tabsState.videoPositions[watching.id] ?? playingTabObj?.resumeTime : undefined}
               tabId={playingTabObj?.id}
+            />
+          </div>,
+          document.body,
+        )}
+      {closingMiniGhost &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            key={closingMiniGhost.key}
+            className="yt-player-portal-host is-st-watch is-minimized is-closing"
+            data-corner={closingMiniGhost.corner}
+            aria-hidden="true"
+          >
+            <img
+              src={closingMiniGhost.thumbnail}
+              alt=""
+              style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
             />
           </div>,
           document.body,
@@ -3434,6 +3568,10 @@ function ShakaVideoPlayer({
   );
   const [isCompactViewport, setIsCompactViewport] = useState(() => isPhoneViewport());
   const [fsChatOpen, setFsChatOpen] = useState(true);
+  const [fsChatAvailable, setFsChatAvailable] = useState(true);
+  useEffect(() => {
+    setFsChatAvailable(true);
+  }, [video.id]);
   const [videoPixelSize, setVideoPixelSize] = useState({ w: 16, h: 9 });
   const minimizedRef = useRef(minimized);
   minimizedRef.current = minimized;
@@ -3524,6 +3662,10 @@ function ShakaVideoPlayer({
   const [buffering, setBuffering] = useState(false);
   const [error, setError] = useState("");
   const [playing, setPlaying] = useState(false);
+  const playingRef = useRef(false);
+  playingRef.current = playing;
+  const bufferingRef = useRef(false);
+  bufferingRef.current = buffering;
   const [currentTime, setCurrentTime] = useState(0);
   currentTimeRef.current = currentTime;
   const [duration, setDuration] = useState(video.duration || 0);
@@ -4586,13 +4728,29 @@ function ShakaVideoPlayer({
       } catch {
         // Ignore transient state poll failures while ExoPlayer prepares
       }
-      if (!disposed) timer = setTimeout(() => void pollNativeState(), 500);
+      if (!disposed) {
+        const nextDelay = document.hidden
+          ? 4000
+          : playingRef.current || bufferingRef.current
+            ? 500
+            : 2000;
+        timer = setTimeout(() => void pollNativeState(), nextDelay);
+      }
     };
 
+    const wakePoll = () => {
+      if (disposed) return;
+      if (timer) clearTimeout(timer);
+      void pollNativeState();
+    };
+    document.addEventListener("visibilitychange", wakePoll);
+    window.addEventListener("dmusic-pip-changed", wakePoll);
     void pollNativeState();
     return () => {
       disposed = true;
       if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", wakePoll);
+      window.removeEventListener("dmusic-pip-changed", wakePoll);
     };
   }, [nativeMedia, video.id, video.duration, showZoomToast]);
 
@@ -4750,6 +4908,7 @@ function ShakaVideoPlayer({
 
     const onOrient = () => scheduleAnimationSync(240);
     const onPipChanged = () => {
+      inlineVideoSurface.invalidate();
       inlineVideoSurface.rebind(surfaceOwnerRef.current);
       scheduleAnimationSync(160);
     };
@@ -5998,11 +6157,11 @@ function ShakaVideoPlayer({
   return (
     <div
       ref={fsHostRef}
-      className={`yt-player-wrap ${minimized ? "is-minimized" : ""} ${isFullscreen && isLive && fsChatOpen ? "has-fs-chat" : ""}`}
+      className={`yt-player-wrap ${minimized ? "is-minimized" : ""} ${isFullscreen && isLive && fsChatOpen && fsChatAvailable ? "has-fs-chat" : ""}`}
     >
       <div
         ref={stageRef}
-        className={`yt-player-stage ${isFullscreen ? "is-fullscreen" : ""} ${isFullscreen && isLive && fsChatOpen ? "has-fs-chat" : ""} ${minimized ? "is-minimized" : ""} ${controlsVisible || menuOpen || moreOpen || error ? "controls-shown" : ""}`}
+        className={`yt-player-stage ${isFullscreen ? "is-fullscreen" : ""} ${isFullscreen && isLive && fsChatOpen && fsChatAvailable ? "has-fs-chat" : ""} ${minimized ? "is-minimized" : ""} ${controlsVisible || menuOpen || moreOpen || error ? "controls-shown" : ""}`}
         style={isFullscreen ? undefined : { borderColor: `${accent}26` }}
         onClick={handleSurfaceClick}
         onMouseDown={handleSurfaceMouseDown}
@@ -7141,7 +7300,7 @@ function ShakaVideoPlayer({
           </div>
         )}
       </div>
-      {isFullscreen && isLive && fsChatOpen && !minimized && (
+      {isFullscreen && isLive && fsChatOpen && fsChatAvailable && !minimized && (
         <div
           className="yt-fs-chat-dock"
           onClick={(e) => e.stopPropagation()}
@@ -7154,6 +7313,7 @@ function ShakaVideoPlayer({
             viewerCount={viewerCount}
             canSend={tvConnected}
             variant="fs-side"
+            onAvailabilityChange={setFsChatAvailable}
             onClose={() => setFsChatOpen(false)}
             onSignIn={() => {
               applyFullscreen(false, true);

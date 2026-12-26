@@ -240,16 +240,18 @@ class MainActivity : TauriActivity() {
       if (isFinishing || isDestroyed) return@runOnUiThread
       if (!pipVideoActive && !inPipMode) {
         if (force || lastPipSignature != "off") {
-          lastPipSignature = "off"
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching {
+            val ok = runCatching {
               setPictureInPictureParams(
                 PictureInPictureParams.Builder()
                   .setAutoEnterEnabled(false)
                   .setSeamlessResizeEnabled(true)
                   .build()
               )
-            }
+            }.isSuccess
+            if (ok) lastPipSignature = "off"
+          } else {
+            lastPipSignature = "off"
           }
         }
         return@runOnUiThread
@@ -270,10 +272,12 @@ class MainActivity : TauriActivity() {
       val ratioBucket = ((pipAspectWidth.toFloat() / pipAspectHeight.coerceAtLeast(1).toFloat()).coerceIn(0.42f, 2.38f) * 1000f).roundToInt()
       val sig = "$pipVideoActive|$pipVideoPlaying|$autoEnter|$ratioBucket|$pipActiveId"
       if (!force && sig == lastPipSignature) return@runOnUiThread
-      lastPipSignature = sig
-      runCatching {
-        buildPipParams(pipVideoPlaying, autoEnter)?.let { setPictureInPictureParams(it) }
-      }
+      val applied = runCatching {
+        val params = buildPipParams(pipVideoPlaying, autoEnter) ?: return@runCatching false
+        setPictureInPictureParams(params)
+        true
+      }.getOrDefault(false)
+      if (applied) lastPipSignature = sig
     }
   }
 
@@ -363,14 +367,15 @@ class MainActivity : TauriActivity() {
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.systemBars())
       }
-      // Restore cached non-PiP geometry right away so exit never leaves MATCH_PARENT stuck.
-      lastInlineSpec?.let { spec ->
-        if (spec.visible) {
-          setInlineVideoSurface(spec)
-        } else {
-          inlineVideoSlot?.visibility = View.GONE
-          inlinePlayerView?.player = null
-        }
+      // Restore cached non-PiP geometry right away; explicitly hide when surface must be hidden.
+      val spec = lastInlineSpec
+      if (spec != null && spec.visible) {
+        setInlineVideoSurface(spec)
+      } else {
+        inlineSurfaceActive = false
+        inlineActiveId = ""
+        inlineVideoSlot?.visibility = View.GONE
+        inlinePlayerView?.player = null
       }
       val notifyExit = Runnable {
         pipExitNotifyRunnable = null

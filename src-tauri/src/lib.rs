@@ -368,8 +368,13 @@ async fn yt_tv_status(yt: State<'_, YouTube>, store: State<'_, Store>) -> Result
 }
 
 #[tauri::command]
-async fn yt_tv_start_login() -> Result<yt_tv::TvDeviceCode> {
-    yt_tv::start_login().await
+fn yt_tv_begin_login() -> u64 {
+    yt_tv::begin_login_attempt()
+}
+
+#[tauri::command]
+async fn yt_tv_start_login(attempt_id: Option<u64>) -> Result<yt_tv::TvDeviceCode> {
+    yt_tv::start_login(attempt_id).await
 }
 
 #[tauri::command]
@@ -382,8 +387,8 @@ async fn yt_tv_poll_login(
 }
 
 #[tauri::command]
-fn yt_tv_cancel_login() -> u64 {
-    yt_tv::cancel_login()
+fn yt_tv_cancel_login(attempt_id: Option<u64>) -> u64 {
+    yt_tv::cancel_login(attempt_id)
 }
 
 #[tauri::command]
@@ -936,6 +941,7 @@ pub fn run() {
                 std::io::Error::other(format!("Could not start local stream proxy: {e:?}"))
             })?;
             let youtube = YouTube::new(catalog.raw_client())?;
+            youtube.set_app_handle(app.handle().clone());
             app.manage(store);
             app.manage(catalog);
             app.manage(stream_proxy);
@@ -998,6 +1004,7 @@ pub fn run() {
             youtube_ip_family_status,
             youtube_set_ip_family,
             yt_tv_status,
+            yt_tv_begin_login,
             yt_tv_start_login,
             yt_tv_poll_login,
             yt_tv_cancel_login,

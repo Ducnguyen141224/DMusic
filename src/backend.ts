@@ -210,6 +210,7 @@ export type YtTvPollResult = {
   status: "pending" | "slow_down" | "approved" | "expired" | "denied" | "cancelled" | "error";
   account?: YtTvAccount | null;
   error?: string | null;
+  committed?: boolean;
 };
 
 export type DeArrowBranding = {
@@ -507,13 +508,20 @@ export const backend = {
   ytSetHistoryPaused: (paused: boolean) =>
     invoke<boolean>("yt_set_history_paused", { paused }),
   ytTvStatus: () => invoke<YtTvStatus>("yt_tv_status"),
-  ytTvStartLogin: () => invoke<YtTvDeviceCode>("yt_tv_start_login"),
+  ytTvBeginLogin: () => invoke<number>("yt_tv_begin_login"),
+  ytTvStartLogin: (attemptId?: number) =>
+    invoke<YtTvDeviceCode>("yt_tv_start_login", {
+      attemptId: attemptId ?? null,
+    }),
   ytTvPollLogin: (deviceCode: string, loginEpoch?: number) =>
     invoke<YtTvPollResult>("yt_tv_poll_login", {
       deviceCode,
       loginEpoch: loginEpoch ?? null,
     }),
-  ytTvCancelLogin: () => invoke<number>("yt_tv_cancel_login"),
+  ytTvCancelLogin: (attemptId?: number) =>
+    invoke<number>("yt_tv_cancel_login", {
+      attemptId: attemptId ?? null,
+    }),
   ytTvDisconnect: () => invoke<void>("yt_tv_disconnect"),
   ytLegacyOAuthStatus: () => invoke<{ present: boolean }>("yt_legacy_oauth_status"),
   ytLegacyOAuthDisconnect: () => invoke<void>("yt_legacy_oauth_disconnect"),
