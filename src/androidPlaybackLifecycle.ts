@@ -36,6 +36,10 @@ function surfaceKey(surface: NativeVideoSurface) {
         surface.viewportWidth, surface.viewportHeight,
         surface.cornerRadius?.toFixed(1), surface.zoomScale?.toFixed(2),
         surface.fillZoom ? 1 : 0,
+        surface.miniMode ? 1 : 0,
+        surface.miniCorner ?? "",
+        surface.safeTopDp?.toFixed(1) ?? "0",
+        surface.safeBottomDp?.toFixed(1) ?? "0",
       ].join("|")
     : "0";
 }
@@ -83,8 +87,17 @@ export function createInlineVideoSurfaceWriter(
       if (!unchanged) write(surface);
     },
     rebind(currentOwner: symbol) {
-      // Media3 was detached when music took over, even if the CSS bounds never changed.
-      if (owner === currentOwner && desired.visible) write(desired);
+      // Media3 was detached when music took over or PiP exited, even if CSS bounds never changed.
+      if (owner === currentOwner) {
+        key = null;
+        if (desired.visible) write(desired);
+        else write({ visible: false });
+      } else if (owner === null) {
+        key = null;
+      }
+    },
+    invalidate() {
+      key = null;
     },
     release(currentOwner: symbol) {
       if (owner !== currentOwner) return;

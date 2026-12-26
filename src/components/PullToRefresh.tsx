@@ -1,5 +1,6 @@
 import { RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { android } from "../backend";
 
 interface PullToRefreshProps {
   scrollRef: React.RefObject<HTMLElement | null>;
@@ -12,24 +13,20 @@ type PullState = "idle" | "pulling" | "ready" | "refreshing";
 const THRESHOLD = 62;
 const MAX_PULL = 104;
 const MIN_SPIN_MS = 450;
-const WHEEL_IDLE_MS = 240;
 
 function isBlockedTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
   return Boolean(
     target.closest(
-      "input, textarea, select, [role='slider'], .yt-player-wrap, .yt-subs-strip, .widget-deck-grid",
+      "input, textarea, select, [role='slider'], .yt-player-wrap, .yt-subs-strip, .yt-st-subs-strip, .yt-st-chips-row, .yt-st-tabstrip, .widget-deck-grid",
     ),
   );
 }
 
-function isMouseDragBlockedTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof Element)) return true;
-  return Boolean(
-    target.closest(
-      "input, textarea, select, button, a, [role='slider'], [role='button'], [role='radio'], [role='tab'], .yt-player-wrap",
-    ),
-  );
+function detectTouchMobile(): boolean {
+  if (android) return true;
+  if (typeof window === "undefined" || !window.matchMedia) return false;
+  return window.matchMedia("(pointer: coarse)").matches;
 }
 
 export function PullToRefresh({
@@ -37,6 +34,7 @@ export function PullToRefresh({
   enabled,
   onRefresh,
 }: PullToRefreshProps) {
+  const [isTouchMobile, setIsTouchMobile] = useState<boolean>(() => detectTouchMobile());
   const [pullY, setPullY] = useState(0);
   const [state, setState] = useState<PullState>("idle");
 
@@ -47,6 +45,15 @@ export function PullToRefresh({
 
   enabledRef.current = enabled;
   onRefreshRef.current = onRefresh;
+
+  useEffect(() => {
+    if (android || typeof window === "undefined" || !window.matchMedia) return;
+    const mql = window.matchMedia("(pointer: coarse)");
+    const sync = () => setIsTouchMobile(mql.matches);
+    sync();
+    mql.addEventListener?.("change", sync);
+    return () => mql.removeEventListener?.("change", sync);
+  }, []);
 
   const setPull = (nextPull: number, nextState: PullState) => {
     pullYRef.current = nextPull;
@@ -62,6 +69,7 @@ export function PullToRefresh({
   }, [enabled]);
 
   useEffect(() => {
+    if (!isTouchMobile) return;
     const el = scrollRef.current;
     if (!el) return;
 
@@ -69,21 +77,8 @@ export function PullToRefresh({
     let startX = 0;
     let startY = 0;
 
-    let mouseActive = false;
-    let mouseDragging = false;
-    let mouseStartX = 0;
-    let mouseStartY = 0;
-
-    let wheelPull = 0;
-    let wheelTimer: number | null = null;
-
     const triggerRefresh = () => {
       if (stateRef.current === "refreshing") return;
-      if (wheelTimer !== null) {
-        window.clearTimeout(wheelTimer);
-        wheelTimer = null;
-      }
-      wheelPull = 0;
       setPull(52, "refreshing");
       const started = Date.now();
       Promise.resolve()
@@ -112,7 +107,7 @@ export function PullToRefresh({
       el.scrollTop <= 1 &&
       !document.documentElement.classList.contains("yt-is-fullscreen");
 
-    // 1. Touch swipe-down (Android / touchscreens)
+    // Touch swipe-down only (Android / coarse-pointer mobile devices)
     const onTouchStart = (e: TouchEvent) => {
       if (!canStart() || e.touches.length !== 1 || isBlockedTarget(e.target)) {
         touchActive = false;
@@ -156,82 +151,10 @@ export function PullToRefresh({
       finishPull();
     };
 
-    // 2. Desktop mouse drag-down on empty feed surface when scrolled to top
-    const onPointerDown = (e: PointerEvent) => {
-      if (
-        e.pointerType !== "mouse" ||
-        e.button !== 0 ||
-        !canStart() ||
-        isMouseDragBlockedTarget(e.target)
-      ) {
-        mouseActive = false;
-        mouseDragging = false;
-        return;
-      }
-      mouseActive = true;
-      mouseDragging = false;
-      mouseStartX = e.clientX;
-      mouseStartY = e.clientY;
-    };
-
-    const onPointerMove = (e: PointerEvent) => {
-      if (!mouseActive || stateRef.current === "refreshing") return;
-      if ((e.buttons & 1) === 0 || el.scrollTop > 1) {
-        mouseActive = false;
-        mouseDragging = false;
-        if (pullYRef.current > 0) setPull(0, "idle");
-        return;
-      }
-      const dx = e.clientX - mouseStartX;
-      const dy = e.clientY - mouseStartY;
-      if (!mouseDragging) {
-        if (dy > 14 && Math.abs(dy) > Math.abs(dx) * 1.6) {
-          mouseDragging = true;
-        } else if (Math.abs(dx) > 16 || dy < -10) {
-          mouseActive = false;
-          return;
-        } else {
-          return;
-        }
-      }
-      const damped = Math.min(MAX_PULL, Math.max(0, (dy - 10) * 0.48));
-      setPull(damped, damped >= THRESHOLD ? "ready" : "pulling");
-    };
-
-    const onPointerUp = () => {
-      if (!mouseActive) return;
-      const wasDragging = mouseDragging;
-      mouseActive = false;
-      mouseDragging = false;
-      if (wasDragging) {
-        finishPull();
-      } else if (pullYRef.current > 0 && stateRef.current !== "refreshing") {
-        setPull(0, "idle");
-      }
-    };
-
-    // 3. Desktop trackpad / mouse-wheel overscroll up at scrollTop === 0
-    const onWheel = (e: WheelEvent) => {
-      if (!canStart() || isBlockedTarget(e.target)) return;
-      if (e.deltaY < 0 && Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
-        wheelPull = Math.min(MAX_PULL, wheelPull + Math.min(26, Math.abs(e.deltaY) * 0.28));
-        setPull(wheelPull, wheelPull >= THRESHOLD ? "ready" : "pulling");
-        if (wheelTimer !== null) window.clearTimeout(wheelTimer);
-        wheelTimer = window.setTimeout(() => {
-          wheelTimer = null;
-          if (wheelPull >= THRESHOLD) {
-            triggerRefresh();
-          } else {
-            wheelPull = 0;
-            if (stateRef.current !== "refreshing") setPull(0, "idle");
-          }
-        }, WHEEL_IDLE_MS);
-      } else if (e.deltaY > 0 && wheelPull > 0) {
-        wheelPull = 0;
-        if (wheelTimer !== null) {
-          window.clearTimeout(wheelTimer);
-          wheelTimer = null;
-        }
+    const onTouchCancel = () => {
+      if (!touchActive) return;
+      touchActive = false;
+      if (stateRef.current !== "refreshing") {
         setPull(0, "idle");
       }
     };
@@ -239,26 +162,17 @@ export function PullToRefresh({
     el.addEventListener("touchstart", onTouchStart, { passive: true });
     el.addEventListener("touchmove", onTouchMove, { passive: false });
     el.addEventListener("touchend", onTouchEnd, { passive: true });
-    el.addEventListener("touchcancel", onTouchEnd, { passive: true });
-    el.addEventListener("pointerdown", onPointerDown, { passive: true });
-    window.addEventListener("pointermove", onPointerMove, { passive: true });
-    window.addEventListener("pointerup", onPointerUp, { passive: true });
-    window.addEventListener("pointercancel", onPointerUp, { passive: true });
-    el.addEventListener("wheel", onWheel, { passive: true });
+    el.addEventListener("touchcancel", onTouchCancel, { passive: true });
 
     return () => {
-      if (wheelTimer !== null) window.clearTimeout(wheelTimer);
       el.removeEventListener("touchstart", onTouchStart);
       el.removeEventListener("touchmove", onTouchMove);
       el.removeEventListener("touchend", onTouchEnd);
-      el.removeEventListener("touchcancel", onTouchEnd);
-      el.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("pointermove", onPointerMove);
-      window.removeEventListener("pointerup", onPointerUp);
-      window.removeEventListener("pointercancel", onPointerUp);
-      el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("touchcancel", onTouchCancel);
     };
-  }, [scrollRef]);
+  }, [scrollRef, isTouchMobile]);
+
+  if (!isTouchMobile) return null;
 
   const ratio = Math.min(1, pullY / THRESHOLD);
   const label =

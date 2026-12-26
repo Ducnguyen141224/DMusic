@@ -12,6 +12,23 @@ use crate::model::{
     remote_track_id, safe_artwork, valid_channel_id, valid_id, valid_track_id, AppError,
     Library, Playlist, Result, Subscription, Track,
 };
+use crate::youtube::YtVideo;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct YtHistoryItem {
+    #[serde(flatten)]
+    pub video: YtVideo,
+    pub progress_sec: u32,
+    pub watched_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct YtSearchHistoryItem {
+    pub query: String,
+    pub searched_at: i64,
+}
 
 pub struct Store(Mutex<Connection>);
 
@@ -241,20 +258,28 @@ impl Store {
                 tx.execute_batch(include_str!("../migrations/001.sql"))?;
                 tx.execute_batch(include_str!("../migrations/002.sql"))?;
                 tx.execute_batch(include_str!("../migrations/003.sql"))?;
+                tx.execute_batch(include_str!("../migrations/004.sql"))?;
                 tx.commit()?;
             }
             1 => {
                 let tx = db.transaction()?;
                 tx.execute_batch(include_str!("../migrations/002.sql"))?;
                 tx.execute_batch(include_str!("../migrations/003.sql"))?;
+                tx.execute_batch(include_str!("../migrations/004.sql"))?;
                 tx.commit()?;
             }
             2 => {
                 let tx = db.transaction()?;
                 tx.execute_batch(include_str!("../migrations/003.sql"))?;
+                tx.execute_batch(include_str!("../migrations/004.sql"))?;
                 tx.commit()?;
             }
-            3 => {}
+            3 => {
+                let tx = db.transaction()?;
+                tx.execute_batch(include_str!("../migrations/004.sql"))?;
+                tx.commit()?;
+            }
+            4 => {}
             _ => return Err(AppError::Storage),
         }
         Ok(Self(Mutex::new(db)))
@@ -413,6 +438,251 @@ impl Store {
     pub fn cache_delete(&self, key: &str) -> Result<()> {
         self.db()?
             .execute("DELETE FROM search_cache WHERE key=?1", [key])?;
+        Ok(())
+    }
+
+    pub fn cache_delete_prefix(&self, prefix: &str) -> Result<()> {
+        let pattern = format!("{prefix}%");
+        self.db()?
+            .execute("DELETE FROM search_cache WHERE key LIKE ?1", [pattern])?;
+        Ok(())
+    }
+
+    pub fn yt_history_paused(&self) -> Result<bool> {
+        Ok(self
+            .setting("yt_history_paused")?
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false))
+    }
+
+    pub fn set_yt_history_paused(&self, paused: bool) -> Result<bool> {
+        self.set_setting("yt_history_paused", &serde_json::Value::Bool(paused))?;
+        Ok(paused)
+    }
+
+    pub fn record_yt_watch(&self, video: &YtVideo, progress_sec: u32) -> Result<()> {
+        if self.yt_history_paused()? {
+            return Ok(());
+        }
+        if video.id.len() != 11 || !valid_id(&video.id, 11) {
+            return Err(AppError::InvalidInput);
+        }
+        let title = video.title.trim();
+        if title.is_empty() || title.chars().count() > 512 {
+            return Err(AppError::InvalidInput);
+        }
+        let thumb = if video.thumbnail.len() <= 2048
+            && (video.thumbnail.is_empty() || safe_artwork(&video.thumbnail))
+        {
+            video.thumbnail.as_str()
+        } else {
+            ""
+        };
+        let avatar = if video.channel_avatar.len() <= 2048
+            && (video.channel_avatar.is_empty() || safe_artwork(&video.channel_avatar))
+        {
+            video.channel_avatar.as_str()
+        } else {
+            ""
+        };
+        let clean_channel_name: String = video
+            .channel_name
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(160)
+            .collect();
+        let clean_published: String = video
+            .published_text
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(120)
+            .collect();
+        let progress = progress_sec.min(86_400) as i64;
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        let prev: Option<(String, String, String, String, i64, Option<i64>, String, i64, i64)> = tx
+            .query_row(
+                "SELECT channel_id, channel_name, channel_avatar, thumbnail, duration, view_count, published_text, progress_sec, channel_verified
+                 FROM yt_watch_history WHERE video_id=?1",
+                [&video.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?)),
+            )
+            .optional()?;
+        let (
+            eff_channel_id,
+            eff_channel_name,
+            eff_avatar,
+            eff_thumb,
+            eff_duration,
+            eff_view_count,
+            eff_published_text,
+            eff_progress,
+            eff_verified,
+        ) = if let Some((pcid, pcname, pav, pth, pdur, pvc, ppub, pprog, pver)) = prev {
+            (
+                if !video.channel_id.is_empty() && valid_channel_id(&video.channel_id) { video.channel_id.as_str() } else { &pcid }.to_owned(),
+                if !clean_channel_name.is_empty() { clean_channel_name.as_str() } else { &pcname }.to_owned(),
+                if !avatar.is_empty() { avatar } else { &pav }.to_owned(),
+                if !thumb.is_empty() { thumb } else { &pth }.to_owned(),
+                if video.duration > 0 { video.duration as i64 } else { pdur },
+                video.view_count.map(|v| v as i64).or(pvc),
+                if !clean_published.is_empty() { clean_published.as_str() } else { &ppub }.to_owned(),
+                if progress > 0 { progress } else { pprog },
+                if video.channel_verified || pver != 0 { 1i64 } else { 0i64 },
+            )
+        } else {
+            (
+                if valid_channel_id(&video.channel_id) { video.channel_id.clone() } else { String::new() },
+                clean_channel_name,
+                avatar.to_owned(),
+                thumb.to_owned(),
+                video.duration as i64,
+                video.view_count.map(|v| v as i64),
+                clean_published,
+                progress,
+                if video.channel_verified { 1i64 } else { 0i64 },
+            )
+        };
+        tx.execute("DELETE FROM yt_watch_history WHERE video_id=?1", [&video.id])?;
+        tx.execute(
+            "INSERT INTO yt_watch_history (
+                video_id, title, channel_id, channel_name, channel_avatar,
+                channel_verified, thumbnail, duration, view_count, published_text,
+                is_live, progress_sec, watched_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,unixepoch())",
+            params![
+                video.id,
+                title,
+                eff_channel_id,
+                eff_channel_name,
+                eff_avatar,
+                eff_verified,
+                eff_thumb,
+                eff_duration,
+                eff_view_count,
+                eff_published_text,
+                if video.is_live { 1i64 } else { 0i64 },
+                eff_progress,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM yt_watch_history WHERE video_id NOT IN (SELECT video_id FROM yt_watch_history ORDER BY watched_at DESC, rowid DESC LIMIT 500)",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_yt_watch_history(&self, limit: usize) -> Result<Vec<YtHistoryItem>> {
+        let clamped = limit.clamp(1, 500) as i64;
+        let db = self.db()?;
+        let mut stmt = db.prepare(
+            "SELECT video_id, title, channel_id, channel_name, channel_avatar, channel_verified,
+                    thumbnail, duration, view_count, published_text, is_live, progress_sec, watched_at
+             FROM yt_watch_history
+             ORDER BY watched_at DESC, rowid DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map([clamped], |row| {
+                let watched_at: i64 = row.get(12)?;
+                let is_live: i64 = row.get(10)?;
+                let view_count: Option<i64> = row.get(8)?;
+                Ok(YtHistoryItem {
+                    video: YtVideo {
+                        id: row.get(0)?,
+                        title: row.get(1)?,
+                        channel_id: row.get(2)?,
+                        channel_name: row.get(3)?,
+                        channel_avatar: row.get(4)?,
+                        channel_verified: row.get::<_, i64>(5)? != 0,
+                        thumbnail: row.get(6)?,
+                        duration: row.get::<_, i64>(7)?.max(0) as u32,
+                        view_count: view_count.map(|v| v.max(0) as u64),
+                        published_at: Some(watched_at),
+                        published_text: row.get(9)?,
+                        is_live: is_live != 0,
+                    },
+                    progress_sec: row.get::<_, i64>(11)?.max(0) as u32,
+                    watched_at,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn remove_yt_watch_history(&self, video_id: &str) -> Result<()> {
+        if video_id.len() != 11 || !valid_id(video_id, 11) {
+            return Err(AppError::InvalidInput);
+        }
+        self.db()?
+            .execute("DELETE FROM yt_watch_history WHERE video_id=?1", [video_id])?;
+        Ok(())
+    }
+
+    pub fn clear_yt_watch_history(&self) -> Result<()> {
+        self.db()?.execute("DELETE FROM yt_watch_history", [])?;
+        Ok(())
+    }
+
+    pub fn record_yt_search(&self, query: &str) -> Result<()> {
+        if self.yt_history_paused()? {
+            return Ok(());
+        }
+        let cleaned = query.split_whitespace().collect::<Vec<_>>().join(" ");
+        if cleaned.is_empty() || cleaned.chars().count() > 200 || cleaned.chars().any(char::is_control) {
+            return Err(AppError::InvalidInput);
+        }
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM yt_search_history WHERE query=?1", [&cleaned])?;
+        tx.execute(
+            "INSERT INTO yt_search_history(query, searched_at) VALUES(?1, unixepoch())",
+            [&cleaned],
+        )?;
+        tx.execute(
+            "DELETE FROM yt_search_history WHERE query NOT IN (SELECT query FROM yt_search_history ORDER BY searched_at DESC, rowid DESC LIMIT 100)",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_yt_search_history(&self, limit: usize) -> Result<Vec<YtSearchHistoryItem>> {
+        let clamped = limit.clamp(1, 100) as i64;
+        let db = self.db()?;
+        let mut stmt = db.prepare(
+            "SELECT query, searched_at FROM yt_search_history ORDER BY searched_at DESC, rowid DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map([clamped], |row| {
+                Ok(YtSearchHistoryItem {
+                    query: row.get(0)?,
+                    searched_at: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn remove_yt_search_history(&self, query: &str) -> Result<()> {
+        let cleaned = query.split_whitespace().collect::<Vec<_>>().join(" ");
+        if cleaned.is_empty() || cleaned.chars().count() > 200 {
+            return Err(AppError::InvalidInput);
+        }
+        self.db()?
+            .execute("DELETE FROM yt_search_history WHERE query=?1", [&cleaned])?;
+        Ok(())
+    }
+
+    pub fn clear_yt_search_history(&self) -> Result<()> {
+        self.db()?.execute("DELETE FROM yt_search_history", [])?;
         Ok(())
     }
 
@@ -633,6 +903,7 @@ impl Store {
         completed: bool,
         early_skip: bool,
         hour_bucket: u8,
+        count_play: bool,
     ) -> Result<()> {
         if !valid_track_id(track_id) {
             return Err(AppError::InvalidInput);
@@ -682,11 +953,19 @@ impl Store {
             ],
         )?;
         if listened >= 5 || completed {
-            tx.execute(
-                "INSERT INTO history(track_id) VALUES(?1)
-                 ON CONFLICT(track_id) DO UPDATE SET last_played=unixepoch(), play_count=play_count+1",
-                [track_id],
-            )?;
+            if count_play {
+                tx.execute(
+                    "INSERT INTO history(track_id) VALUES(?1)
+                     ON CONFLICT(track_id) DO UPDATE SET last_played=unixepoch(), play_count=play_count+1",
+                    [track_id],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO history(track_id) VALUES(?1)
+                     ON CONFLICT(track_id) DO UPDATE SET last_played=unixepoch()",
+                    [track_id],
+                )?;
+            }
         }
         tx.execute(
             "DELETE FROM play_events WHERE id NOT IN (SELECT id FROM play_events ORDER BY id DESC LIMIT 2000)",
@@ -922,5 +1201,46 @@ impl Store {
         let library = snapshot(&tx)?;
         tx.commit()?;
         Ok(library)
+    }
+}
+
+#[cfg(test)]
+mod play_count_tests {
+    use super::*;
+
+    #[test]
+    fn p06_play_count_increments_once_per_session_when_followups_pass_count_play_false() {
+        let dir = std::env::temp_dir().join(format!("dmusic-playcount-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("dmusic.sqlite3")).unwrap();
+        let track = Track {
+            id: "ytm:dQw4w9WgXcQ".to_owned(),
+            title: "Session Count Song".to_owned(),
+            artist: "Tester".to_owned(),
+            image: String::new(),
+            duration: 210,
+            album: "Album".to_owned(),
+        };
+        store.upsert_tracks(std::slice::from_ref(&track)).unwrap();
+        // 5s milestone calls record_play -> play_count = 1
+        store.record_play(&track.id).unwrap();
+        // 30s milestone & completion flush pass count_play = false -> play_count remains 1
+        store
+            .record_play_event(Some(&track), &track.id, 30, 210, false, false, 14, false)
+            .unwrap();
+        store
+            .record_play_event(Some(&track), &track.id, 210, 210, true, false, 14, false)
+            .unwrap();
+        let count: i64 = store
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT play_count FROM history WHERE track_id=?1",
+                [&track.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

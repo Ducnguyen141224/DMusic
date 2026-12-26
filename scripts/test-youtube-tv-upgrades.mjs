@@ -154,14 +154,24 @@ try {
               continuation: null,
               feedOrigin: "tv",
             };
-          case "youtube_music_feed":
+          case "youtube_history":
+            return { videos: [], channels: [], source: "live", continuation: null, feedOrigin: "local" };
+          case "youtube_category_feed":
             return {
               videos: [sampleVideo("jNQXAC9IVRw", "Mix Nhac TV", "Music Channel")],
               channels: [],
               source: "live",
               continuation: null,
-              feedOrigin: "tv_music",
+              feedOrigin: "tv_topic",
             };
+          case "yt_local_watch_history":
+          case "yt_search_history":
+            return [];
+          case "yt_history_paused":
+            return false;
+          case "yt_record_watch_history":
+          case "yt_record_search_history":
+            return null;
           case "youtube_subscriptions_feed":
             return {
               videos: [sampleVideo("dQw4w9WgXcQ", "Sub Video", "Kênh Mẫu TV")],
@@ -240,7 +250,7 @@ try {
           case "yt_tv_send_live_chat":
             return null;
           case "youtube_stream_backend_mode":
-            return "auto";
+            return "innertube_first";
           case "youtube_set_stream_backend_mode":
             return args.mode;
           default:
@@ -275,8 +285,8 @@ try {
   );
   assert.equal(prefetchCalled, true, "Hovering card > 400ms must trigger youtube_prefetch_stream");
 
-  // 2. Test YouTube TV activation code flow -> Music tab -> Load more pagination
-  await page.getByRole("button", { name: "Kết nối YouTube TV" }).click();
+  // 2. Test YouTube TV activation code flow via Sign in -> Load more -> Âm nhạc chip -> Lịch sử
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await page.getByText("ABCD-EFGH").waitFor({ timeout: 5000 });
   // Wait for poll interval (~3s) to auto-approve
   try {
@@ -288,12 +298,17 @@ try {
   await page.getByRole("button", { name: /Tải thêm video/i }).click();
   await page.getByText("Video Trang Hai").waitFor({ timeout: 5000 });
 
-  // Music tab should appear once TV is connected (GlassTabs uses role="radio")
-  await page.locator(".yt-tabs-wrap").getByRole("radio", { name: /Nhạc/i }).click();
+  // Category chip Âm nhạc replaces the old Nhạc sidebar tab
+  await page.locator(".yt-st-chips-row").getByRole("tab", { name: "Âm nhạc", exact: true }).click();
   await page.getByText("Mix Nhac TV").waitFor({ timeout: 5000 });
 
+  // Lịch sử section is accessible as one of the 3 YouTube sections
+  await page.locator(".yt-st-sidebar").getByRole("button", { name: "Lịch sử", exact: true }).click();
+  await page.getByRole("heading", { name: "Lịch sử", exact: true }).waitFor({ timeout: 5000 });
+
   // Go back to Trang chủ and test search suggestions dropdown
-  await page.locator(".yt-tabs-wrap").getByRole("radio", { name: /Trang chủ/i }).click();
+  await page.locator(".yt-st-sidebar").getByRole("button", { name: "Trang chủ", exact: true }).click();
+  await page.locator(".yt-st-chips-row").getByRole("tab", { name: "Tất cả", exact: true }).click();
   const searchInput = page.getByRole("searchbox", { name: "Tìm video hoặc kênh YouTube" });
   await searchInput.focus();
   await page.getByRole("option", { name: "nhạc lofi chill" }).waitFor({ timeout: 5000 });
@@ -317,13 +332,19 @@ try {
   await page.getByText("Tùy chỉnh SponsorBlock (11)").waitFor({ timeout: 5000 });
   await page.getByText("Tùy chỉnh SponsorBlock (11)").click();
   await page.getByText("Đoạn không phải nhạc").waitFor({ timeout: 5000 });
-  await page.getByLabel("Ưu tiên nguồn phát").selectOption("innertube_first");
+  assert.equal(
+    await page.getByLabel("Ưu tiên nguồn phát").inputValue(),
+    "innertube_first",
+    "Stream backend must default to innertube_first",
+  );
+  await page.getByLabel("Ưu tiên nguồn phát").selectOption("ytdlp_first");
   const modeCalled = await page.evaluate(() =>
     window.__DMUSIC_TEST_CALLS.some(
-      (c) => c.cmd === "youtube_set_stream_backend_mode" && c.args.mode === "innertube_first",
+      (c) => c.cmd === "youtube_set_stream_backend_mode" && c.args.mode === "ytdlp_first",
     ),
   );
   assert.equal(modeCalled, true, "Changing stream mode must call youtube_set_stream_backend_mode");
+  await page.getByLabel("Ưu tiên nguồn phát").selectOption("innertube_first");
 
   // Check marker elements on seek bar
   const sbMarkerCount = await page.locator(".yt-scrubber-sb").count();

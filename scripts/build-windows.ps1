@@ -18,28 +18,37 @@ $installerScript = Get-Content 'src-tauri\target\release\nsis\x64\installer.nsi'
 if ($installerScript -notmatch 'File\s+/a\s+"/oname=WebView2Loader\.dll"') { throw 'Installer is missing the WebView2 loader.' }
 $output = 'releases\windows'
 New-Item -ItemType Directory -Force $output | Out-Null
+Get-ChildItem -LiteralPath $output -File -ErrorAction SilentlyContinue | Where-Object {
+    $_.Name -like '*.exe' -or $_.Name -like '*.sig' -or $_.Name -eq 'latest.json'
+} | Remove-Item -Force
 $version = (Get-Content 'src-tauri\tauri.conf.json' -Raw | ConvertFrom-Json).version
+$gitCommit = (& git rev-parse HEAD 2>$null | Out-String).Trim()
 Get-ChildItem 'src-tauri\target\release\bundle\nsis' -Filter "*_${version}_x64-setup.exe" | Copy-Item -Destination $output -Force
 Get-ChildItem 'src-tauri\target\release\bundle\nsis' -Filter "*_${version}_x64-setup.exe.sig" | Copy-Item -Destination $output -Force
 
 $exeName = "DMusic_${version}_x64-setup.exe"
+$exePath = Join-Path $output $exeName
 $sigPath = Join-Path $output "${exeName}.sig"
-if (Test-Path -LiteralPath $sigPath) {
-    $sig = (Get-Content -LiteralPath $sigPath -Raw).Trim()
-    $pubDate = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-    $notes = if ($env:DMUSIC_RELEASE_NOTES) { $env:DMUSIC_RELEASE_NOTES } else { "DMusic v${version}" }
-    $manifest = [ordered]@{
-        version = $version
-        notes = $notes
-        pub_date = $pubDate
-        platforms = [ordered]@{
-            'windows-x86_64' = [ordered]@{
-                signature = $sig
-                url = "https://github.com/Ducnguyen141224/DMusic/releases/download/v${version}/${exeName}"
-            }
+if (-not (Test-Path -LiteralPath $exePath)) { throw "Missing built Windows installer: $exePath" }
+if (-not (Test-Path -LiteralPath $sigPath)) { throw "Missing Windows updater signature: $sigPath" }
+$exeSha256 = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+$sig = (Get-Content -LiteralPath $sigPath -Raw).Trim()
+if (-not $sig) { throw "Empty Windows updater signature: $sigPath" }
+$pubDate = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+$notes = if ($env:DMUSIC_RELEASE_NOTES) { $env:DMUSIC_RELEASE_NOTES } else { "DMusic v${version}" }
+$manifest = [ordered]@{
+    version = $version
+    notes = $notes
+    pub_date = $pubDate
+    git_commit = $gitCommit
+    platforms = [ordered]@{
+        'windows-x86_64' = [ordered]@{
+            signature = $sig
+            url = "https://github.com/Ducnguyen141224/DMusic/releases/download/v${version}/${exeName}"
+            sha256 = $exeSha256
         }
     }
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText((Join-Path (Resolve-Path $output).Path 'latest.json'), ($manifest | ConvertTo-Json -Depth 5), $utf8NoBom)
 }
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText((Join-Path (Resolve-Path $output).Path 'latest.json'), ($manifest | ConvertTo-Json -Depth 5), $utf8NoBom)
 Write-Output "Windows installer: $((Resolve-Path $output).Path)"

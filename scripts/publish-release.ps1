@@ -115,6 +115,34 @@ foreach ($asset in $assets) {
         throw "Missing release asset: $asset"
     }
 }
+# Validate Windows updater manifest (latest.json) against version, URL, .sig file, and EXE SHA-256.
+$winExeName = "DMusic_${version}_x64-setup.exe"
+$winExePath = Join-Path $WindowsDir $winExeName
+$winSigPath = Join-Path $WindowsDir "${winExeName}.sig"
+$winManifestPath = Join-Path $WindowsDir 'latest.json'
+$winManifest = [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $winManifestPath).Path, $utf8NoBom) | ConvertFrom-Json
+if ($winManifest.version -ne $version) {
+    throw "Stale Windows manifest: version is '$($winManifest.version)', expected '$version'. Run scripts/build-windows.ps1 first."
+}
+$winPlat = $winManifest.platforms.'windows-x86_64'
+if (-not $winPlat) {
+    throw "Windows manifest is missing platforms['windows-x86_64']."
+}
+$expectedWinUrl = "${expectedUrlPrefix}${winExeName}"
+if ([string]$winPlat.url -cne $expectedWinUrl) {
+    throw "Windows manifest URL mismatch: actual='$($winPlat.url)', expected='$expectedWinUrl'."
+}
+$actualWinSig = [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $winSigPath).Path, $utf8NoBom).Trim()
+if (-not $actualWinSig -or ([string]$winPlat.signature).Trim() -cne $actualWinSig) {
+    throw "Windows manifest signature does not match ${winSigPath}. Rebuild Windows first."
+}
+$actualWinExeHash = (Get-FileHash -LiteralPath $winExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($winPlat.PSObject.Properties['sha256'] -and $winPlat.sha256) {
+    $manifestWinHash = ([string]$winPlat.sha256).ToLowerInvariant()
+    if ($manifestWinHash -notmatch '^[0-9a-f]{64}$' -or $manifestWinHash -ne $actualWinExeHash) {
+        throw "Windows EXE SHA-256 mismatch: actual=$actualWinExeHash manifest=$manifestWinHash. Rebuild Windows first."
+    }
+}
 foreach ($entry in $expectedHashes.GetEnumerator()) {
     $apkPath = Join-Path $AndroidDir $entry.Key
     $actualHash = (Get-FileHash -LiteralPath $apkPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -133,8 +161,18 @@ foreach ($check in $expectedAbiChecks) {
     }
 }
 if ($ValidateOnly) {
-    Write-Output "VALIDATED $tag ($($expectedHashes.Count) APK(s), SHA-256 and ABI checks passed)."
+    Write-Output "VALIDATED $tag ($($expectedHashes.Count) APK(s) + Windows latest.json, SHA-256, signature and ABI checks passed)."
     return
+}
+
+# Pin release creation to current HEAD commit SHA and refuse tag/HEAD mismatch.
+$headSha = (& git rev-parse HEAD 2>$null | Out-String).Trim()
+if ($headSha -notmatch '^[0-9a-f]{40}$') {
+    throw "Unable to determine current git HEAD commit SHA."
+}
+$existingTagSha = (& git rev-list -n 1 $tag 2>$null | Out-String).Trim()
+if ($existingTagSha -and $existingTagSha -ne $headSha) {
+    throw "Existing git tag $tag points to $existingTagSha, which does not match HEAD ($headSha)."
 }
 
 # Create only. Never edit release notes, replace old updater manifests, or
@@ -148,7 +186,7 @@ $ErrorActionPreference = 'Stop'
 if ($releaseExists) {
     throw "Release $tag already exists. Bump the version and rebuild instead of replacing published assets."
 }
-& gh release create $tag --repo $Repo --title "DMusic $tag" --notes $Notes @assets
+& gh release create $tag --repo $Repo --target $headSha --title "DMusic $tag" --notes $Notes @assets
 if ($LASTEXITCODE -ne 0) {
     throw "Could not create release $tag. Existing releases are immutable; for an update, bump the version and rebuild. Check gh authentication and the target repo if the tag is new."
 }

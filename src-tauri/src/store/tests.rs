@@ -22,6 +22,65 @@ fn google_sync_replaces_owned_channels_keeps_manual_channels_and_rolls_back_inva
 }
 
 #[test]
+fn yt_watch_and_search_history_crud_pause_and_migration_v4() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let v1 = YtVideo {
+        id: "dQw4w9WgXcQ".into(),
+        title: "First Video".into(),
+        channel_id: "UC_x5XG1OV2P6uZZ5FSM9Ttw".into(),
+        channel_name: "Test Channel".into(),
+        channel_avatar: "https://yt3.ggpht.com/avatar.jpg".into(),
+        channel_verified: true,
+        thumbnail: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".into(),
+        duration: 213,
+        view_count: Some(12345),
+        published_at: None,
+        published_text: "2 ngày trước".into(),
+        is_live: false,
+    };
+    let v2 = YtVideo {
+        id: "7u4g483WTzw".into(),
+        title: "Second Video".into(),
+        ..v1.clone()
+    };
+    assert!(!store.yt_history_paused().unwrap());
+    store.record_yt_watch(&v1, 45).unwrap();
+    store.record_yt_watch(&v2, 0).unwrap();
+    // Re-watching v1 with progress 0 preserves prior progress 45 and moves v1 to top.
+    store.record_yt_watch(&v1, 0).unwrap();
+    let list = store.list_yt_watch_history(20).unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].video.id, v1.id);
+    assert_eq!(list[0].progress_sec, 45);
+    assert_eq!(list[1].video.id, v2.id);
+
+    // Search history upsert & dedup
+    store.record_yt_search("  lofi   chill ").unwrap();
+    store.record_yt_search("sơn tùng").unwrap();
+    store.record_yt_search("lofi chill").unwrap();
+    let searches = store.list_yt_search_history(20).unwrap();
+    assert_eq!(searches.len(), 2);
+    assert_eq!(searches[0].query, "lofi chill");
+
+    // Pause blocks both watch & search recording
+    assert!(store.set_yt_history_paused(true).unwrap());
+    store.record_yt_watch(&YtVideo { id: "zoEtcR5EW08".into(), ..v1.clone() }, 10).unwrap();
+    store.record_yt_search("should not save").unwrap();
+    assert_eq!(store.list_yt_watch_history(20).unwrap().len(), 2);
+    assert_eq!(store.list_yt_search_history(20).unwrap().len(), 2);
+
+    // Remove & clear
+    store.remove_yt_watch_history(&v2.id).unwrap();
+    assert_eq!(store.list_yt_watch_history(20).unwrap().len(), 1);
+    store.clear_yt_watch_history().unwrap();
+    assert!(store.list_yt_watch_history(20).unwrap().is_empty());
+    store.remove_yt_search_history("sơn tùng").unwrap();
+    assert_eq!(store.list_yt_search_history(20).unwrap().len(), 1);
+    store.clear_yt_search_history().unwrap();
+    assert!(store.list_yt_search_history(20).unwrap().is_empty());
+}
+
+#[test]
 fn playlist_order_and_saved_tracks_survive_reopen() {
     let dir = std::env::temp_dir().join(format!("dmusic-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&dir).unwrap();
@@ -136,13 +195,13 @@ fn play_events_rank_affinity_and_suppress_early_skips() {
         duration: 200,
         album: "".into(),
     };
-    db.record_play_event(Some(&liked_track), &liked_track.id, 200, 210, true, false, 20)
+    db.record_play_event(Some(&liked_track), &liked_track.id, 200, 210, true, false, 20, true)
         .unwrap();
-    db.record_play_event(Some(&liked_track), &liked_track.id, 45, 210, false, false, 20)
+    db.record_play_event(Some(&liked_track), &liked_track.id, 45, 210, false, false, 20, true)
         .unwrap();
-    db.record_play_event(Some(&skipped_track), &skipped_track.id, 3, 200, false, true, 20)
+    db.record_play_event(Some(&skipped_track), &skipped_track.id, 3, 200, false, true, 20, true)
         .unwrap();
-    db.record_play_event(Some(&skipped_track), &skipped_track.id, 4, 200, false, true, 20)
+    db.record_play_event(Some(&skipped_track), &skipped_track.id, 4, 200, false, true, 20, true)
         .unwrap();
 
     let skips = db.early_skipped_ids(50).unwrap();

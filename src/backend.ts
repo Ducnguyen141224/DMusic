@@ -5,8 +5,13 @@ import { art, type EqPresetId, type Track, type WidgetKind, type WidgetPackId } 
 
 export const native = isTauri();
 export const android = native && /Android/i.test(navigator.userAgent);
-export type GoogleProfile = { name: string; email: string; avatar: string };
-export type GoogleOAuthStatus = { configured: boolean; connected: boolean; platform: "desktop" | "android"; lastSyncedAt: number | null; profile?: GoogleProfile | null };
+export type PickLocalResult = {
+  tracks: Track[];
+  totalSelected: number;
+  skippedCap: number;
+  failedCount: number;
+};
+
 export type HomeRecommendations = {
   greeting: string;
   subtitle: string;
@@ -78,6 +83,10 @@ export type NativeVideoSurface = {
   cornerRadius?: number;
   zoomScale?: number;
   fillZoom?: boolean;
+  miniMode?: boolean;
+  miniCorner?: "br" | "bl" | "tr" | "tl";
+  safeTopDp?: number;
+  safeBottomDp?: number;
 };
 export type CatalogKind = "tracks" | "videos" | "albums" | "artists" | "playlists";
 export type LyricsResult = {
@@ -205,12 +214,14 @@ export type YtTvDeviceCode = {
   verificationUrl: string;
   interval: number;
   expiresIn: number;
+  loginEpoch?: number;
 };
 
 export type YtTvPollResult = {
-  status: "pending" | "slow_down" | "approved" | "expired" | "denied" | "error";
+  status: "pending" | "slow_down" | "approved" | "expired" | "denied" | "cancelled" | "error";
   account?: YtTvAccount | null;
   error?: string | null;
+  committed?: boolean;
 };
 
 export type DeArrowBranding = {
@@ -353,9 +364,14 @@ export type YtLiveChatResponse = {
   messages: YtLiveChatMessage[];
 };
 
-export type GoogleOAuthConfig = {
-  clientId: string;
-  clientSecret: string;
+export type YtHistoryItem = YtVideo & {
+  progressSec: number;
+  watchedAt: number;
+};
+
+export type YtSearchHistoryItem = {
+  query: string;
+  searchedAt: number;
 };
 
 export const decorate = (track: Track): Track => ({
@@ -442,6 +458,7 @@ export const backend = {
     completed: boolean;
     earlySkip: boolean;
     hourBucket: number;
+    countPlay?: boolean;
   }) => invoke<void>("record_play_event", payload),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   appVersion: () => invoke<string>("get_app_version"),
@@ -456,7 +473,7 @@ export const backend = {
   preferences: <T>() => invoke<T | null>("get_preferences"),
   setPreferences: (preferences: object) =>
     invoke<void>("set_preferences", { preferences }),
-  pick: () => invoke<Track[]>("pick_local_files"),
+  pick: () => invoke<PickLocalResult>("pick_local_files"),
   playback: async (id: string) => {
     const decision = await invoke<
       | { kind: "local"; path: string }
@@ -477,15 +494,51 @@ export const backend = {
   ytTrending: (refresh = false) =>
     invoke<YtFeedResult>("youtube_trending", { refresh }),
   ytHome: (refresh = false) => invoke<YtFeedResult>("youtube_home", { refresh }),
+  ytHistory: (refresh = false) =>
+    invoke<YtFeedResult>("youtube_history", { refresh }),
+  ytCategoryFeed: (category: string, refresh = false) =>
+    invoke<YtFeedResult>("youtube_category_feed", { category, refresh }),
   ytMusicFeed: (refresh = false) =>
     invoke<YtFeedResult>("youtube_music_feed", { refresh }),
-  ytFeedContinue: (kind: "home" | "subscriptions" | "music", token: string) =>
+  ytFeedContinue: (kind: "home" | "subscriptions" | "history", token: string) =>
     invoke<YtFeedResult>("youtube_feed_continue", { kind, token }),
+  ytRecordWatchHistory: (video: YtVideo, progressSec = 0) =>
+    invoke<void>("yt_record_watch_history", { video, progressSec }),
+  ytLocalWatchHistory: (limit = 100) =>
+    invoke<YtHistoryItem[]>("yt_local_watch_history", { limit }),
+  ytRemoveWatchHistory: (videoId: string) =>
+    invoke<void>("yt_remove_watch_history", { videoId }),
+  ytClearWatchHistory: () => invoke<void>("yt_clear_watch_history"),
+  ytRecordSearchHistory: (query: string) =>
+    invoke<void>("yt_record_search_history", { query }),
+  ytSearchHistory: (limit = 50) =>
+    invoke<YtSearchHistoryItem[]>("yt_search_history", { limit }),
+  ytRemoveSearchHistory: (query: string) =>
+    invoke<void>("yt_remove_search_history", { query }),
+  ytClearSearchHistory: () => invoke<void>("yt_clear_search_history"),
+  ytHistoryPaused: () => invoke<boolean>("yt_history_paused"),
+  ytSetHistoryPaused: (paused: boolean) =>
+    invoke<boolean>("yt_set_history_paused", { paused }),
   ytTvStatus: () => invoke<YtTvStatus>("yt_tv_status"),
-  ytTvStartLogin: () => invoke<YtTvDeviceCode>("yt_tv_start_login"),
-  ytTvPollLogin: (deviceCode: string) =>
-    invoke<YtTvPollResult>("yt_tv_poll_login", { deviceCode }),
+  ytTvBeginLogin: () => invoke<number>("yt_tv_begin_login"),
+  ytTvStartLogin: (attemptId?: number) =>
+    invoke<YtTvDeviceCode>("yt_tv_start_login", {
+      attemptId: attemptId ?? null,
+    }),
+  ytTvPollLogin: (deviceCode: string, loginEpoch?: number) =>
+    invoke<YtTvPollResult>("yt_tv_poll_login", {
+      deviceCode,
+      loginEpoch: loginEpoch ?? null,
+    }),
+  ytTvCancelLogin: (attemptId?: number) =>
+    invoke<number>("yt_tv_cancel_login", {
+      attemptId: attemptId ?? null,
+    }),
   ytTvDisconnect: () => invoke<void>("yt_tv_disconnect"),
+  ytToggleFavorite: (track: Track, enabled: boolean) =>
+    invoke<LibraryState>("yt_toggle_favorite", { track, enabled }),
+  ytLegacyOAuthStatus: () => invoke<{ present: boolean }>("yt_legacy_oauth_status"),
+  ytLegacyOAuthDisconnect: () => invoke<void>("yt_legacy_oauth_disconnect"),
   ytTvSyncChannels: () => invoke<Subscription[]>("yt_tv_sync_channels"),
   ytComments: (id: string, continuation?: string | null, sort: "top" | "newest" = "top") =>
     invoke<YtCommentPage>("youtube_comments", {
@@ -515,8 +568,6 @@ export const backend = {
   ytIpFamilyStatus: () => invoke<IpFamily>("youtube_ip_family_status"),
   ytSetIpFamily: (family: IpFamily) =>
     invoke<IpFamily>("youtube_set_ip_family", { family }),
-  googleStatus: () => invoke<GoogleOAuthStatus>("google_oauth_status"),
-  disconnectGoogle: () => invoke<void>("disconnect_google"),
   pinWidget: (kind: WidgetKind = "player") =>
     invoke<boolean>("pin_system_widget", { kind }),
   unpinWidget: (kind: WidgetKind) =>
@@ -534,8 +585,24 @@ export const backend = {
   syncAndroidWidgetConfig: (config: object) =>
     invoke<void>("sync_android_widget_config", { config }),
   systemInsets: () => invoke<{ top: number; bottom: number }>("system_insets"),
-  setVideoFullscreen: (enabled: boolean) => invoke<void>("set_video_fullscreen", { enabled }),
+  setVideoFullscreen: (enabled: boolean, manual = true) =>
+    invoke<void>("set_video_fullscreen", { enabled, manual }),
   setKeepScreenOn: (enabled: boolean) => invoke<void>("set_keep_screen_on", { enabled }),
+  setPipState: (
+    active: boolean,
+    playing: boolean,
+    aspectWidth = 16,
+    aspectHeight = 9,
+    videoId = "",
+  ) =>
+    invoke<void>("set_pip_state", {
+      active,
+      playing,
+      aspectWidth,
+      aspectHeight,
+      videoId,
+    }),
+  enterPip: () => invoke<boolean>("enter_pip"),
   setVideoSurface: (surface: NativeVideoSurface) => invoke<void>("set_video_surface", { surface }),
   openYouTube: (id: string, title: string, artist: string) => invoke<void>("open_youtube_player", { id, title, artist }),
   player: (action: string, payload?: object) => invoke<NativePlayerState>("native_player", {
@@ -544,9 +611,21 @@ export const backend = {
       (payload.command === "play" || payload.command === "live_edge")
       ? { ...payload, sleepEpoch: androidSleepFence.capture() } : payload,
   }).then(state => { androidSleepFence.observe(state?.sleepEpoch); return state; }),
-  startPlayer: (tracks: Track[], id: string, update = false) => invoke<void>("start_native_playback", { tracks, id, update }),
-  startVideo: (track: Track, playback: VideoPlayback, live: boolean, show: boolean, sleepEpoch: number) =>
-    invoke<{ started: boolean; sleepEpoch: number }>("start_native_video", { track, url: playback.url, kind: playback.kind, live, show, sleepEpoch })
+  startPlayer: (
+    tracks: Track[],
+    id: string,
+    update = false,
+    opts?: { sleepEpoch?: number; volume?: number },
+  ) =>
+    invoke<void>("start_native_playback", {
+      tracks,
+      id,
+      update,
+      sleepEpoch: opts?.sleepEpoch ?? null,
+      volume: opts?.volume ?? null,
+    }),
+  startVideo: (track: Track, playback: VideoPlayback, live: boolean, show: boolean, sleepEpoch: number, startPositionSec = 0) =>
+    invoke<{ started: boolean; sleepEpoch: number }>("start_native_video", { track, url: playback.url, kind: playback.kind, live, show, sleepEpoch, startPositionSec })
       .then(reply => { androidSleepFence.observe(reply.sleepEpoch); return reply.started; }),
   saveBackup: () => invoke<boolean>("save_library_backup"),
   ytSubscriptionsFeed: (refresh = false, includeShorts = false) =>
@@ -578,19 +657,11 @@ export const backend = {
     invoke<Subscription[]>("import_subscriptions_csv", { csv }),
   videoPlayback: (id: string, live = false, refresh = false) =>
     invoke<VideoPlayback>("request_video_playback", { id, live, refresh }),
-  googleOAuthConfig: () =>
-    invoke<GoogleOAuthConfig | null>("get_google_oauth_config"),
-  setGoogleOAuthConfig: (config: GoogleOAuthConfig) =>
-    invoke<void>("set_google_oauth_config", { config }),
-  syncGoogleSubscriptions: (config?: GoogleOAuthConfig, switchAccount = false) =>
-    invoke<Subscription[]>("sync_google_subscriptions", { config, switchAccount }),
 };
 
 const messages: Record<string, string> = {
-  auth_required: "Phiên Google đã hết hạn hoặc bị thu hồi. Hãy đăng nhập lại.",
-  auth_denied: "Chưa được cấp quyền Google. Hãy chọn tài khoản và cho phép đọc kênh đăng ký.",
-  o_auth_not_configured: "Chưa có cấu hình Google cho bản ứng dụng này.",
-  oauth_not_configured: "Chưa có cấu hình Google cho bản ứng dụng này.",
+  auth_required: "Phiên YouTube TV đã hết hạn hoặc bị thu hồi. Hãy đăng nhập lại.",
+  auth_denied: "Chưa được cấp quyền YouTube TV. Hãy thử đăng nhập lại.",
   backup_too_large: backupSizeNotice,
   invalid_input: "Dữ liệu không hợp lệ hoặc vượt giới hạn cho phép.",
   storage: "Không đọc hoặc lưu được dữ liệu DMusic.",

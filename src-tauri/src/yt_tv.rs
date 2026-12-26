@@ -1,6 +1,9 @@
 use std::{
     collections::HashSet,
-    sync::OnceLock,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -8,6 +11,7 @@ use base64::Engine as _;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
 use crate::{
@@ -26,6 +30,8 @@ const TV_SCOPE: &str =
     "http://gdata.youtube.com https://www.googleapis.com/auth/youtube-paid-content";
 const TV_VERSION: &str = "7.20251120.13.00";
 const TV_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)";
+const WEB_VERSION: &str = "2.20251120.00.00";
+const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const ACTIVATE_URL: &str = "https://www.youtube.com/activate";
 const DEVICE_CODE_URL: &str = "https://www.youtube.com/o/oauth2/device/code";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -61,6 +67,8 @@ pub struct TvDeviceCode {
     pub verification_url: String,
     pub interval: u64,
     pub expires_in: u64,
+    #[serde(default)]
+    pub login_epoch: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -71,6 +79,8 @@ pub struct TvPollResult {
     pub account: Option<TvAccount>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub committed: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -80,21 +90,115 @@ struct StoredTvSession {
     account: Option<TvAccount>,
 }
 
-static TV_TOKEN_CACHE: OnceLock<RwLock<Option<(String, Instant)>>> = OnceLock::new();
+static TV_TOKEN_CACHE: OnceLock<RwLock<Option<(String, Instant, Duration, u64)>>> = OnceLock::new();
+static ACCOUNT_PROBE_BACKOFF: OnceLock<RwLock<Option<Instant>>> = OnceLock::new();
+static ACCOUNT_PROBE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static TV_SESSION_EPOCH: AtomicU64 = AtomicU64::new(1);
+static TV_LOGIN_GLOBAL_EPOCH: AtomicU64 = AtomicU64::new(1);
+static TV_LOGIN_ATTEMPT_SEQ: AtomicU64 = AtomicU64::new(1);
+static TV_CANCELLED_ATTEMPTS: OnceLock<std::sync::Mutex<HashSet<u64>>> = OnceLock::new();
+static TV_LOGIN_COMMIT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
-fn tv_token_cache() -> &'static RwLock<Option<(String, Instant)>> {
+pub fn current_session_epoch() -> u64 {
+    TV_SESSION_EPOCH.load(Ordering::Acquire)
+}
+
+pub fn current_login_global_epoch() -> u64 {
+    TV_LOGIN_GLOBAL_EPOCH.load(Ordering::Acquire)
+}
+
+fn cancelled_attempts() -> &'static std::sync::Mutex<HashSet<u64>> {
+    TV_CANCELLED_ATTEMPTS.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+fn login_commit_lock() -> &'static tokio::sync::Mutex<()> {
+    TV_LOGIN_COMMIT_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+pub fn begin_login_attempt() -> u64 {
+    TV_LOGIN_ATTEMPT_SEQ.fetch_add(1, Ordering::AcqRel)
+}
+
+pub fn cancel_login(attempt_id: Option<u64>) -> u64 {
+    match attempt_id {
+        Some(id) if id > 0 => {
+            if let Ok(mut set) = cancelled_attempts().lock() {
+                if set.len() >= 128 {
+                    let drop_keys: Vec<u64> = set.iter().copied().take(64).collect();
+                    for k in drop_keys {
+                        set.remove(&k);
+                    }
+                }
+                set.insert(id);
+            }
+            current_login_global_epoch()
+        }
+        _ => {
+            if let Ok(mut set) = cancelled_attempts().lock() {
+                set.clear();
+            }
+            TV_LOGIN_GLOBAL_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
+        }
+    }
+}
+
+fn login_attempt_active(attempt_id: Option<u64>, global_epoch: u64) -> bool {
+    if current_login_global_epoch() != global_epoch {
+        return false;
+    }
+    match attempt_id {
+        Some(id) if id > 0 => cancelled_attempts()
+            .lock()
+            .map(|set| !set.contains(&id))
+            .unwrap_or(false),
+        _ => true,
+    }
+}
+
+pub fn session_cache_scope(store: &Store) -> String {
+    let Some(session) = load_session(store) else {
+        return "none".to_owned();
+    };
+    let hash = Sha256::digest(session.refresh_token.as_bytes());
+    hash.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+fn account_probe_lock() -> &'static tokio::sync::Mutex<()> {
+    ACCOUNT_PROBE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn account_probe_backoff() -> &'static RwLock<Option<Instant>> {
+    ACCOUNT_PROBE_BACKOFF.get_or_init(|| RwLock::new(None))
+}
+
+async fn clear_account_probe_backoff() {
+    *account_probe_backoff().write().await = None;
+}
+
+fn tv_token_cache() -> &'static RwLock<Option<(String, Instant, Duration, u64)>> {
     TV_TOKEN_CACHE.get_or_init(|| RwLock::new(None))
 }
 
-async fn cache_token(token: &str) {
-    if token.is_empty() {
+async fn cache_token_locked(token: &str, expires_in_secs: Option<u64>, expected_epoch: u64) {
+    if token.is_empty() || current_session_epoch() != expected_epoch {
         return;
     }
-    *tv_token_cache().write().await = Some((token.to_owned(), Instant::now()));
+    let ttl = expires_in_secs
+        .map(|s| s.saturating_sub(120).clamp(60, 3300))
+        .map(Duration::from_secs)
+        .unwrap_or(ACCESS_TOKEN_TTL);
+    *tv_token_cache().write().await = Some((token.to_owned(), Instant::now(), ttl, expected_epoch));
 }
 
-async fn clear_token_cache() {
+async fn clear_token_cache_locked() {
     *tv_token_cache().write().await = None;
+}
+
+async fn clear_token_cache_if_epoch(expected_epoch: u64) {
+    let _commit_guard = login_commit_lock().lock().await;
+    if current_session_epoch() == expected_epoch {
+        clear_token_cache_locked().await;
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -103,7 +207,7 @@ fn tv_credential() -> Result<keyring::Entry> {
 }
 
 fn load_session(store: &Store) -> Option<StoredTvSession> {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(test)))]
     {
         if let Ok(entry) = tv_credential() {
             if let Ok(raw) = entry.get_password() {
@@ -124,27 +228,95 @@ fn load_session(store: &Store) -> Option<StoredTvSession> {
 }
 
 fn clear_tv_feed_cache(store: &Store) {
-    for key in [
+    for prefix in [
         "yt:home:tv",
         "yt:subs:tv",
         "yt:music:tv",
-        "yt:home:tv:v2",
-        "yt:subs:tv:v2",
-        "yt:music:tv:v2",
-        "yt:avatar_map",
+        "yt:history:tv",
+        "yt:cat:",
     ] {
-        let _ = store.cache_delete(key);
+        let _ = store.cache_delete_prefix(prefix);
+    }
+    let _ = store.cache_delete("yt:avatar_map");
+}
+
+fn clean_account_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+fn valid_account(acct: TvAccount) -> Option<TvAccount> {
+    let name = clean_account_text(&acct.name, 80);
+    let handle = clean_account_text(&acct.handle, 120);
+    let avatar = if acct.avatar.len() <= 2048 && safe_artwork(&acct.avatar) {
+        acct.avatar
+    } else {
+        String::new()
+    };
+    (!name.is_empty() || !avatar.is_empty()).then_some(TvAccount {
+        name,
+        handle,
+        avatar,
+    })
+}
+
+fn update_stored_account_locked(store: &Store, account: &TvAccount, expected_epoch: u64) {
+    if current_session_epoch() != expected_epoch {
+        return;
+    }
+    let Some(clean) = valid_account(account.clone()) else {
+        return;
+    };
+    if let Ok(val) = serde_json::to_value(&clean) {
+        let _ = store.set_setting(ACCOUNT_SETTING_KEY, &val);
+    }
+    #[cfg(all(target_os = "windows", not(test)))]
+    {
+        if let Some(mut session) = load_session(store) {
+            if current_session_epoch() != expected_epoch {
+                return;
+            }
+            session.account = Some(clean);
+            if let (Ok(raw), Ok(entry)) = (serde_json::to_string(&session), tv_credential()) {
+                if entry.set_password(&raw).is_ok() {
+                    let _ = store.set_setting(SESSION_SETTING_KEY, &Value::Null);
+                }
+            }
+        }
+    }
+    #[cfg(any(not(target_os = "windows"), test))]
+    {
+        if let Some(mut session) = load_session(store) {
+            if current_session_epoch() != expected_epoch {
+                return;
+            }
+            session.account = Some(clean);
+            if let Ok(val) = serde_json::to_value(&session) {
+                let _ = store.set_setting(SESSION_SETTING_KEY, &val);
+            }
+        }
     }
 }
 
+async fn update_stored_account_checked(store: &Store, account: &TvAccount, expected_epoch: u64) {
+    let _commit_guard = login_commit_lock().lock().await;
+    update_stored_account_locked(store, account, expected_epoch);
+}
+
 fn save_session(store: &Store, session: &StoredTvSession) -> Result<()> {
-    #[cfg(target_os = "windows")]
+    TV_SESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
+    #[cfg(all(target_os = "windows", not(test)))]
     {
         let raw = serde_json::to_string(session).map_err(|_| AppError::Storage)?;
         let entry = tv_credential().map_err(|_| AppError::Storage)?;
         entry.set_password(&raw).map_err(|_| AppError::Storage)?;
         let _ = store.set_setting(SESSION_SETTING_KEY, &Value::Null);
-        match session.account {
+        match session.account.clone().and_then(valid_account) {
             Some(ref acct) => {
                 if let Ok(val) = serde_json::to_value(acct) {
                     let _ = store.set_setting(ACCOUNT_SETTING_KEY, &val);
@@ -157,11 +329,11 @@ fn save_session(store: &Store, session: &StoredTvSession) -> Result<()> {
         clear_tv_feed_cache(store);
         return Ok(());
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(any(not(target_os = "windows"), test))]
     {
         let val = serde_json::to_value(session).map_err(|_| AppError::Storage)?;
         store.set_setting(SESSION_SETTING_KEY, &val)?;
-        match session.account {
+        match session.account.clone().and_then(valid_account) {
             Some(ref acct) => {
                 if let Ok(val) = serde_json::to_value(acct) {
                     let _ = store.set_setting(ACCOUNT_SETTING_KEY, &val);
@@ -177,15 +349,18 @@ fn save_session(store: &Store, session: &StoredTvSession) -> Result<()> {
 }
 
 fn delete_session(store: &Store) -> Result<()> {
-    #[cfg(target_os = "windows")]
+    TV_SESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
+    #[cfg(all(target_os = "windows", not(test)))]
     {
-        if let Ok(entry) = tv_credential() {
-            let _ = entry.delete_credential();
+        match tv_credential()?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => (),
+            Err(_) => return Err(AppError::Storage),
         }
     }
     clear_tv_feed_cache(store);
     store.set_setting(SESSION_SETTING_KEY, &Value::Null)?;
     store.set_setting(ACCOUNT_SETTING_KEY, &Value::Null)?;
+    store.set_setting(SYNCED_SETTING_KEY, &Value::Null)?;
     Ok(())
 }
 
@@ -195,21 +370,153 @@ fn load_account(store: &Store) -> Option<TvAccount> {
         .ok()
         .flatten()
         .and_then(|v| serde_json::from_value::<TvAccount>(v).ok())
-        .filter(|a| !a.name.is_empty() || !a.avatar.is_empty())
+        .and_then(valid_account)
 }
 
 pub fn status(store: &Store) -> TvStatus {
     let session = load_session(store);
-    let last_synced_at = store
-        .setting(SYNCED_SETTING_KEY)
-        .ok()
-        .flatten()
-        .and_then(|v| v.as_u64());
+    let last_synced_at = if session.is_some() {
+        store
+            .setting(SYNCED_SETTING_KEY)
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_u64())
+    } else {
+        None
+    };
+    let account = session
+        .as_ref()
+        .and_then(|s| s.account.clone())
+        .and_then(valid_account)
+        .or_else(|| if session.is_some() { load_account(store) } else { None });
     TvStatus {
         connected: session.is_some(),
-        account: session.and_then(|s| s.account).or_else(|| load_account(store)),
+        account,
         last_synced_at,
     }
+}
+
+pub async fn status_with_profile(http: &Client, store: &Store) -> TvStatus {
+    let start_epoch = current_session_epoch();
+    let mut st = status(store);
+    if st.connected {
+        let needs_profile = st
+            .account
+            .as_ref()
+            .is_none_or(|a| a.avatar.is_empty() || a.name.is_empty());
+        if needs_profile {
+            let _probe_guard = account_probe_lock().lock().await;
+            if current_session_epoch() != start_epoch {
+                return status(store);
+            }
+            st = status(store);
+            let still_needs = st
+                .account
+                .as_ref()
+                .is_none_or(|a| a.avatar.is_empty() || a.name.is_empty());
+            let cooling_down = account_probe_backoff()
+                .read()
+                .await
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(60));
+            if still_needs && !cooling_down {
+                if let Some((tok, tok_epoch)) = current_access_token_with_epoch(http, store).await {
+                    if current_session_epoch() != start_epoch {
+                        return status(store);
+                    }
+                    if let Some(acct) = fetch_account_info(http, &tok, tok_epoch).await {
+                        if current_session_epoch() != start_epoch {
+                            return status(store);
+                        }
+                        update_stored_account_checked(store, &acct, start_epoch).await;
+                        if !acct.name.is_empty() && !acct.avatar.is_empty() {
+                            clear_account_probe_backoff().await;
+                        } else {
+                            *account_probe_backoff().write().await = Some(Instant::now());
+                        }
+                        st.account = Some(acct);
+                    } else if current_session_epoch() != start_epoch {
+                        return status(store);
+                    } else {
+                        *account_probe_backoff().write().await = Some(Instant::now());
+                    }
+                } else if current_session_epoch() != start_epoch {
+                    return status(store);
+                }
+            }
+        }
+    }
+    st
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyOAuthStatus {
+    pub present: bool,
+}
+
+#[cfg(target_os = "windows")]
+fn legacy_google_credential() -> Option<keyring::Entry> {
+    keyring::Entry::new("vn.dmusic.app", "google-youtube").ok()
+}
+
+pub fn legacy_oauth_status(store: &Store) -> LegacyOAuthStatus {
+    let has_setting = ["google_oauth", "google_connected", "google_profile"]
+        .iter()
+        .any(|k| {
+            store
+                .setting(k)
+                .ok()
+                .flatten()
+                .is_some_and(|v| !v.is_null() && v != Value::Bool(false))
+        });
+    #[cfg(target_os = "windows")]
+    let has_keyring = legacy_google_credential()
+        .and_then(|e| e.get_password().ok())
+        .is_some_and(|s| !s.is_empty());
+    #[cfg(not(target_os = "windows"))]
+    let has_keyring = false;
+    LegacyOAuthStatus {
+        present: has_setting || has_keyring,
+    }
+}
+
+pub async fn disconnect_legacy_oauth(store: &Store) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(entry) = legacy_google_credential() {
+            if let Ok(raw) = entry.get_password() {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(rt) = parsed
+                        .get("refresh_token")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Ok(http) = build_client() {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(6),
+                                http.post(REVOKE_URL).form(&[("token", rt)]).send(),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => (),
+                Err(_) => return Err(AppError::Storage),
+            }
+        }
+    }
+    for key in [
+        "google_oauth",
+        "google_connected",
+        "google_profile",
+        "google_last_sync",
+        "google_subscription_ids",
+    ] {
+        store.set_setting(key, &Value::Null)?;
+    }
+    Ok(())
 }
 
 pub fn is_connected(store: &Store) -> bool {
@@ -236,13 +543,31 @@ fn tv_context() -> Value {
     })
 }
 
+fn web_context() -> Value {
+    json!({
+        "client": {
+            "clientName": "WEB",
+            "clientVersion": WEB_VERSION,
+            "hl": "vi",
+            "gl": "VN"
+        }
+    })
+}
+
 fn random_device_id() -> String {
     let u1 = uuid::Uuid::new_v4();
     let u2 = uuid::Uuid::new_v4();
     format!("{}{}", u1.simple(), u2.simple())[..32].to_owned()
 }
 
-pub async fn start_login() -> Result<TvDeviceCode> {
+pub async fn start_login(requested_attempt: Option<u64>) -> Result<TvDeviceCode> {
+    let attempt_id = requested_attempt
+        .filter(|id| *id > 0)
+        .unwrap_or_else(begin_login_attempt);
+    let start_global = current_login_global_epoch();
+    if !login_attempt_active(Some(attempt_id), start_global) {
+        return Err(AppError::AuthDenied);
+    }
     let http = build_client()?;
     let body = json!({
         "client_id": TV_CLIENT_ID,
@@ -256,6 +581,9 @@ pub async fn start_login() -> Result<TvDeviceCode> {
         .send()
         .await
         .map_err(|_| AppError::ProviderUnavailable)?;
+    if !login_attempt_active(Some(attempt_id), start_global) {
+        return Err(AppError::AuthDenied);
+    }
     if !resp.status().is_success() {
         return Err(AppError::ProviderUnavailable);
     }
@@ -274,12 +602,16 @@ pub async fn start_login() -> Result<TvDeviceCode> {
         .to_owned();
     let mut activate = url::Url::parse(ACTIVATE_URL).map_err(|_| AppError::ProviderUnavailable)?;
     activate.query_pairs_mut().append_pair("user_code", &user_code);
+    if !login_attempt_active(Some(attempt_id), start_global) {
+        return Err(AppError::AuthDenied);
+    }
     Ok(TvDeviceCode {
         device_code,
         user_code,
         verification_url: activate.into(),
         interval: v.get("interval").and_then(Value::as_u64).unwrap_or(5).max(3),
         expires_in: v.get("expires_in").and_then(Value::as_u64).unwrap_or(1800),
+        login_epoch: attempt_id,
     })
 }
 
@@ -302,10 +634,23 @@ fn classify_poll_error(err: &str) -> &'static str {
     }
 }
 
-pub async fn poll_login(store: &Store, device_code: &str) -> Result<TvPollResult> {
+pub async fn poll_login(
+    store: &Store,
+    device_code: &str,
+    login_epoch: Option<u64>,
+) -> Result<TvPollResult> {
     let code = device_code.trim();
     if code.is_empty() || code.len() > 512 {
         return Err(AppError::InvalidInput);
+    }
+    let start_global = current_login_global_epoch();
+    if !login_attempt_active(login_epoch, start_global) {
+        return Ok(TvPollResult {
+            status: "cancelled".to_owned(),
+            account: None,
+            error: None,
+            committed: Some(false),
+        });
     }
     let http = build_client()?;
     let body = build_device_poll_body(code);
@@ -315,6 +660,14 @@ pub async fn poll_login(store: &Store, device_code: &str) -> Result<TvPollResult
         .send()
         .await
         .map_err(|_| AppError::ProviderUnavailable)?;
+    if !login_attempt_active(login_epoch, start_global) {
+        return Ok(TvPollResult {
+            status: "cancelled".to_owned(),
+            account: None,
+            error: None,
+            committed: Some(false),
+        });
+    }
     let status = resp.status();
     let v: Value = resp.json().await.unwrap_or_default();
 
@@ -334,6 +687,7 @@ pub async fn poll_login(store: &Store, device_code: &str) -> Result<TvPollResult
             status: mapped.to_owned(),
             account: None,
             error: detail,
+            committed: None,
         });
     }
 
@@ -349,38 +703,63 @@ pub async fn poll_login(store: &Store, device_code: &str) -> Result<TvPollResult
         .filter(|s| !s.is_empty())
         .ok_or(AppError::AuthRequired)?
         .to_owned();
+    let expires_in = v.get("expires_in").and_then(Value::as_u64);
 
-    let account = fetch_account_info(&http, &access_token).await;
-    cache_token(&access_token).await;
-    save_session(
-        store,
-        &StoredTvSession {
-            refresh_token,
-            account: account.clone(),
-        },
-    )?;
+    // Atomic commit boundary: persist DB session FIRST, then publish token cache under lock.
+    // Return immediately after commit so a concurrent cancel cannot race a 3s profile fetch;
+    // ytTvStatus/status_with_profile enriches the account metadata right after.
+    {
+        let _commit_guard = login_commit_lock().lock().await;
+        if !login_attempt_active(login_epoch, start_global) {
+            return Ok(TvPollResult {
+                status: "cancelled".to_owned(),
+                account: None,
+                error: None,
+                committed: Some(false),
+            });
+        }
+        save_session(
+            store,
+            &StoredTvSession {
+                refresh_token,
+                account: None,
+            },
+        )?;
+        let committed_epoch = current_session_epoch();
+        cache_token_locked(&access_token, expires_in, committed_epoch).await;
+        clear_account_probe_backoff().await;
+    }
 
     Ok(TvPollResult {
         status: "approved".to_owned(),
-        account,
+        account: None,
         error: None,
+        committed: Some(true),
     })
 }
 
 pub async fn disconnect(store: &Store) -> Result<()> {
-    if let Some(session) = load_session(store) {
+    // Capture refresh token and wipe local session atomically WITHOUT holding commit lock across revoke HTTP.
+    let revoke_token = {
+        let _commit_guard = login_commit_lock().lock().await;
+        cancel_login(None);
+        let rt = load_session(store).map(|s| s.refresh_token);
+        clear_token_cache_locked().await;
+        clear_account_probe_backoff().await;
+        delete_session(store)?;
+        rt
+    };
+    if let Some(rt) = revoke_token {
         if let Ok(http) = build_client() {
             let _ = tokio::time::timeout(
                 Duration::from_secs(6),
                 http.post(REVOKE_URL)
-                    .form(&[("token", session.refresh_token.as_str())])
+                    .form(&[("token", rt.as_str())])
                     .send(),
             )
             .await;
         }
     }
-    clear_token_cache().await;
-    delete_session(store)?;
     Ok(())
 }
 
@@ -389,29 +768,64 @@ fn tv_refresh_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-async fn current_access_token(http: &Client, store: &Store) -> Option<String> {
+async fn apply_refresh_outcome_locked(
+    store: &Store,
+    session_epoch: u64,
+    status_ok: bool,
+    is_invalid_grant: bool,
+    new_token: Option<&str>,
+    expires_in: Option<u64>,
+) -> Option<(String, u64)> {
+    if current_session_epoch() != session_epoch {
+        return None;
+    }
+    if !status_ok {
+        if is_invalid_grant {
+            clear_token_cache_locked().await;
+            clear_account_probe_backoff().await;
+            let _ = delete_session(store);
+        }
+        return None;
+    }
+    let tok = new_token?.trim();
+    if tok.is_empty() {
+        return None;
+    }
+    cache_token_locked(tok, expires_in, session_epoch).await;
+    Some((tok.to_owned(), session_epoch))
+}
+
+async fn current_access_token_with_epoch(http: &Client, store: &Store) -> Option<(String, u64)> {
     {
+        let cur_epoch = current_session_epoch();
         let guard = tv_token_cache().read().await;
-        if let Some((tok, created)) = guard.as_ref() {
-            if created.elapsed() < ACCESS_TOKEN_TTL && !tok.is_empty() {
-                return Some(tok.clone());
+        if let Some((tok, created, ttl, cached_epoch)) = guard.as_ref() {
+            if *cached_epoch == cur_epoch && created.elapsed() < *ttl && !tok.is_empty() {
+                return Some((tok.clone(), *cached_epoch));
             }
         }
     }
     let _refresh_guard = tv_refresh_lock().lock().await;
     {
+        let cur_epoch = current_session_epoch();
         let guard = tv_token_cache().read().await;
-        if let Some((tok, created)) = guard.as_ref() {
-            if created.elapsed() < ACCESS_TOKEN_TTL && !tok.is_empty() {
-                return Some(tok.clone());
+        if let Some((tok, created, ttl, cached_epoch)) = guard.as_ref() {
+            if *cached_epoch == cur_epoch && created.elapsed() < *ttl && !tok.is_empty() {
+                return Some((tok.clone(), *cached_epoch));
             }
         }
     }
-    let session = load_session(store)?;
+    // Snapshot epoch + refresh token under unified commit lock, then drop lock before HTTP await.
+    let (session_epoch, refresh_token) = {
+        let _commit_guard = login_commit_lock().lock().await;
+        let epoch = current_session_epoch();
+        let session = load_session(store)?;
+        (epoch, session.refresh_token)
+    };
     let body = json!({
         "client_id": TV_CLIENT_ID,
         "client_secret": TV_CLIENT_SECRET,
-        "refresh_token": session.refresh_token,
+        "refresh_token": refresh_token,
         "grant_type": "refresh_token"
     });
     let resp = tokio::time::timeout(
@@ -421,24 +835,38 @@ async fn current_access_token(http: &Client, store: &Store) -> Option<String> {
     .await
     .ok()?
     .ok()?;
-    let status = resp.status();
+    let status_ok = resp.status().is_success();
     let v: Value = resp.json().await.unwrap_or_default();
-    if !status.is_success() {
-        if v.get("error").and_then(Value::as_str) == Some("invalid_grant") {
-            let _ = delete_session(store);
-            clear_token_cache().await;
-        }
-        return None;
-    }
-    let tok = v.get("access_token").and_then(Value::as_str)?.to_owned();
-    if tok.is_empty() {
-        return None;
-    }
-    cache_token(&tok).await;
-    Some(tok)
+    let is_invalid_grant = v.get("error").and_then(Value::as_str) == Some("invalid_grant");
+    let new_token = v.get("access_token").and_then(Value::as_str);
+    let expires_in = v.get("expires_in").and_then(Value::as_u64);
+
+    // Re-acquire unified commit lock and recheck epoch before publishing token or deleting session.
+    let _commit_guard = login_commit_lock().lock().await;
+    apply_refresh_outcome_locked(
+        store,
+        session_epoch,
+        status_ok,
+        is_invalid_grant,
+        new_token,
+        expires_in,
+    )
+    .await
 }
 
-async fn tv_post(http: &Client, token: &str, endpoint: &str, mut body: Value) -> Result<Value> {
+async fn current_access_token(http: &Client, store: &Store) -> Option<String> {
+    current_access_token_with_epoch(http, store)
+        .await
+        .map(|(tok, _)| tok)
+}
+
+async fn tv_post(
+    http: &Client,
+    token: &str,
+    token_epoch: u64,
+    endpoint: &str,
+    mut body: Value,
+) -> Result<Value> {
     body["context"] = tv_context();
     let url = format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false");
     let resp = tokio::time::timeout(
@@ -456,7 +884,7 @@ async fn tv_post(http: &Client, token: &str, endpoint: &str, mut body: Value) ->
     .map_err(|_| AppError::Timeout)?
     .map_err(|_| AppError::ProviderUnavailable)?;
     if resp.status().as_u16() == 401 {
-        clear_token_cache().await;
+        clear_token_cache_if_epoch(token_epoch).await;
         return Err(AppError::AuthRequired);
     }
     if resp.status().as_u16() == 429 {
@@ -470,16 +898,24 @@ async fn tv_post(http: &Client, token: &str, endpoint: &str, mut body: Value) ->
         .map_err(|_| AppError::ProviderUnavailable)
 }
 
+fn ensure_same_session_epoch(initial_epoch: u64, current_epoch: u64) -> Result<()> {
+    if current_epoch != initial_epoch {
+        return Err(AppError::AuthRequired);
+    }
+    Ok(())
+}
+
 async fn tv_post_authed(http: &Client, store: &Store, endpoint: &str, body: Value) -> Result<Value> {
-    let token = current_access_token(http, store)
+    let (token, tok_epoch) = current_access_token_with_epoch(http, store)
         .await
         .ok_or(AppError::AuthRequired)?;
-    match tv_post(http, &token, endpoint, body.clone()).await {
+    match tv_post(http, &token, tok_epoch, endpoint, body.clone()).await {
         Err(AppError::AuthRequired) => {
-            let fresh = current_access_token(http, store)
+            let (fresh, fresh_epoch) = current_access_token_with_epoch(http, store)
                 .await
                 .ok_or(AppError::AuthRequired)?;
-            tv_post(http, &fresh, endpoint, body).await
+            ensure_same_session_epoch(tok_epoch, fresh_epoch)?;
+            tv_post(http, &fresh, fresh_epoch, endpoint, body).await
         }
         other => other,
     }
@@ -487,6 +923,60 @@ async fn tv_post_authed(http: &Client, store: &Store, endpoint: &str, body: Valu
 
 async fn tv_browse_authed(http: &Client, store: &Store, body: Value) -> Result<Value> {
     tv_post_authed(http, store, "browse", body).await
+}
+
+async fn tv_post_web(
+    http: &Client,
+    token: &str,
+    token_epoch: u64,
+    endpoint: &str,
+    mut body: Value,
+) -> Result<Value> {
+    body["context"] = web_context();
+    let url = format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false");
+    let resp = tokio::time::timeout(
+        Duration::from_secs(15),
+        http.post(&url)
+            .header("User-Agent", WEB_UA)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("X-YouTube-Client-Name", "1")
+            .header("X-YouTube-Client-Version", WEB_VERSION)
+            .header("Origin", "https://www.youtube.com")
+            .json(&body)
+            .send(),
+    )
+    .await
+    .map_err(|_| AppError::Timeout)?
+    .map_err(|_| AppError::ProviderUnavailable)?;
+    if resp.status().as_u16() == 401 {
+        clear_token_cache_if_epoch(token_epoch).await;
+        return Err(AppError::AuthRequired);
+    }
+    if resp.status().as_u16() == 429 {
+        return Err(AppError::RateLimited);
+    }
+    if !resp.status().is_success() {
+        return Err(AppError::ProviderUnavailable);
+    }
+    resp.json::<Value>()
+        .await
+        .map_err(|_| AppError::ProviderUnavailable)
+}
+
+async fn web_browse_authed(http: &Client, store: &Store, body: Value) -> Result<Value> {
+    let (token, tok_epoch) = current_access_token_with_epoch(http, store)
+        .await
+        .ok_or(AppError::AuthRequired)?;
+    match tv_post_web(http, &token, tok_epoch, "browse", body.clone()).await {
+        Err(AppError::AuthRequired) => {
+            let (fresh, fresh_epoch) = current_access_token_with_epoch(http, store)
+                .await
+                .ok_or(AppError::AuthRequired)?;
+            ensure_same_session_epoch(tok_epoch, fresh_epoch)?;
+            tv_post_web(http, &fresh, fresh_epoch, "browse", body).await
+        }
+        other => other,
+    }
 }
 
 pub async fn search_suggestions(
@@ -510,13 +1000,22 @@ pub async fn search_suggestions(
     let mut req = http
         .get(url)
         .header("User-Agent", TV_UA);
-    if let Some(tok) = current_access_token(http, store).await {
+    let tok_epoch = if let Some((tok, epoch)) = current_access_token_with_epoch(http, store).await {
         req = req.header("Authorization", format!("Bearer {tok}"));
-    }
+        Some(epoch)
+    } else {
+        None
+    };
     let resp = tokio::time::timeout(Duration::from_secs(6), req.send())
         .await
         .map_err(|_| AppError::Timeout)?
         .map_err(|_| AppError::ProviderUnavailable)?;
+    if resp.status().as_u16() == 401 {
+        if let Some(epoch) = tok_epoch {
+            clear_token_cache_if_epoch(epoch).await;
+        }
+        return Ok(Vec::new());
+    }
     if !resp.status().is_success() {
         return Ok(Vec::new());
     }
@@ -654,15 +1153,39 @@ pub async fn send_live_chat(
     Ok(())
 }
 
-async fn fetch_account_info(http: &Client, token: &str) -> Option<TvAccount> {
-    let body = json!({ "context": tv_context() });
+fn merge_account_info(merged: &mut TvAccount, next: TvAccount) {
+    if merged.name.is_empty() && !next.name.is_empty() {
+        merged.name = next.name;
+    }
+    if merged.handle.is_empty() && !next.handle.is_empty() {
+        merged.handle = next.handle;
+    }
+    if merged.avatar.is_empty() && !next.avatar.is_empty() {
+        merged.avatar = next.avatar;
+    }
+}
+
+async fn probe_account_endpoint(
+    http: &Client,
+    token: &str,
+    token_epoch: u64,
+    endpoint: &str,
+    is_web: bool,
+    mut body: Value,
+) -> Option<TvAccount> {
+    body["context"] = if is_web { web_context() } else { tv_context() };
+    let url = format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false");
     let resp = tokio::time::timeout(
-        Duration::from_secs(8),
-        http.post("https://www.youtube.com/youtubei/v1/account/account_menu?prettyPrint=false")
-            .header("User-Agent", TV_UA)
+        Duration::from_millis(2500),
+        http.post(&url)
+            .header("User-Agent", if is_web { WEB_UA } else { TV_UA })
             .header("Authorization", format!("Bearer {token}"))
-            .header("X-YouTube-Client-Name", "7")
-            .header("X-YouTube-Client-Version", TV_VERSION)
+            .header("X-YouTube-Client-Name", if is_web { "1" } else { "7" })
+            .header(
+                "X-YouTube-Client-Version",
+                if is_web { WEB_VERSION } else { TV_VERSION },
+            )
+            .header("X-Goog-AuthUser", "0")
             .header("Origin", "https://www.youtube.com")
             .json(&body)
             .send(),
@@ -670,35 +1193,270 @@ async fn fetch_account_info(http: &Client, token: &str) -> Option<TvAccount> {
     .await
     .ok()?
     .ok()?;
-    if !resp.status().is_success() {
+    let status = resp.status();
+    if status.as_u16() == 401 {
+        clear_token_cache_if_epoch(token_epoch).await;
+        eprintln!("[yt_tv] probe {endpoint} web={is_web} status=401");
+        return None;
+    }
+    if !status.is_success() {
+        eprintln!("[yt_tv] probe {endpoint} web={is_web} status={}", status.as_u16());
         return None;
     }
     let v: Value = resp.json().await.ok()?;
-    let mut headers = Vec::new();
-    find_all(&v, "activeAccountHeaderRenderer", &mut headers);
-    let h = headers.first()?;
-    let name = h.get("accountName").map(extract_text).unwrap_or_default();
-    let handle = h.get("channelHandle").map(extract_text).unwrap_or_default();
-    let avatar = h.get("accountPhoto").and_then(best_json_thumb).unwrap_or_default();
-    if name.is_empty() && avatar.is_empty() {
+    let top_keys: Vec<&str> = v
+        .as_object()
+        .map(|m| m.keys().map(String::as_str).take(12).collect())
+        .unwrap_or_default();
+    let parsed = parse_account_info(&v);
+    eprintln!(
+        "[yt_tv] probe {endpoint} web={is_web} status=200 keys={top_keys:?} hit={}",
+        parsed.is_some()
+    );
+    parsed
+}
+
+async fn probe_google_userinfo(http: &Client, token: &str, token_epoch: u64) -> Option<TvAccount> {
+    let resp = tokio::time::timeout(
+        Duration::from_millis(2500),
+        http.get("https://www.googleapis.com/oauth2/v2/userinfo")
+            .header("Authorization", format!("Bearer {token}"))
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let status = resp.status();
+    if status.as_u16() == 401 {
+        clear_token_cache_if_epoch(token_epoch).await;
+        eprintln!("[yt_tv] userinfo status=401");
         return None;
     }
-    Some(TvAccount { name, handle, avatar })
+    if !status.is_success() {
+        eprintln!("[yt_tv] userinfo status={}", status.as_u16());
+        return None;
+    }
+    let v: Value = resp.json().await.ok()?;
+    let name = clean_account_text(v.get("name").and_then(Value::as_str).unwrap_or_default(), 80);
+    let handle = clean_account_text(v.get("email").and_then(Value::as_str).unwrap_or_default(), 120);
+    let avatar = v
+        .get("picture")
+        .and_then(Value::as_str)
+        .map(|u| {
+            if u.starts_with("//") {
+                format!("https:{u}")
+            } else {
+                u.to_owned()
+            }
+        })
+        .filter(|u| u.len() <= 2048 && safe_artwork(u))
+        .unwrap_or_default();
+    valid_account(TvAccount { name, handle, avatar })
+}
+
+async fn fetch_account_info_with_deadline(
+    http: &Client,
+    token: &str,
+    token_epoch: u64,
+    deadline: Duration,
+) -> Option<TvAccount> {
+    let partial = std::sync::Arc::new(std::sync::Mutex::new(TvAccount::default()));
+    let partial_ref = partial.clone();
+    let merge_into_partial = |found: TvAccount| {
+        if let Ok(mut merged) = partial_ref.lock() {
+            // Only keep fields from one consistent account hit (never overwrite/mix conflicting identities).
+            if merged.name.is_empty() && merged.avatar.is_empty() {
+                *merged = found;
+            } else if (merged.handle.is_empty() || found.handle.is_empty() || merged.handle == found.handle)
+                && (merged.name.is_empty() || found.name.is_empty() || merged.name == found.name)
+            {
+                merge_account_info(&mut merged, found);
+            }
+        }
+    };
+    let inner = async {
+        let probes: [(&str, bool, Value); 5] = [
+            ("account/accounts_list", false, json!({})),
+            ("account/account_menu", false, json!({})),
+            ("account/accounts_list", true, json!({})),
+            ("account/account_menu", true, json!({})),
+            ("browse", true, json!({ "browseId": "FEwhat_to_watch" })),
+        ];
+        for (endpoint, is_web, body) in probes {
+            if let Some(found) = probe_account_endpoint(http, token, token_epoch, endpoint, is_web, body).await {
+                merge_into_partial(found);
+            }
+            if partial_ref
+                .lock()
+                .is_ok_and(|m| !m.name.is_empty() && !m.avatar.is_empty())
+            {
+                break;
+            }
+        }
+        let incomplete = partial_ref
+            .lock()
+            .is_ok_and(|m| m.name.is_empty() || m.avatar.is_empty());
+        if incomplete {
+            if let Some(found) = probe_google_userinfo(http, token, token_epoch).await {
+                merge_into_partial(found);
+            }
+        }
+    };
+    let _ = tokio::time::timeout(deadline, inner).await;
+    let merged = partial.lock().map(|m| m.clone()).unwrap_or_default();
+    let result = valid_account(merged);
+    eprintln!(
+        "[yt_tv] account_info has_name={} has_avatar={}",
+        result.as_ref().is_some_and(|a| !a.name.is_empty()),
+        result.as_ref().is_some_and(|a| !a.avatar.is_empty())
+    );
+    result
+}
+
+async fn fetch_account_info(http: &Client, token: &str, token_epoch: u64) -> Option<TvAccount> {
+    fetch_account_info_with_deadline(http, token, token_epoch, Duration::from_secs(6)).await
+}
+
+fn extract_account_fields(h: &Value) -> Option<TvAccount> {
+    let name = clean_account_text(
+        &h.get("accountName")
+            .or_else(|| h.get("name"))
+            .or_else(|| h.get("title"))
+            .or_else(|| h.get("displayName"))
+            .map(extract_text)
+            .unwrap_or_default(),
+        80,
+    );
+    let handle = clean_account_text(
+        &h.get("channelHandle")
+            .or_else(|| h.get("handle"))
+            .or_else(|| h.get("accountByline"))
+            .or_else(|| h.get("email"))
+            .map(extract_text)
+            .unwrap_or_default(),
+        120,
+    );
+    let avatar = h
+        .get("accountPhoto")
+        .or_else(|| h.get("photo"))
+        .or_else(|| h.get("thumbnail"))
+        .or_else(|| h.get("avatar"))
+        .or_else(|| h.get("image"))
+        .and_then(best_json_thumb)
+        .unwrap_or_default();
+    valid_account(TvAccount { name, handle, avatar })
+}
+
+fn parse_account_info(v: &Value) -> Option<TvAccount> {
+    // If any accountItem explicitly marks isSelected=true, strictly return that account alone
+    // (never borrow avatar/name from unselected sibling accounts!).
+    let mut account_items = Vec::new();
+    find_all(v, "accountItem", &mut account_items);
+    let selected_items: Vec<&Value> = account_items
+        .iter()
+        .copied()
+        .filter(|node| node.get("isSelected").and_then(Value::as_bool) == Some(true))
+        .collect();
+    if !selected_items.is_empty() {
+        for h in selected_items {
+            if let Some(found) = extract_account_fields(h) {
+                return Some(found);
+            }
+        }
+        return None;
+    }
+
+    for key in [
+        "activeAccountHeaderRenderer",
+        "googleAccountHeaderRenderer",
+        "accountItemRenderer",
+        "topbarMenuButtonRenderer",
+        "profileCardRenderer",
+    ] {
+        let mut nodes = Vec::new();
+        find_all(v, key, &mut nodes);
+        for h in nodes {
+            if h.get("isSelected").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            if let Some(found) = extract_account_fields(h) {
+                return Some(found);
+            }
+        }
+    }
+
+    // Only accept unmarked accountItem entries when no selection flag exists at all.
+    for h in account_items {
+        if h.get("isSelected").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        if let Some(found) = extract_account_fields(h) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 // ───────────────────────── Public TV Feeds ─────────────────────────
+
+async fn fetch_tv_pages(
+    http: &Client,
+    store: &Store,
+    initial_body: Value,
+    max_pages: usize,
+    min_videos: usize,
+) -> Result<(Vec<YtVideo>, Option<String>)> {
+    let first = tv_browse_authed(http, store, initial_body).await?;
+    let (first_videos, mut next_cont) = parse_tv_page(&first);
+    let mut seen = HashSet::new();
+    let mut used_tokens = HashSet::new();
+    let mut all = Vec::new();
+    for v in first_videos {
+        if seen.insert(v.id.clone()) {
+            all.push(v);
+        }
+    }
+    let pages = max_pages.clamp(1, 5);
+    for _ in 1..pages {
+        if min_videos > 0 && all.len() >= min_videos {
+            break;
+        }
+        let Some(tok) = next_cont.take() else {
+            break;
+        };
+        if !used_tokens.insert(tok.clone()) {
+            break;
+        }
+        let Ok(page) = tv_browse_authed(http, store, json!({ "continuation": tok })).await else {
+            next_cont = Some(tok);
+            break;
+        };
+        let (vids, cont) = parse_tv_page(&page);
+        let mut added = 0;
+        for v in vids {
+            if seen.insert(v.id.clone()) {
+                all.push(v);
+                added += 1;
+            }
+        }
+        next_cont = cont;
+        if added == 0 {
+            break;
+        }
+    }
+    Ok((all, next_cont))
+}
 
 pub async fn tv_home(
     http: &Client,
     store: &Store,
     continuation: Option<&str>,
 ) -> Result<YtFeedResult> {
-    let body = match continuation.filter(|c| !c.is_empty()) {
-        Some(tok) => json!({ "continuation": tok }),
-        None => json!({ "browseId": "FEwhat_to_watch" }),
+    let (body, max_pages, min_videos) = match continuation.filter(|c| !c.is_empty()) {
+        Some(tok) => (json!({ "continuation": tok }), 2, 18),
+        None => (json!({ "browseId": "FEwhat_to_watch" }), 4, 30),
     };
-    let resp = tv_browse_authed(http, store, body).await?;
-    let (mut videos, next_cont) = parse_tv_page(&resp);
+    let (mut videos, next_cont) = fetch_tv_pages(http, store, body, max_pages, min_videos).await?;
     if continuation.is_none() {
         videos = yt_services::spread_by_channel(videos, |v| {
             if !v.channel_id.is_empty() {
@@ -727,37 +1485,9 @@ pub async fn tv_subscriptions(
         Some(tok) => json!({ "continuation": tok }),
         None => json!({ "browseId": "FEsubscriptions" }),
     };
-    let first = tv_browse_authed(http, store, initial_body).await?;
-    let (first_videos, mut next_cont) = parse_tv_page(&first);
-    let mut seen = HashSet::new();
-    let mut all = Vec::new();
-    for v in first_videos {
-        if seen.insert(v.id.clone()) {
-            all.push(v);
-        }
-    }
-    let pages = max_pages.clamp(1, 5);
-    for _ in 1..pages {
-        let Some(tok) = next_cont.take() else {
-            break;
-        };
-        let Ok(page) = tv_browse_authed(http, store, json!({ "continuation": tok })).await else {
-            next_cont = Some(tok);
-            break;
-        };
-        let (vids, cont) = parse_tv_page(&page);
-        let mut added = 0;
-        for v in vids {
-            if seen.insert(v.id.clone()) {
-                all.push(v);
-                added += 1;
-            }
-        }
-        next_cont = cont;
-        if added == 0 {
-            break;
-        }
-    }
+    let min_videos = if max_pages > 1 { 36 } else { 18 };
+    let (all, next_cont) =
+        fetch_tv_pages(http, store, initial_body, max_pages, min_videos).await?;
     Ok(YtFeedResult {
         videos: all,
         channels: Vec::new(),
@@ -772,34 +1502,157 @@ pub async fn tv_music(
     store: &Store,
     continuation: Option<&str>,
 ) -> Result<YtFeedResult> {
-    let body = match continuation.filter(|c| !c.is_empty()) {
-        Some(tok) => json!({ "continuation": tok }),
-        None => json!({ "browseId": "FEtopics_music" }),
+    tv_topic_feed(http, store, "FEtopics_music", continuation).await
+}
+
+pub async fn tv_topic_feed(
+    http: &Client,
+    store: &Store,
+    browse_id: &str,
+    continuation: Option<&str>,
+) -> Result<YtFeedResult> {
+    let (body, max_pages, min_videos) = match continuation.filter(|c| !c.is_empty()) {
+        Some(tok) => (json!({ "continuation": tok }), 2, 16),
+        None => (json!({ "browseId": browse_id }), 3, 24),
     };
-    let resp = tv_browse_authed(http, store, body).await?;
-    let (videos, next_cont) = parse_tv_page(&resp);
+    let (videos, next_cont) = fetch_tv_pages(http, store, body, max_pages, min_videos).await?;
     Ok(YtFeedResult {
         videos,
         channels: Vec::new(),
         source: CacheSource::Live,
         continuation: next_cont,
-        feed_origin: Some("tv_music".to_owned()),
+        feed_origin: Some("tv_topic".to_owned()),
     })
 }
 
-pub async fn sync_subscriptions(http: &Client, store: &Store) -> Result<Vec<Subscription>> {
-    let resp = tv_browse_authed(http, store, json!({ "browseId": "FEsubscriptions" })).await?;
-    let extracted = parse_tv_subscribed_channels(&resp);
+fn tag_history_cursor(source: &str, tok: Option<String>) -> Option<String> {
+    tok.map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("{source}:{t}"))
+}
+
+fn parse_history_cursor(raw: &str) -> Result<(&str, &str)> {
+    if let Some(t) = raw.strip_prefix("web:") {
+        let trimmed = t.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput);
+        }
+        Ok(("web", trimmed))
+    } else if let Some(t) = raw.strip_prefix("tv:") {
+        let trimmed = t.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput);
+        }
+        Ok(("tv", trimmed))
+    } else {
+        // Reject untagged legacy cursors so an old WEB token is never sent to TVHTML5.
+        Err(AppError::InvalidInput)
+    }
+}
+
+pub async fn tv_history(
+    http: &Client,
+    store: &Store,
+    continuation: Option<&str>,
+) -> Result<YtFeedResult> {
+    let Some(raw_tok) = continuation.filter(|c| !c.is_empty()) else {
+        let mut tv_err: Option<AppError> = None;
+        let (mut videos, tv_cont) =
+            match fetch_tv_pages(http, store, json!({ "browseId": "FEhistory" }), 2, 24).await {
+                Ok(res) => res,
+                Err(err) => {
+                    eprintln!("[yt_tv] tv_history TVHTML5 error={err:?}");
+                    tv_err = Some(err);
+                    (Vec::new(), None)
+                }
+            };
+        let mut next_cont = tag_history_cursor("tv", tv_cont);
+        let tv_count = videos.len();
+        let mut web_count = 0;
+        if videos.is_empty() {
+            match web_browse_authed(http, store, json!({ "browseId": "FEhistory" })).await {
+                Ok(resp) => {
+                    let (web_videos, web_cont) = parse_tv_page(&resp);
+                    web_count = web_videos.len();
+                    videos = web_videos;
+                    next_cont = tag_history_cursor("web", web_cont);
+                }
+                Err(web_err) => {
+                    eprintln!("[yt_tv] tv_history WEB fallback error={web_err:?}");
+                    if let Some(err) = tv_err {
+                        return Err(err);
+                    }
+                    // TVHTML5 succeeded with an empty list; never fail into stale cache resurrection.
+                    next_cont = None;
+                }
+            }
+        }
+        eprintln!("[yt_tv] tv_history tv_count={tv_count} web_count={web_count}");
+        return Ok(YtFeedResult {
+            videos,
+            channels: Vec::new(),
+            source: CacheSource::Live,
+            continuation: next_cont,
+            feed_origin: Some("tv_history".to_owned()),
+        });
+    };
+
+    let (source, tok) = parse_history_cursor(raw_tok)?;
+    let resp = if source == "web" {
+        web_browse_authed(http, store, json!({ "continuation": tok })).await?
+    } else {
+        tv_browse_authed(http, store, json!({ "continuation": tok })).await?
+    };
+    let (videos, next_cont) = parse_tv_page(&resp);
+    Ok(YtFeedResult {
+        videos,
+        channels: Vec::new(),
+        source: CacheSource::Live,
+        continuation: tag_history_cursor(source, next_cont),
+        feed_origin: Some("tv_history".to_owned()),
+    })
+}
+
+async fn commit_synced_subscriptions(
+    store: &Store,
+    start_epoch: u64,
+    extracted: &[Subscription],
+) -> Result<Vec<Subscription>> {
+    let _commit_guard = login_commit_lock().lock().await;
+    if current_session_epoch() != start_epoch {
+        return Err(AppError::AuthRequired);
+    }
     if extracted.is_empty() {
         return store.list_subscriptions();
     }
-    let result = store.import_subscriptions(&extracted)?;
+    let result = store.import_subscriptions(extracted)?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     let _ = store.set_setting(SYNCED_SETTING_KEY, &now.into());
     Ok(result)
+}
+
+pub async fn sync_subscriptions(http: &Client, store: &Store) -> Result<Vec<Subscription>> {
+    let start_epoch = current_session_epoch();
+    let resp = tv_browse_authed(http, store, json!({ "browseId": "FEsubscriptions" })).await?;
+    if current_session_epoch() != start_epoch {
+        return Err(AppError::AuthRequired);
+    }
+    let needs_profile = status(store)
+        .account
+        .as_ref()
+        .is_none_or(|a| a.avatar.is_empty() || a.name.is_empty());
+    if needs_profile {
+        if let Some((tok, tok_epoch)) = current_access_token_with_epoch(http, store).await {
+            if let Some(acct) = fetch_account_info(http, &tok, tok_epoch).await {
+                update_stored_account_checked(store, &acct, start_epoch).await;
+            }
+        }
+    }
+    let extracted = parse_tv_subscribed_channels(&resp);
+    commit_synced_subscriptions(store, start_epoch, &extracted).await
 }
 
 // ───────────────────────── JSON / Protobuf Parsers ─────────────────────────
@@ -900,6 +1753,7 @@ fn walk_tv(
                 .get("videoRenderer")
                 .or_else(|| map.get("gridVideoRenderer"))
                 .or_else(|| map.get("compactVideoRenderer"))
+                .or_else(|| map.get("playlistVideoRenderer"))
             {
                 if let Some(video) = parse_video_renderer(r) {
                     if seen.insert(video.id.clone()) {
@@ -1559,5 +2413,335 @@ mod tests {
         assert_eq!(vids[0].channel_id, "UCLFOZcEUPlwdc02FHkOpqkA");
         assert_eq!(vids[0].channel_avatar, "https://yt3.ggpht.com/min=s88");
         assert_eq!(vids[0].channel_name, "MIN OFFICIAL");
+    }
+
+    #[test]
+    fn parses_account_info_from_fallback_renderers() {
+        let payload = json!({
+            "actions": [{
+                "googleAccountHeaderRenderer": {
+                    "name": { "simpleText": "Duc Nguyen" },
+                    "email": { "simpleText": "duc@example.com" },
+                    "photo": { "thumbnails": [{ "url": "//lh3.googleusercontent.com/a/test", "width": 96 }] }
+                }
+            }]
+        });
+        let acct = parse_account_info(&payload).unwrap();
+        assert_eq!(acct.name, "Duc Nguyen");
+        assert_eq!(acct.handle, "duc@example.com");
+        assert_eq!(acct.avatar, "https://lh3.googleusercontent.com/a/test");
+    }
+
+    #[test]
+    fn parses_topbar_avatar_and_playlist_video_renderer() {
+        let acct_payload = json!({
+            "topbar": {
+                "desktopTopbarRenderer": {
+                    "topbarButtons": [{
+                        "topbarMenuButtonRenderer": {
+                            "avatar": { "thumbnails": [{ "url": "https://yt3.ggpht.com/avatar=s88", "width": 88 }] }
+                        }
+                    }]
+                }
+            }
+        });
+        let acct = parse_account_info(&acct_payload).unwrap();
+        assert_eq!(acct.avatar, "https://yt3.ggpht.com/avatar=s88");
+
+        let hist_payload = json!({
+            "contents": [{
+                "playlistVideoRenderer": {
+                    "videoId": "dQw4w9WgXcQ",
+                    "title": { "runs": [{ "text": "History Item" }] },
+                    "shortBylineText": { "runs": [{ "text": "Channel A" }] },
+                    "lengthText": { "simpleText": "4:00" }
+                }
+            }]
+        });
+        let (vids, _) = parse_tv_page(&hist_payload);
+        assert_eq!(vids.len(), 1);
+        assert_eq!(vids[0].id, "dQw4w9WgXcQ");
+        assert_eq!(vids[0].title, "History Item");
+        assert_eq!(vids[0].duration, 240);
+    }
+
+    #[test]
+    fn parses_selected_account_item_from_accounts_list() {
+        let payload = json!({
+            "contents": [{
+                "accountItem": {
+                    "accountName": { "runs": [{ "text": "Primary" }] },
+                    "accountPhoto": { "thumbnails": [{ "url": "https://yt3.ggpht.com/primary=s88", "width": 88 }] },
+                    "isSelected": false
+                }
+            }, {
+                "accountItem": {
+                    "accountName": { "runs": [{ "text": "Brand Active" }] },
+                    "accountByline": { "simpleText": "@brandactive" },
+                    "accountPhoto": { "thumbnails": [{ "url": "https://yt3.ggpht.com/brand=s88", "width": 88 }] },
+                    "isSelected": true
+                }
+            }]
+        });
+        let acct = parse_account_info(&payload).unwrap();
+        assert_eq!(acct.name, "Brand Active");
+        assert_eq!(acct.handle, "@brandactive");
+        assert_eq!(acct.avatar, "https://yt3.ggpht.com/brand=s88");
+    }
+
+    #[test]
+    fn selected_account_missing_avatar_never_borrows_from_unselected_account() {
+        let payload = json!({
+            "contents": [{
+                "accountItem": {
+                    "accountName": { "runs": [{ "text": "Wrong Unselected" }] },
+                    "accountPhoto": { "thumbnails": [{ "url": "https://yt3.ggpht.com/wrong=s88", "width": 88 }] },
+                    "isSelected": false
+                }
+            }, {
+                "accountItem": {
+                    "accountName": { "runs": [{ "text": "Selected No Photo" }] },
+                    "isSelected": true
+                }
+            }]
+        });
+        let acct = parse_account_info(&payload).unwrap();
+        assert_eq!(acct.name, "Selected No Photo");
+        assert!(acct.avatar.is_empty());
+    }
+
+    #[test]
+    fn history_cursor_round_trips_source_tag() {
+        assert_eq!(
+            tag_history_cursor("web", Some("abc123".to_owned())),
+            Some("web:abc123".to_owned())
+        );
+        assert_eq!(parse_history_cursor("web:abc123").ok(), Some(("web", "abc123")));
+        assert_eq!(parse_history_cursor("tv:xyz789").ok(), Some(("tv", "xyz789")));
+        assert!(parse_history_cursor("legacy_tok").is_err());
+        assert!(parse_history_cursor("web:").is_err());
+    }
+
+    #[test]
+    fn login_epoch_cancel_invalidates_previous_epoch() {
+        let g = current_login_global_epoch();
+        let a = begin_login_attempt();
+        let b = begin_login_attempt();
+        assert!(login_attempt_active(Some(a), g));
+        assert!(login_attempt_active(Some(b), g));
+        // Cancelling older attempt A must never cancel newer attempt B!
+        cancel_login(Some(a));
+        assert!(!login_attempt_active(Some(a), g));
+        assert!(login_attempt_active(Some(b), g));
+        // Global disconnect cancel invalidates everything prior.
+        let next_g = cancel_login(None);
+        assert!(next_g > g);
+        assert!(!login_attempt_active(Some(b), g));
+        assert!(login_attempt_active(Some(begin_login_attempt()), next_g));
+    }
+
+    #[tokio::test]
+    async fn unified_commit_lock_blocks_stale_account_a_after_b_commits() {
+        let dir = std::env::temp_dir().join(format!("dmusic-tv-lock-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = std::sync::Arc::new(Store::open(&dir.join("dmusic.sqlite3")).unwrap());
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let b_done = std::sync::Arc::new(tokio::sync::Notify::new());
+
+        // Commit fake Account A first.
+        let epoch_a = {
+            let _g = login_commit_lock().lock().await;
+            save_session(
+                &store,
+                &StoredTvSession {
+                    refresh_token: "rt_fake_A".to_owned(),
+                    account: Some(TvAccount {
+                        name: "Fake A".to_owned(),
+                        handle: "@fakea".to_owned(),
+                        avatar: String::new(),
+                    }),
+                },
+            )
+            .unwrap();
+            let ep = current_session_epoch();
+            cache_token_locked("tok_A", Some(3600), ep).await;
+            ep
+        };
+
+        let store_a = store.clone();
+        let barrier_a = barrier.clone();
+        let b_done_a = b_done.clone();
+        let task_a = tokio::spawn(async move {
+            // A snapshots epoch before waiting outside lock (simulating slow OAuth HTTP).
+            barrier_a.wait().await;
+            b_done_a.notified().await;
+            // All late mutations from A MUST be rejected under unified lock!
+            let stale_invalid = {
+                let _g = login_commit_lock().lock().await;
+                apply_refresh_outcome_locked(&store_a, epoch_a, false, true, None, None).await
+            };
+            let stale_publish = {
+                let _g = login_commit_lock().lock().await;
+                apply_refresh_outcome_locked(&store_a, epoch_a, true, false, Some("tok_A_stale"), Some(3600)).await
+            };
+            clear_token_cache_if_epoch(epoch_a).await;
+            update_stored_account_checked(
+                &store_a,
+                &TvAccount {
+                    name: "Stale A Metadata".to_owned(),
+                    handle: "@staleA".to_owned(),
+                    avatar: String::new(),
+                },
+                epoch_a,
+            )
+            .await;
+            (stale_invalid, stale_publish)
+        });
+
+        // Wait until A has snapshotted epoch_a, then commit fake Account B.
+        barrier.wait().await;
+        let epoch_b = {
+            let _g = login_commit_lock().lock().await;
+            save_session(
+                &store,
+                &StoredTvSession {
+                    refresh_token: "rt_fake_B".to_owned(),
+                    account: Some(TvAccount {
+                        name: "Fake B".to_owned(),
+                        handle: "@fakeb".to_owned(),
+                        avatar: String::new(),
+                    }),
+                },
+            )
+            .unwrap();
+            let ep = current_session_epoch();
+            cache_token_locked("tok_B", Some(3600), ep).await;
+            ep
+        };
+        assert!(epoch_b > epoch_a);
+        b_done.notify_one();
+
+        let (stale_invalid, stale_publish) = task_a.await.unwrap();
+        assert!(stale_invalid.is_none());
+        assert!(stale_publish.is_none());
+
+        // Account B's session, token, and metadata MUST remain completely intact!
+        let st = status(&store);
+        assert!(st.connected);
+        assert_eq!(st.account.as_ref().map(|a| a.name.as_str()), Some("Fake B"));
+        assert_eq!(load_session(&store).unwrap().refresh_token, "rt_fake_B");
+        {
+            let guard = tv_token_cache().read().await;
+            let (tok, _, _, cached_ep) = guard.as_ref().unwrap();
+            assert_eq!(tok, "tok_B");
+            assert_eq!(*cached_ep, epoch_b);
+        }
+
+        // Same-epoch invalid_grant MUST clear the session & token cleanly.
+        {
+            let _g = login_commit_lock().lock().await;
+            let res = apply_refresh_outcome_locked(&store, epoch_b, false, true, None, None).await;
+            assert!(res.is_none());
+        }
+        assert!(!status(&store).connected);
+        assert!(tv_token_cache().read().await.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn yt_toggle_favorite_persists_like_and_unlike_without_schema_change() {
+        let dir = std::env::temp_dir().join(format!("dmusic-yt-fav-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("dmusic.sqlite3")).unwrap();
+        let track = crate::model::Track {
+            id: "yt:dQw4w9WgXcQ".to_owned(),
+            title: "Test YT Video".to_owned(),
+            artist: "Test Channel".to_owned(),
+            image: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".to_owned(),
+            duration: 212,
+            album: "YouTube".to_owned(),
+        };
+        store.upsert_tracks(std::slice::from_ref(&track)).unwrap();
+        let liked = store
+            .change(crate::store::LibraryAction::Favorite {
+                id: track.id.clone(),
+                enabled: true,
+            })
+            .unwrap();
+        assert!(liked.favorites.contains(&track.id));
+        let unliked = store
+            .change(crate::store::LibraryAction::Favorite {
+                id: track.id.clone(),
+                enabled: false,
+            })
+            .unwrap();
+        assert!(!unliked.favorites.contains(&track.id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn o01_retry_aborts_on_cross_account_epoch_change() {
+        assert!(ensure_same_session_epoch(7, 7).is_ok());
+        assert!(matches!(
+            ensure_same_session_epoch(7, 8),
+            Err(AppError::AuthRequired)
+        ));
+    }
+
+    #[tokio::test]
+    async fn o04_sync_subscriptions_commit_rejects_stale_epoch_under_lock() {
+        let dir = std::env::temp_dir().join(format!("dmusic-sync-epoch-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("dmusic.sqlite3")).unwrap();
+
+        let epoch_a = {
+            let _g = login_commit_lock().lock().await;
+            save_session(
+                &store,
+                &StoredTvSession {
+                    refresh_token: "rt_a".to_owned(),
+                    account: None,
+                },
+            )
+            .unwrap();
+            current_session_epoch()
+        };
+        let epoch_b = {
+            let _g = login_commit_lock().lock().await;
+            save_session(
+                &store,
+                &StoredTvSession {
+                    refresh_token: "rt_b".to_owned(),
+                    account: None,
+                },
+            )
+            .unwrap();
+            current_session_epoch()
+        };
+        assert!(epoch_b > epoch_a);
+
+        let sub_a = Subscription {
+            channel_id: "UCaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            name: "Channel A".to_owned(),
+            avatar: String::new(),
+            handle: String::new(),
+            subscribed_at: 1,
+        };
+        let res = commit_synced_subscriptions(&store, epoch_a, &[sub_a]).await;
+        assert!(matches!(res, Err(AppError::AuthRequired)));
+        assert!(store.list_subscriptions().unwrap().is_empty());
+
+        let sub_b = Subscription {
+            channel_id: "UCbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+            name: "Channel B".to_owned(),
+            avatar: String::new(),
+            handle: String::new(),
+            subscribed_at: 2,
+        };
+        let ok = commit_synced_subscriptions(&store, epoch_b, &[sub_b]).await.unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].channel_id, "UCbbbbbbbbbbbbbbbbbbbbbb");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

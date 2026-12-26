@@ -18,6 +18,7 @@
         "height": 900,
         "minWidth": 320,
         "minHeight": 540,
+        "decorations": false,
         "additionalBrowserArgs": "--disable-background-timer-throttling"
       }
     ],
@@ -26,7 +27,7 @@
         "enable": true,
         "scope": []
       },
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://images.unsplash.com https://*.googleusercontent.com https://*.ytimg.com https://*.ggpht.com https://*.audius.co https://*.audiusindex.org https://*.open-audio-validator.com https://*.monophonic.digital https://*.theblueprint.xyz https://*.figment.io https://*.sndcdn.com https://dearrow-thumb.ajay.app; media-src 'self' blob: asset: http://asset.localhost https://asset.localhost http://127.0.0.1:* https://*.audius.co https://*.open-audio-validator.com https://*.r2.cloudflarestorage.com; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost http://127.0.0.1:* https://images.unsplash.com https://*.googleusercontent.com https://*.ytimg.com https://*.ggpht.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://images.unsplash.com https://*.googleusercontent.com https://*.ytimg.com https://*.ggpht.com https://fonts.gstatic.com https://www.youtube.com https://*.audius.co https://*.audiusindex.org https://*.open-audio-validator.com https://*.monophonic.digital https://*.theblueprint.xyz https://*.figment.io https://*.sndcdn.com https://dearrow-thumb.ajay.app; media-src 'self' blob: asset: http://asset.localhost https://asset.localhost http://127.0.0.1:* https://*.audius.co https://*.open-audio-validator.com https://*.r2.cloudflarestorage.com; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost http://127.0.0.1:* https://images.unsplash.com https://*.googleusercontent.com https://*.ytimg.com https://*.ggpht.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     }
   },
   "bundle": {

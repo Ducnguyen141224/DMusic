@@ -1,4 +1,5 @@
-import { useMemo, useState, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { computeVirtualRange } from "../virtualList";
 import {
   ChevronDown,
   Disc3,
@@ -293,8 +294,80 @@ export function FullPlayerModal(props: FullPlayerModalProps) {
     );
   };
 
+  const queueScrollRef = useRef<HTMLDivElement>(null);
+  const [queueViewport, setQueueViewport] = useState({ scrollTop: 0, height: 560 });
+  useEffect(() => {
+    const el = queueScrollRef.current;
+    if (!el) return;
+    let rafId = 0;
+    const sync = () => {
+      rafId = 0;
+      const nextTop = el.scrollTop;
+      const nextH = Math.max(240, el.clientHeight || 560);
+      setQueueViewport((prev) =>
+        Math.abs(prev.scrollTop - nextTop) < 20 && Math.abs(prev.height - nextH) < 8
+          ? prev
+          : { scrollTop: nextTop, height: nextH },
+      );
+    };
+    const schedule = () => {
+      if (!rafId) rafId = window.requestAnimationFrame(sync);
+    };
+    sync();
+    el.addEventListener("scroll", schedule, { passive: true });
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(schedule) : null;
+    ro?.observe(el);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      el.removeEventListener("scroll", schedule);
+      ro?.disconnect();
+    };
+  }, [activeTab, desktopSideTab, queue.length]);
+
+  const queueRange = computeVirtualRange(queue.length, queueViewport.scrollTop, queueViewport.height, 62, 8);
+  const visibleQueueRows: ReactNode[] = [];
+  for (let i = queueRange.start; i < queueRange.end; i++) {
+    const t = queue[i];
+    visibleQueueRows.push(
+      <div
+        key={`${t.id}-${i}`}
+        className={`fp-queue-row ${t.id === current.id ? "is-current" : ""}`}
+        data-queue-index={i}
+      >
+        <button
+          type="button"
+          className="fp-queue-pick"
+          onClick={() => onChooseTrack(t)}
+        >
+          <Artwork src={t.image} loading="lazy" />
+          <span>
+            <span className="queue-title-row">
+              <strong>{t.title}</strong>
+            </span>
+            <small>{t.artist}</small>
+          </span>
+        </button>
+        {t.id !== current.id && (
+          <button
+            type="button"
+            className="fp-queue-remove"
+            aria-label={`Xóa ${t.title} khỏi hàng đợi`}
+            onClick={() => onRemoveQueuedTrack(t.id, i)}
+          >
+            <X size={15} />
+          </button>
+        )}
+      </div>,
+    );
+  }
+
   const renderQueueBody = () => (
-    <div className="fp-queue-list">
+    <div
+      ref={queueScrollRef}
+      className="fp-queue-list"
+      data-total-rows={queue.length}
+      data-virtualized={queue.length > 0 ? "true" : "false"}
+    >
       <div className="queue-mode-bar" role="group" aria-label="Chế độ hàng đợi">
         <button
           type="button"
@@ -306,36 +379,9 @@ export function FullPlayerModal(props: FullPlayerModalProps) {
           <span>Auto Radio</span>
         </button>
       </div>
-      {queue.map((t, i) => (
-        <div
-          key={`${t.id}-${i}`}
-          className={`fp-queue-row ${t.id === current.id ? "is-current" : ""}`}
-        >
-          <button
-            type="button"
-            className="fp-queue-pick"
-            onClick={() => onChooseTrack(t)}
-          >
-            <Artwork src={t.image} loading="lazy" />
-            <span>
-              <span className="queue-title-row">
-                <strong>{t.title}</strong>
-              </span>
-              <small>{t.artist}</small>
-            </span>
-          </button>
-          {t.id !== current.id && (
-            <button
-              type="button"
-              className="fp-queue-remove"
-              aria-label={`Xóa ${t.title} khỏi hàng đợi`}
-              onClick={() => onRemoveQueuedTrack(t.id, i)}
-            >
-              <X size={15} />
-            </button>
-          )}
-        </div>
-      ))}
+      {queueRange.topPad > 0 && <div aria-hidden="true" style={{ height: queueRange.topPad, flexShrink: 0 }} />}
+      {visibleQueueRows}
+      {queueRange.bottomPad > 0 && <div aria-hidden="true" style={{ height: queueRange.bottomPad, flexShrink: 0 }} />}
       {!queue.length && (
         <p className="muted p-4 text-center">Chưa có bài hát trong hàng đợi.</p>
       )}

@@ -1,4 +1,6 @@
 import { MAX_BACKUP_BYTES, backupSizeNotice } from "./backupLimits";
+import { computeVirtualRange } from "./virtualList";
+import { VirtualizedTrackTable } from "./components/VirtualizedTrackTable";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -24,6 +26,7 @@ import {
   Clock3,
   Cloud,
   Compass,
+  Copy,
   Disc3,
   Download,
   Ellipsis,
@@ -36,6 +39,7 @@ import {
   Library,
   ListMusic,
   Maximize2,
+  Minus,
   Moon,
   Music2,
   Palette,
@@ -56,6 +60,7 @@ import {
   SkipForward,
   SlidersHorizontal,
   Sparkles,
+  Square,
   Tv,
   Volume2,
   VolumeX,
@@ -88,7 +93,7 @@ import { AudioSpectrum } from "./components/AudioSpectrum";
 import { Artwork } from "./components/Artwork";
 import { playbackTimeStore, youtubeTimeStore, usePlaybackTime } from "./playbackTime";
 import type { YouTubePlaybackControls, YouTubePlaybackState } from "./youtubePlayback";
-import { enqueueNativePlaybackWrite } from "./androidPlaybackLifecycle";
+import { androidSleepFence, enqueueNativePlaybackWrite } from "./androidPlaybackLifecycle";
 import {
   configureLimiterNode,
   getMusicRoutingMode,
@@ -425,6 +430,12 @@ export default function App() {
   const [reduced, setReduced] = useState(() =>
     saved("dmusic-reduced-effects", false),
   );
+  const [systemReducedMotion, setSystemReducedMotion] = useState(
+    () =>
+      typeof matchMedia === "function" &&
+      matchMedia("(prefers-reduced-motion: reduce)").matches,
+  );
+  const effectiveReducedMotion = reduced || systemReducedMotion;
   const [auraTheme, setAuraTheme] = useState<AuraThemeId>(() => {
     const stored = saved<AuraThemeId>("dmusic-aura-theme", "crimson");
     return stored === "custom" || stored in AURA_THEMES ? stored : "crimson";
@@ -490,6 +501,7 @@ export default function App() {
     if (historyRevision.current === homeRecResetKey) setHomeRec(rec);
   }, [homeRecResetKey]);
   const [appVersion, setAppVersion] = useState("0.6.3");
+  const [windowMaximized, setWindowMaximized] = useState(false);
   const [ytMiniActive, setYtMiniActive] = useState(false);
   const [ytWatchOpen, setYtWatchOpen] = useState(false);
   const showRightPanel = rightOpen && (page !== "youtube" || Boolean(query.trim()));
@@ -594,9 +606,13 @@ export default function App() {
   });
   const liveQueue = useRef<QueueEntry[]>(queue);
   liveQueue.current = queue;
+  const favoritesRef = useRef<string[]>(favorites);
+  favoritesRef.current = favorites;
+  const pendingNativeRadioSyncRef = useRef<number | null>(null);
   const nativeError = useRef("");
   const recordedTrack = useRef<string | null>(null);
   const recorded30sTrack = useRef<string | null>(null);
+  const failedPreloadRef = useRef(new Map<string, number>());
   const radioFetchingFor = useRef<string | null>(null);
   const radioModeRef = useRef(false);
   const autoRadioGenRef = useRef(0);
@@ -771,6 +787,24 @@ export default function App() {
     ],
     [localTracks, libraryTracks],
   );
+  const favoritesSet = useMemo(() => new Set(favorites), [favorites]);
+  const trackById = useMemo(() => {
+    const map = new Map<string, Track>();
+    for (const t of allTracks) map.set(t.id, t);
+    return map;
+  }, [allTracks]);
+  const favoriteTracks = useMemo(
+    () => allTracks.filter((t) => favoritesSet.has(t.id)),
+    [allTracks, favoritesSet],
+  );
+  const normalizedTrackIndex = useMemo(
+    () =>
+      allTracks.map((track) => ({
+        track,
+        searchText: normalize(`${track.title} ${track.artist}`),
+      })),
+    [allTracks],
+  );
   const deviceTracks = allTracks.filter(
     (track) => track.id.startsWith("local:") || track.id.startsWith("local-"),
   );
@@ -781,7 +815,7 @@ export default function App() {
     }
     return queue.findIndex((t) => t.id === current.id);
   }, [queueState.currentIndex, queue, current.id]);
-  const liked = favorites.includes(current.id);
+  const liked = favoritesSet.has(current.id);
   const effectiveDuration = duration || current.duration || 1;
 
   function showNotice(msg: string) {
@@ -808,6 +842,63 @@ export default function App() {
     );
     return task;
   }
+
+  useEffect(() => {
+    if (!native || android) return;
+    let active = true;
+    let rafId = 0;
+    let timerId: number | undefined;
+    let inFlight = false;
+    let pending = false;
+    const win = getCurrentWindow();
+    const syncMax = () => {
+      if (!active) return;
+      if (inFlight) {
+        pending = true;
+        return;
+      }
+      inFlight = true;
+      void win
+        .isMaximized()
+        .then((m) => {
+          if (active) setWindowMaximized((prev) => (prev === m ? prev : m));
+        })
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+          if (pending && active) {
+            pending = false;
+            syncMax();
+          }
+        });
+    };
+    const scheduleSyncMax = () => {
+      if (timerId !== undefined) window.clearTimeout(timerId);
+      if (rafId) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        timerId = window.setTimeout(() => {
+          timerId = undefined;
+          syncMax();
+        }, 120);
+      });
+    };
+    syncMax();
+    let unlisten: (() => void) | undefined;
+    void win
+      .onResized(scheduleSyncMax)
+      .then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (rafId) window.cancelAnimationFrame(rafId);
+      if (timerId !== undefined) window.clearTimeout(timerId);
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (!native) return;
@@ -1270,8 +1361,22 @@ export default function App() {
       localStorage.setItem("dmusic-playlists", JSON.stringify(playlists));
   }, [playlists]);
   useEffect(() => {
-    document.documentElement.dataset.effects = reduced ? "reduced" : "full";
+    const syncEffects = () => {
+      const systemReduced =
+        typeof matchMedia === "function" &&
+        matchMedia("(prefers-reduced-motion: reduce)").matches;
+      setSystemReducedMotion(systemReduced);
+      document.documentElement.dataset.effects =
+        reduced || systemReduced ? "reduced" : "full";
+    };
+    syncEffects();
     localStorage.setItem("dmusic-reduced-effects", JSON.stringify(reduced));
+    const media =
+      typeof matchMedia === "function"
+        ? matchMedia("(prefers-reduced-motion: reduce)")
+        : null;
+    media?.addEventListener("change", syncEffects);
+    return () => media?.removeEventListener("change", syncEffects);
   }, [reduced]);
   useEffect(() => {
     document.documentElement.dataset.aura = auraTheme;
@@ -1609,6 +1714,10 @@ export default function App() {
     const listenedSec = Math.round(heard.current.total);
     if (listenedSec < 1 && !completed) return;
     const earlySkip = !completed && listenedSec >= 1 && listenedSec < 10;
+    const shouldCountPlay = recordedTrack.current !== current.id;
+    if (shouldCountPlay && (listenedSec >= 5 || completed)) {
+      recordedTrack.current = current.id;
+    }
     void backend
       .recordPlayEvent({
         track: current,
@@ -1618,6 +1727,7 @@ export default function App() {
         completed,
         earlySkip,
         hourBucket: new Date().getHours(),
+        countPlay: shouldCountPlay,
       })
       .catch(() => {});
   }
@@ -1648,23 +1758,34 @@ export default function App() {
         if (!replaceAfterSeed && !cur.playQueue.some((t) => t.id === seed.id)) return;
         const nextQ = replaceAfterSeed
           ? appendRadioTracks(
-              initQueue([seed], seed.id, {
-                shuffle: cur.shuffle,
-                repeatMode: cur.repeatMode,
-                autoRadio: cur.autoRadio,
-                discoveryMode: false,
-              }),
+              initQueue(
+                [
+                  seed,
+                  ...cur.playQueue.filter((t, idx) => idx > 0 && t.id !== seed.id),
+                ],
+                seed.id,
+                {
+                  shuffle: cur.shuffle,
+                  repeatMode: cur.repeatMode,
+                  autoRadio: cur.autoRadio,
+                  discoveryMode: false,
+                },
+              ),
               additions,
             )
           : appendRadioTracks(cur, additions);
         if (nextQ === cur) return;
         commitQueueState(nextQ, false);
-        if (android && nativeReady.current && requestGeneration === pendingPlayback.current && nativeReady.current === seed.id) {
-          void enqueueNativePlaybackWrite(async () => {
-            if (requestGeneration !== pendingPlayback.current || nativeReady.current !== seed.id ||
-                playbackSourceRef.current !== "music") return;
-            await backend.startPlayer(nextQ.playQueue, seed.id, true);
-          }).catch(() => {});
+        if (android && requestGeneration === pendingPlayback.current) {
+          if (nativeReady.current === seed.id) {
+            void enqueueNativePlaybackWrite(async () => {
+              if (requestGeneration !== pendingPlayback.current || nativeReady.current !== seed.id ||
+                  playbackSourceRef.current !== "music") return;
+              await backend.startPlayer(nextQ.playQueue, seed.id, true);
+            }).catch(() => {});
+          } else if (!nativeReady.current) {
+            pendingNativeRadioSyncRef.current = requestGeneration;
+          }
         }
       })
       .catch(() => {})
@@ -1876,9 +1997,8 @@ export default function App() {
   }
 
   function playFavoritesList() {
-    const favList = allTracks.filter((t) => favorites.includes(t.id));
-    if (favList.length) {
-      choose(favList[0], favList);
+    if (favoriteTracks.length) {
+      choose(favoriteTracks[0], favoriteTracks);
       navigate("favorites");
     } else {
       navigate("favorites");
@@ -1890,7 +2010,7 @@ export default function App() {
     const pl = playlists.find((p) => p.id === playlistId);
     if (!pl) return;
     const list = pl.ids
-      .map((id) => allTracks.find((t) => t.id === id))
+      .map((id) => trackById.get(id))
       .filter((t): t is Track => Boolean(t));
     if (list.length) {
       choose(list[0], list);
@@ -1909,6 +2029,14 @@ export default function App() {
       preloadedNextRef.current?.trackId === nextTrack.id ||
       preloadingForIdRef.current === nextTrack.id
     ) {
+      return;
+    }
+    const now = Date.now();
+    for (const [k, ts] of failedPreloadRef.current) {
+      if (now - ts >= 60_000) failedPreloadRef.current.delete(k);
+    }
+    const lastFailAt = failedPreloadRef.current.get(nextTrack.id);
+    if (lastFailAt && now - lastFailAt < 60_000) {
       return;
     }
     const targetDeck = getStandbyDeck();
@@ -1959,6 +2087,11 @@ export default function App() {
         );
         if (!attached && preloadedNextRef.current?.trackId === nextTrack.id) {
           preloadedNextRef.current = null;
+          failedPreloadRef.current.set(nextTrack.id, Date.now());
+          if (failedPreloadRef.current.size > 64) {
+            const firstKey = failedPreloadRef.current.keys().next().value;
+            if (firstKey !== undefined) failedPreloadRef.current.delete(firstKey);
+          }
         }
       } else {
         detachHlsDeck(targetDeck);
@@ -1969,6 +2102,11 @@ export default function App() {
         if (standbyEl.readyState >= 2) markReady();
       }
     } catch {
+      failedPreloadRef.current.set(nextTrack.id, Date.now());
+      if (failedPreloadRef.current.size > 64) {
+        const firstKey = failedPreloadRef.current.keys().next().value;
+        if (firstKey !== undefined) failedPreloadRef.current.delete(firstKey);
+      }
       // Preload failure falls back safely to on-demand play at track end.
     } finally {
       if (preloadingForIdRef.current === nextTrack.id) {
@@ -2220,15 +2358,25 @@ export default function App() {
 
     if (android) {
       const playlist = shouldStartRadio ? [track] : nextQueueState.playQueue;
+      const sleepEpoch = androidSleepFence.capture();
+      pendingNativeRadioSyncRef.current = null;
       nativeReady.current = "";
       nativeStarting.current = true;
       void enqueueNativePlaybackWrite(async () => {
         if (request !== pendingPlayback.current) return;
         try {
-          await backend.startPlayer(playlist, track.id);
+          await backend.startPlayer(playlist, track.id, false, { sleepEpoch, volume });
           if (request !== pendingPlayback.current) return;
           nativeReady.current = track.id;
           setCurrent({ ...track, url: "native:player" });
+          if (pendingNativeRadioSyncRef.current === request) {
+            pendingNativeRadioSyncRef.current = null;
+            const latestQueue = queueStateRef.current.playQueue;
+            if (latestQueue.length > playlist.length) {
+              await backend.startPlayer(latestQueue, track.id, true);
+              if (request !== pendingPlayback.current) return;
+            }
+          }
           await backend.player("options", {
             shuffle: false,
             repeat: nextQueueState.repeatMode === "one",
@@ -2277,13 +2425,16 @@ export default function App() {
   }
 
   async function playResolved(track: Track, request: number, deck: "A" | "B" = activeDeckRef.current) {
+    const intent = ++desktopPlayIntent.current;
+    const isStale = () =>
+      request !== pendingPlayback.current || intent !== desktopPlayIntent.current;
     try {
       ensureWebAudio(deck);
       const resume = audioCtxRef.current?.resume();
       const src = await backend.playback(track.id);
       await resume;
       const player = getDeckEl(deck);
-      if (request !== pendingPlayback.current || !player) return;
+      if (isStale() || !player) return;
       setCurrent({ ...track, url: src });
       // Keep one owner of the media source. React must not rewrite src while play() waits.
       player.crossOrigin = "anonymous";
@@ -2294,9 +2445,9 @@ export default function App() {
         deck,
         isHls,
         undefined,
-        () => request !== pendingPlayback.current,
+        isStale,
       );
-      if (!attached || request !== pendingPlayback.current || !player) return;
+      if (!attached || isStale() || !player) return;
       player.volume = volume;
       await player.play();
 
@@ -2345,11 +2496,18 @@ export default function App() {
       return;
     }
     try {
-      const files = (await backend.pick()).map(decorate);
+      const picked = await backend.pick();
+      const files = (picked?.tracks ?? []).map(decorate);
       if (!files.length) return;
       applyLibrary(await backend.library());
       choose(files[0], files);
       navigate("local");
+      if (picked.skippedCap > 0 || picked.failedCount > 0) {
+        const parts = [`Đã thêm ${files.length} tệp âm thanh`];
+        if (picked.skippedCap > 0) parts.push(`bỏ qua ${picked.skippedCap} tệp vượt giới hạn 100`);
+        if (picked.failedCount > 0) parts.push(`${picked.failedCount} tệp không đọc được`);
+        showNotice(`${parts.join(" · ")}.`);
+      }
     } catch (error) {
       showNotice(backendMessage(error));
     }
@@ -2404,6 +2562,8 @@ export default function App() {
       return;
     if (heard.current.total >= 30 && recorded30sTrack.current !== current.id) {
       recorded30sTrack.current = current.id;
+      const shouldCountPlay = recordedTrack.current !== current.id;
+      if (shouldCountPlay) recordedTrack.current = current.id;
       void backend
         .recordPlayEvent({
           track: current,
@@ -2413,6 +2573,7 @@ export default function App() {
           completed: false,
           earlySkip: false,
           hourBucket: new Date().getHours(),
+          countPlay: shouldCountPlay,
         })
         .catch(() => {});
     }
@@ -2530,6 +2691,7 @@ export default function App() {
     // Manual Next ALWAYS advances past Repeat One instead of trapping user.
     const nextRes = advanceNext(cur, "manual");
     if (nextRes.action === "play") {
+      failedPreloadRef.current.delete(nextRes.track.id);
       // Both preloaded and on-demand manual skips have exactly one outgoing event.
       if (current.id !== nextRes.track.id) flushPlayEvent(false);
       commitQueueState(nextRes.state, false);
@@ -2761,9 +2923,14 @@ export default function App() {
   }
 
   const activePlaylist = playlists.find((p) => p.id === selectedPlaylist);
-  const matching = allTracks.filter((t) =>
-    normalize(`${t.title} ${t.artist}`).includes(normalize(query)),
-  );
+  const matching = useMemo(() => {
+    const trimmed = query.trim();
+    if (!trimmed) return allTracks;
+    const normQuery = normalize(trimmed);
+    return normalizedTrackIndex
+      .filter((entry) => entry.searchText.includes(normQuery))
+      .map((entry) => entry.track);
+  }, [allTracks, normalizedTrackIndex, query]);
 
   function updateQueue(next: QueueEntry[]) {
     const cur = queueStateRef.current;
@@ -2793,7 +2960,34 @@ export default function App() {
     togglePlay,
     skip,
     toggleFavorite: () => {
-      if (ytActive) return;
+      if (ytActive) {
+        const ytTrack: Track = {
+          id: ytPlayback.id,
+          title: ytPlayback.title,
+          artist: ytPlayback.artist,
+          album: "YouTube",
+          image: ytPlayback.image,
+          duration: ytPlayback.duration || 0,
+        };
+        if (native) {
+          const task = libraryWrites.current.then(async () => {
+            const enabled = !favoritesRef.current.includes(ytTrack.id);
+            const lib = await backend.ytToggleFavorite(ytTrack, enabled);
+            applyLibrary(lib);
+          });
+          libraryWrites.current = task.catch((e) => {
+            showNotice(backendMessage(e));
+          });
+        } else {
+          const enabled = !favoritesRef.current.includes(ytTrack.id);
+          setFavorites((prev) =>
+            enabled
+              ? prev.includes(ytTrack.id) ? prev : [...prev, ytTrack.id]
+              : prev.filter((x) => x !== ytTrack.id),
+          );
+        }
+        return;
+      }
       if (current.id && current.id !== "idle") toggleFavorite(current.id);
     },
     seekTo,
@@ -3065,7 +3259,7 @@ export default function App() {
           playing: ytActive ? ytPlayback.playing : playing,
           position: pos,
           duration: dur,
-          liked: ytActive ? false : liked,
+          liked: ytActive ? favoritesSet.has(ytPlayback.id) : liked,
           accent: trackAccent,
           quickPicks: widgetQuickPicks,
           queue: widgetQueuePayload,
@@ -3180,69 +3374,83 @@ export default function App() {
     if (!android) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
-    async function poll() {
-      try {
-        const state = await backend.player("state");
-        if (disposed) return;
-        const videoId = state.source === "youtube-video" ? state.id : "";
-        const videoLive = state.source === "youtube-video" ? Boolean(state.live) : false;
-        setNativeVideoId(previous => previous === videoId ? previous : videoId);
-        setNativeVideoLive(previous => previous === videoLive ? previous : videoLive);
-        const nextSleep = state.sleepRemaining > 0 ? state.sleepRemaining : null;
-        setSleepRemainingSec(prev => prev === nextSleep ? prev : nextSleep);
-        // Only the service's actual timer callback advances the epoch. Canceling,
-        // rescheduling, or seeing <1 second left must not cancel a playback intent.
-        const epoch = state.sleepEpoch ?? 0;
-        const previousSleep = nativeSleepState.current;
-        nativeSleepState.current = { epoch, armed: nextSleep !== null };
-        if (previousSleep?.armed && nextSleep === null) setSleepMinutesState(null);
-        if (previousSleep && previousSleep.epoch !== epoch) {
-          pendingPlayback.current++;
-          nativeStarting.current = false;
-          autoRadioGenRef.current++;
-          if (nextSleep === null) setSleepMinutesState(null);
+    const applyState = (state: Awaited<ReturnType<typeof backend.player>>) => {
+      if (disposed) return;
+      const videoId = state.source === "youtube-video" ? state.id : "";
+      const videoLive = state.source === "youtube-video" ? Boolean(state.live) : false;
+      setNativeVideoId(previous => previous === videoId ? previous : videoId);
+      setNativeVideoLive(previous => previous === videoLive ? previous : videoLive);
+      const nextSleep = state.sleepRemaining > 0 ? state.sleepRemaining : null;
+      setSleepRemainingSec(prev => prev === nextSleep ? prev : nextSleep);
+      // Only the service's actual timer callback advances the epoch. Canceling,
+      // rescheduling, or seeing <1 second left must not cancel a playback intent.
+      const epoch = state.sleepEpoch ?? 0;
+      const previousSleep = nativeSleepState.current;
+      nativeSleepState.current = { epoch, armed: nextSleep !== null };
+      if (previousSleep?.armed && nextSleep === null) setSleepMinutesState(null);
+      if (previousSleep && previousSleep.epoch !== epoch) {
+        pendingPlayback.current++;
+        nativeStarting.current = false;
+        autoRadioGenRef.current++;
+        if (nextSleep === null) setSleepMinutesState(null);
+      }
+      const controlledVideo = state.source === "youtube-video" && ytControls.current !== null;
+      if (state.id && !nativeStarting.current && !controlledVideo) {
+        nativeReady.current = state.id;
+        const idxInPlay = queueStateRef.current.playQueue.findIndex((t) => t.id === state.id);
+        if (idxInPlay >= 0 && idxInPlay !== queueStateRef.current.currentIndex) {
+          commitQueueState({ ...queueStateRef.current, currentIndex: idxInPlay }, false);
         }
-        const controlledVideo = state.source === "youtube-video" && ytControls.current !== null;
-        if (state.id && !nativeStarting.current && !controlledVideo) {
-          nativeReady.current = state.id;
-          const idxInPlay = queueStateRef.current.playQueue.findIndex((t) => t.id === state.id);
-          if (idxInPlay >= 0 && idxInPlay !== queueStateRef.current.currentIndex) {
-            commitQueueState({ ...queueStateRef.current, currentIndex: idxInPlay }, false);
-          }
-          setCurrent(prev => prev.id === state.id ? (prev.url === "native:player" ? prev : { ...prev, url: "native:player" }) : { ...(liveQueue.current.find(t => t.id === state.id) ?? { id: state.id, title: state.title, artist: state.artist, image: state.image || "", duration: state.duration, album: state.source === "youtube-video" ? "YouTube" : "" }), url: "native:player" });
-          setPlaying(prev => prev === state.playing ? prev : state.playing);
-          if (state.cycleEnded && lastAndroidCycleEndId.current !== state.id) {
-            lastAndroidCycleEndId.current = state.id;
-            if (queueStateRef.current.repeatMode === "off" && queueStateRef.current.autoRadio) {
-              const seed = liveQueue.current.find((t) => t.id === state.id) ?? current;
-              if (resolvedTrack(seed)) {
-                handleEndOfCycleRadio(seed);
-              }
+        setCurrent(prev => prev.id === state.id ? (prev.url === "native:player" ? prev : { ...prev, url: "native:player" }) : { ...(liveQueue.current.find(t => t.id === state.id) ?? { id: state.id, title: state.title, artist: state.artist, image: state.image || "", duration: state.duration, album: state.source === "youtube-video" ? "YouTube" : "" }), url: "native:player" });
+        setPlaying(prev => prev === state.playing ? prev : state.playing);
+        if (state.cycleEnded && lastAndroidCycleEndId.current !== state.id) {
+          lastAndroidCycleEndId.current = state.id;
+          if (queueStateRef.current.repeatMode === "off" && queueStateRef.current.autoRadio) {
+            const seed = liveQueue.current.find((t) => t.id === state.id) ?? current;
+            if (resolvedTrack(seed)) {
+              handleEndOfCycleRadio(seed);
             }
-          } else if (!state.cycleEnded) {
-            lastAndroidCycleEndId.current = null;
           }
-          if (state.eqPreset && EQ_PRESETS.some((p) => p.id === state.eqPreset)) {
-            const pId = state.eqPreset;
-            setEqPreset((prev) => (prev === pId ? prev : pId));
-          }
-          playbackTimeStore.setTime(state.position, state.duration);
-          setDuration(prev => Math.abs(prev - state.duration) < 0.5 ? prev : state.duration);
-          if (state.position >= 5 && recordedTrack.current !== state.id) {
-            recordedTrack.current = state.id;
-            const revision = historyRevision.current;
-            void backend.record(state.id).then(() => backend.history()).then((ids) => {
-              if (historyRevision.current === revision) setHistory(ids);
-            }).catch(() => {});
-          }
+        } else if (!state.cycleEnded) {
+          lastAndroidCycleEndId.current = null;
         }
-        if (state.error && state.error !== nativeError.current) { nativeError.current = state.error; showNotice(`Không phát được nguồn nhạc (${state.error}). Hãy thử lại hoặc chọn bài khác.`); }
-        if (!state.error) nativeError.current = "";
-      } catch { /* The service may be starting. Retry while the UI is mounted. */ }
-      if (!disposed) timer = setTimeout(poll, 750);
+        if (state.eqPreset && EQ_PRESETS.some((p) => p.id === state.eqPreset)) {
+          const pId = state.eqPreset;
+          setEqPreset((prev) => (prev === pId ? prev : pId));
+        }
+        playbackTimeStore.setTime(state.position, state.duration);
+        setDuration(prev => Math.abs(prev - state.duration) < 0.5 ? prev : state.duration);
+        if (state.position >= 5 && recordedTrack.current !== state.id) {
+          recordedTrack.current = state.id;
+          const revision = historyRevision.current;
+          void backend.record(state.id).then(() => backend.history()).then((ids) => {
+            if (historyRevision.current === revision) setHistory(ids);
+          }).catch(() => {});
+        }
+      }
+      if (state.error && state.error !== nativeError.current) { nativeError.current = state.error; showNotice(`Không phát được nguồn nhạc (${state.error}). Hãy thử lại hoặc chọn bài khác.`); }
+      if (!state.error) nativeError.current = "";
+    };
+    const onSharedState = (ev: Event) => {
+      const detail = (ev as CustomEvent<Awaited<ReturnType<typeof backend.player>>>).detail;
+      if (detail) applyState(detail);
+    };
+    window.addEventListener("dmusic-native-state-sync", onSharedState);
+    async function poll() {
+      const ytOwnsPoll = ytControls.current !== null && !nativeStarting.current;
+      if (!ytOwnsPoll) {
+        try {
+          applyState(await backend.player("state"));
+        } catch { /* The service may be starting. Retry while the UI is mounted. */ }
+      }
+      if (!disposed) timer = setTimeout(poll, ytOwnsPoll ? 2500 : 750);
     }
     void poll();
-    return () => { disposed = true; clearTimeout(timer); };
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      window.removeEventListener("dmusic-native-state-sync", onSharedState);
+    };
   }, []);
   useEffect(() => {
     if (android || !("mediaSession" in navigator)) return;
@@ -3266,10 +3474,10 @@ export default function App() {
     playlists: widgetPlaylistsPayload,
     playing: widgetYouTube ? ytPlayback.playing : playing,
     duration: widgetYouTube ? ytPlayback.duration : duration,
-    liked: widgetYouTube ? favorites.includes(ytPlayback.id) : liked,
+    liked: widgetYouTube ? favoritesSet.has(ytPlayback.id) : liked,
     favoritesCount: favorites.length,
     analyser,
-    reduced,
+    reduced: effectiveReducedMotion,
     eqPreset,
     eqBands,
     sleepMinutes,
@@ -3308,22 +3516,69 @@ export default function App() {
     onOpenFullPlayer: openWidgetFullPlayer,
   };
 
+  const rightQueueScrollRef = useRef<HTMLDivElement>(null);
+  const [rightQueueViewport, setRightQueueViewport] = useState({ scrollTop: 0, height: 520 });
+  useEffect(() => {
+    if (!rightOpen || rightTab !== "queue") return;
+    const el = rightQueueScrollRef.current;
+    if (!el) return;
+    let rafId = 0;
+    const sync = () => {
+      rafId = 0;
+      const nextTop = el.scrollTop;
+      const nextH = Math.max(200, el.clientHeight || 520);
+      setRightQueueViewport((prev) =>
+        Math.abs(prev.scrollTop - nextTop) < 20 && Math.abs(prev.height - nextH) < 8
+          ? prev
+          : { scrollTop: nextTop, height: nextH },
+      );
+    };
+    const schedule = () => {
+      if (!rafId) rafId = window.requestAnimationFrame(sync);
+    };
+    sync();
+    el.addEventListener("scroll", schedule, { passive: true });
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(schedule) : null;
+    ro?.observe(el);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      el.removeEventListener("scroll", schedule);
+      ro?.disconnect();
+    };
+  }, [rightOpen, rightTab, queue.length]);
+  const rightQueueRange = computeVirtualRange(
+    queue.length,
+    rightQueueViewport.scrollTop,
+    rightQueueViewport.height,
+    58,
+    8,
+  );
+
   function trackRows(list: Track[], options?: { radioOnSelect?: boolean }) {
     const startRadio = Boolean(options?.radioOnSelect);
     return list.length ? (
-      <div className="track-table">
-        <div className="table-heading">
-          <span>#</span>
-          <span>Tiêu đề</span>
-          <span className="album-column">Album</span>
-          <span />
-          <Clock3 size={15} />
-          <span />
-        </div>
-        {list.map((track, i) => (
+      <VirtualizedTrackTable
+        itemCount={list.length}
+        itemHeight={64}
+        overscan={10}
+        heading={
+          <div className="table-heading">
+            <span>#</span>
+            <span>Tiêu đề</span>
+            <span className="album-column">Album</span>
+            <span />
+            <Clock3 size={15} />
+            <span />
+          </div>
+        }
+        renderRow={(i) => {
+          const track = list[i];
+          const menuKey = `${track.id}-${i}`;
+          return (
           <div
             className={`track-row ${track.id === current.id ? "current-track" : ""}`}
-            key={track.id}
+            key={menuKey}
+            data-track-index={i}
           >
             <button
               type="button"
@@ -3365,16 +3620,16 @@ export default function App() {
             <span className="album-column">{track.album}</span>
             <IconButton
               label={
-                favorites.includes(track.id)
+                favoritesSet.has(track.id)
                   ? `Bỏ yêu thích ${track.title}`
                   : `Yêu thích ${track.title}`
               }
-              active={favorites.includes(track.id)}
+              active={favoritesSet.has(track.id)}
               onClick={() => toggleFavorite(track.id)}
             >
               <Heart
                 size={16}
-                fill={favorites.includes(track.id) ? "currentColor" : "none"}
+                fill={favoritesSet.has(track.id) ? "currentColor" : "none"}
               />
             </IconButton>
             <span className="track-time">
@@ -3434,8 +3689,13 @@ export default function App() {
                       className="popover-action-btn"
                       onClick={() => {
                         setOpenTrackMenu(null);
-                        commitQueueState(appendManualTrack(queueStateRef.current, track), true);
-                        showNotice("Đã thêm vào hàng đợi.");
+                        const nextQ = appendManualTrack(queueStateRef.current, track);
+                        if (nextQ === queueStateRef.current) {
+                          showNotice("Bài hát đã có trong hàng đợi.");
+                        } else {
+                          commitQueueState(nextQ, true);
+                          showNotice("Đã thêm vào hàng đợi.");
+                        }
                       }}
                     >
                       <ListMusic size={15} /> Thêm vào hàng đợi
@@ -3510,8 +3770,9 @@ export default function App() {
               )}
             </div>
           </div>
-        ))}
-      </div>
+          );
+        }}
+      />
     ) : (
       <div className="empty-state">
         <Music2 size={36} />
@@ -3712,17 +3973,22 @@ export default function App() {
           <div className="settings-group">
             <h2>Chủ đề ánh sáng Aura</h2>
             <p>
-              Chọn từ 12 bảng màu đa sắc hoặc tự pha bất kỳ màu nào với hiệu ứng sóng khúc xạ{" "}
-              <strong>sweepPage</strong>.
+              Chọn từ 12 bảng màu đa sắc hoặc tự pha bất kỳ màu nào với hiệu ứng sóng khúc xạ mượt mà.
             </p>
             <div className="aura-picker-grid">
               {AURA_THEME_LIST.map((t) => (
                 <button
                   key={t.id}
                   type="button"
+                  aria-pressed={auraTheme === t.id}
                   className={`aura-theme-card ${auraTheme === t.id ? "is-active" : ""}`}
                   onClick={(e) => changeAura(t.id, e.currentTarget)}
                 >
+                  {auraTheme === t.id && (
+                    <span className="aura-active-badge" aria-hidden="true">
+                      Đang dùng
+                    </span>
+                  )}
                   <span className="aura-swatches">
                     {t.swatchColors.map((hex, i) => (
                       <i key={i} style={{ background: hex }} />
@@ -3815,7 +4081,7 @@ export default function App() {
             <div className="setting-row">
               <span>
                 <strong>Kính động trực tiếp (Live Glass)</strong>
-                <small>Khúc xạ quang học theo thời gian thực cho các bề mặt kính.</small>
+                <small>Áp dụng cho thẻ xem trước / hiệu ứng kính động (4 panel khung dùng opt-in tĩnh để tiết kiệm GPU).</small>
               </span>
               <GlassSwitch
                 label="Kính động trực tiếp (Live Glass)"
@@ -3992,13 +4258,11 @@ export default function App() {
               <h1>Bài hát yêu thích</h1>
               <p>Những giai điệu bạn muốn giữ lại.</p>
               <span>
-                Thư viện của bạn <b>·</b>{" "}
-                {allTracks.filter((t) => favorites.includes(t.id)).length} bài
-                hát
+                Thư viện của bạn <b>·</b> {favoriteTracks.length} bài hát
               </span>
             </div>
           </div>
-          {trackRows(allTracks.filter((t) => favorites.includes(t.id)))}
+          {trackRows(favoriteTracks)}
         </>
       );
     }
@@ -4030,9 +4294,10 @@ export default function App() {
             </button>
           )}
           {trackRows(
-            history.flatMap((id) =>
-              allTracks.filter((track) => track.id === id),
-            ),
+            history.flatMap((id) => {
+              const found = trackById.get(id);
+              return found ? [found] : [];
+            }),
           )}
         </>
       );
@@ -4130,9 +4395,10 @@ export default function App() {
             </div>
           )}
           {trackRows(
-            activePlaylist.ids.flatMap((id) =>
-              allTracks.filter((track) => track.id === id),
-            ),
+            activePlaylist.ids.flatMap((id) => {
+              const found = trackById.get(id);
+              return found ? [found] : [];
+            }),
           )}
         </>
       );
@@ -4508,7 +4774,7 @@ export default function App() {
             accent={trackAccent}
             bars={16}
             height={26}
-            reduced={reduced}
+            reduced={effectiveReducedMotion}
           />
         </div>
       </div>
@@ -4740,7 +5006,7 @@ export default function App() {
           onError={() => deckHandlersRef.current.onError("A")}
         />
 
-        <header className="topbar">
+        <header className="topbar" data-tauri-drag-region>
           <button
             type="button"
             className="brand"
@@ -4755,7 +5021,7 @@ export default function App() {
             </span>
           </button>
 
-          <div className="top-center">
+          <div className="top-center" data-tauri-drag-region>
             <div className="desktop-nav-group">
               <GlassButtonGroup aria-label="Điều hướng nhanh" size="md">
                 <GlassButtonGroupItem
@@ -4784,7 +5050,11 @@ export default function App() {
                 aria-label="Tìm bài hát, nghệ sĩ"
                 size="md"
                 value={query}
-                placeholder="Tìm bài hát, nghệ sĩ hoặc dán link SoundCloud..."
+                placeholder={
+                  android
+                    ? "Tìm nhạc hoặc dán link..."
+                    : "Tìm bài hát, nghệ sĩ hoặc dán link SoundCloud..."
+                }
                 clearable
                 clearLabel="Xóa tìm kiếm"
                 start={<Search size={18} />}
@@ -4923,6 +5193,38 @@ export default function App() {
             >
               <Settings size={20} aria-hidden="true" />
             </button>
+
+            {native && !android && (
+              <div className="window-controls" aria-label="Điều khiển cửa sổ">
+                <button
+                  type="button"
+                  className="window-ctrl-btn"
+                  aria-label="Thu nhỏ cửa sổ"
+                  title="Thu nhỏ"
+                  onClick={() => void getCurrentWindow().minimize().catch(() => {})}
+                >
+                  <Minus size={15} />
+                </button>
+                <button
+                  type="button"
+                  className="window-ctrl-btn"
+                  aria-label={windowMaximized ? "Khôi phục kích thước cửa sổ" : "Phóng to cửa sổ"}
+                  title={windowMaximized ? "Khôi phục" : "Phóng to"}
+                  onClick={() => void getCurrentWindow().toggleMaximize().catch(() => {})}
+                >
+                  {windowMaximized ? <Copy size={13} /> : <Square size={13} />}
+                </button>
+                <button
+                  type="button"
+                  className="window-ctrl-btn is-close"
+                  aria-label="Đóng cửa sổ"
+                  title="Đóng (ẩn xuống khay hệ thống)"
+                  onClick={() => void getCurrentWindow().close().catch(() => {})}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            )}
           </div>
         </header>
 
@@ -5114,8 +5416,17 @@ export default function App() {
           </aside>
         </GlassPanel>
 
-        <GlassPanel className="content-glass" blur={9}>
-          <main className="main-content" id="main-content" ref={scroll}>
+        <GlassPanel
+          className="content-glass"
+          blur={9}
+          {...(page === "youtube" && !query.trim() ? { "data-youtube-active": "true" } : {})}
+        >
+          <main
+            className="main-content"
+            id="main-content"
+            ref={scroll}
+            data-youtube-active={page === "youtube" && !query.trim() ? "true" : undefined}
+          >
             <PullToRefresh
               scrollRef={scroll}
               enabled={
@@ -5220,11 +5531,13 @@ export default function App() {
               </div>
             )}
             {renderContent()}
-            <footer className="content-footer">
-              <AudioLines size={16} />
-              <span>Không gian kính lỏng · Giai điệu của riêng bạn.</span>
-              <span>DMusic</span>
-            </footer>
+            {!(page === "youtube" && !query.trim()) && (
+              <footer className="content-footer">
+                <AudioLines size={16} />
+                <span>Không gian kính lỏng · Giai điệu của riêng bạn.</span>
+                <span>DMusic</span>
+              </footer>
+            )}
           </main>
         </GlassPanel>
 
@@ -5315,37 +5628,54 @@ export default function App() {
                       <span>Auto Radio</span>
                     </button>
                   </div>
-                  {queue.map((t, i) => (
-                    <div
-                      className={`queue-item ${t.id === current.id ? "queue-current" : ""}`}
-                      key={`${t.id}-${i}`}
-                    >
-                      <button
-                        type="button"
-                        className="next-track"
-                        onClick={() => choose(t)}
-                      >
-                        <Artwork src={t.image} loading="lazy" />
-                        <span>
-                          <span className="queue-title-row">
-                            <strong>{t.title}</strong>
-                          </span>
-                          <small>{t.artist}</small>
-                        </span>
-                      </button>
-                      <IconButton
-                        label={`Xóa ${t.title} khỏi hàng đợi`}
-                        onClick={() =>
-                          commitQueueState(removeAt(queueStateRef.current, i), true)
-                        }
-                      >
-                        <X size={15} />
-                      </IconButton>
-                    </div>
-                  ))}
-                  {!queue.length && (
-                    <p className="muted">Chưa có bài hát trong hàng đợi.</p>
-                  )}
+                  <div
+                    ref={rightQueueScrollRef}
+                    className="queue-scroll-viewport"
+                    data-virtualized={queue.length > 0 ? "true" : "false"}
+                    data-total-rows={queue.length}
+                  >
+                    {rightQueueRange.topPad > 0 && (
+                      <div aria-hidden="true" style={{ height: rightQueueRange.topPad, flexShrink: 0 }} />
+                    )}
+                    {queue.slice(rightQueueRange.start, rightQueueRange.end).map((t, offset) => {
+                      const i = rightQueueRange.start + offset;
+                      return (
+                        <div
+                          className={`queue-item ${t.id === current.id ? "queue-current" : ""}`}
+                          key={`${t.id}-${i}`}
+                          data-queue-index={i}
+                        >
+                          <button
+                            type="button"
+                            className="next-track"
+                            onClick={() => choose(t)}
+                          >
+                            <Artwork src={t.image} loading="lazy" />
+                            <span>
+                              <span className="queue-title-row">
+                                <strong>{t.title}</strong>
+                              </span>
+                              <small>{t.artist}</small>
+                            </span>
+                          </button>
+                          <IconButton
+                            label={`Xóa ${t.title} khỏi hàng đợi`}
+                            onClick={() =>
+                              commitQueueState(removeAt(queueStateRef.current, i), true)
+                            }
+                          >
+                            <X size={15} />
+                          </IconButton>
+                        </div>
+                      );
+                    })}
+                    {rightQueueRange.bottomPad > 0 && (
+                      <div aria-hidden="true" style={{ height: rightQueueRange.bottomPad, flexShrink: 0 }} />
+                    )}
+                    {!queue.length && (
+                      <p className="muted">Chưa có bài hát trong hàng đợi.</p>
+                    )}
+                  </div>
                 </div>
               )}
             </aside>
@@ -5691,7 +6021,7 @@ export default function App() {
             repeatMode={repeatMode}
             autoRadio={autoRadio}
             analyser={analyser}
-            reduced={reduced}
+            reduced={effectiveReducedMotion}
             auraTheme={auraTheme}
             customAuraColor={customAuraColor}
             trackAccent={trackAccent}

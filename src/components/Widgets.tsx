@@ -1000,7 +1000,7 @@ export const WidgetStudioPage = memo(function WidgetStudioPage(
               <span>
                 <strong>Kính động trực tiếp (Live Glass)</strong>
                 <small>
-                  Bật khúc xạ quang học thời gian thực cho các bề mặt kính.
+                  Áp dụng cho thẻ xem trước / hiệu ứng kính động (panel khung chính giữ chế độ tĩnh để tiết kiệm GPU).
                 </small>
               </span>
               <GlassSwitch

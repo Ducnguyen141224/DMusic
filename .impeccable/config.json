@@ -1,0 +1,23 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "side-tab",
+        "value": "*",
+        "files": [
+          "src/styles.css"
+        ],
+        "createdAt": "2026-12-26T03:12:09.766Z",
+        "reason": "Pre-existing desktop widget specular glass rim with full 4-sided border and subtle 1px inset highlights on all four edges, not a side-tab accent bar"
+      },
+      {
+        "rule": "design-system-font",
+        "value": "sfmono-regular",
+        "createdAt": "2026-12-26T03:12:09.855Z",
+        "reason": "Pre-existing monospace stack for hex color codes in the Aura custom color picker"
+      }
+    ]
+  }
+}

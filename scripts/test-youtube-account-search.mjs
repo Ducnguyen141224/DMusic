@@ -85,35 +85,45 @@ try {
   });
   await page.goto(base);
   await page.locator(".main-nav").getByRole("button", {name:"YouTube", exact:true}).click();
-  const tvButton = page.getByRole("button", {name:"Đã kết nối YouTube TV", exact:true});
+  const tvButton = page.getByRole("button", { name: "Tài khoản YouTube", exact: true });
   await tvButton.click();
-  await expect(page.getByText("Ngắt YouTube TV", {exact:true})).toBeVisible();
-  await page.getByText("Đồng bộ kênh YouTube TV", {exact:true}).click();
+  await expect(page.getByText("Đăng xuất", { exact: true })).toBeVisible();
+  await page.getByText("Đồng bộ kênh đăng ký", { exact: true }).click();
   await expect(page.locator(".toast")).toContainText("Hiện có 1 kênh trên máy");
-  console.log("PASS TV-only menu and truthful sync count with no imported channels");
-  const tab = name => page.locator(".yt-tabs-wrap").getByRole("radio", {name});
+  console.log("PASS TV-only avatar menu and truthful sync count with no imported channels");
+  const tab = name => page.locator(".yt-st-sidebar").getByRole("button", { name });
   await tab(/Kênh đăng ký/).click();
-  await expect(page.getByText("tv-private-feed", {exact:true})).toBeVisible();
+  await expect(page.getByText("tv-private-feed", { exact: true })).toBeVisible();
   const freshSubsLoads = () => page.evaluate(() => window.calls.filter(([cmd,a]) => cmd === "youtube_subscriptions_feed" && a.refresh).length);
   const beforeSync = await freshSubsLoads();
   await tvButton.click();
-  await page.getByText("Đồng bộ kênh YouTube TV", {exact:true}).click();
+  await page.getByText("Đồng bộ kênh đăng ký", { exact: true }).click();
   await expect.poll(freshSubsLoads).toBe(beforeSync + 1);
   console.log("PASS manual sync refreshes visible Subscriptions even with unchanged IDs");
 
   await page.evaluate(() => { window.deferSync = true; });
   await tvButton.click();
-  await page.getByText("Đồng bộ kênh YouTube TV", {exact:true}).click();
+  await page.getByText("Đồng bộ kênh đăng ký", { exact: true }).click();
   await expect.poll(() => page.evaluate(() => Boolean(window.finishSync))).toBe(true);
   await tab(/Trang chủ/).click();
-  await expect(page.getByText("tv-home", {exact:true})).toBeVisible();
+  await expect(page.getByText("tv-home", { exact: true })).toBeVisible();
   const beforeLeaving = await freshSubsLoads();
   await page.evaluate(async () => {
     window.finishSync(); await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   });
   assert.equal(await freshSubsLoads(), beforeLeaving);
-  await expect(page.getByText("tv-home", {exact:true})).toBeVisible();
+  await expect(page.getByText("tv-home", { exact: true })).toBeVisible();
   console.log("PASS late sync does not reload Subscriptions over another active tab");
+
+  // Multi-tab creation & switching
+  await page.getByRole("button", { name: "Mở tab YouTube mới", exact: true }).click();
+  await expect(page.locator(".yt-st-tab")).toHaveCount(2);
+  await tab(/Lịch sử/).click();
+  await expect(page.getByRole("heading", { name: "Lịch sử", exact: true })).toBeVisible();
+  await page.locator(".yt-st-tab").first().locator(".yt-st-tab-close").click();
+  await expect(page.locator(".yt-st-tab")).toHaveCount(1);
+  await tab(/Trang chủ/).click();
+  console.log("PASS multi-tab create, History section, and close tab");
 
 
   const input = page.getByRole("searchbox", {name:"Tìm video hoặc kênh YouTube"});
@@ -121,7 +131,10 @@ try {
   const search = async q => { await input.fill(q); await input.press("Enter"); };
   await input.fill("abc");
   await expect(option).toBeVisible();
-  await input.press("Tab");
+  // Focus moves through Clear -> Search button -> first suggestion option without closing menu.
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
   await expect(option).toBeFocused();
   // The menu must remain open even if a keyboard user pauses before activating a choice.
   await page.waitForTimeout(250);
@@ -145,36 +158,36 @@ try {
   console.log("PASS failed search removes prior results and ignores late prior response");
 
   await search("channel");
-  await page.locator(".yt-subbar").getByRole("radio", { name:"Kênh", exact:true }).click();
-  const result = page.locator(".yt-channel-result-card");
-  await result.getByRole("button", {name:"Đăng ký", exact:true}).click();
+  await page.locator(".yt-st-search-header").getByRole("tab", { name: "Kênh", exact: true }).click();
+  const result = page.locator(".yt-st-channel-result-row");
+  await result.getByRole("button", { name: "Đăng ký", exact: true }).click();
   await expect(page.locator(".toast")).toContainText("trên máy; chưa đồng bộ lên YouTube TV");
-  await expect(result.getByRole("button", {name:"Đã đăng ký", exact:true})).toBeVisible();
-  await result.getByRole("button", {name:"Đã đăng ký", exact:true}).click();
+  await expect(result.getByRole("button", { name: "Đã đăng ký", exact: true })).toBeVisible();
+  await result.getByRole("button", { name: "Đã đăng ký", exact: true }).click();
   await expect(page.locator(".toast")).toContainText("hủy đăng ký Kênh thử trên máy; chưa đồng bộ");
   assert.deepEqual(await page.evaluate(() => window.calls.filter(([cmd]) => cmd === "yt_tv_subscribe_channel").map(([,args]) => args.on)), [true,false]);
   console.log("PASS subscribe/unsubscribe local success distinguished from remote error");
 
   await page.evaluate(() => { window.deferToggleFailure = true; });
-  await result.getByRole("button", {name:"Đăng ký", exact:true}).click();
+  await result.getByRole("button", { name: "Đăng ký", exact: true }).click();
   await expect.poll(() => page.evaluate(() => Boolean(window.failOldToggle))).toBe(true);
-  await page.locator(".yt-tabs-wrap").getByRole("radio", {name:/Kênh đăng ký/}).click();
-  await expect(page.getByText("tv-private-feed", {exact:true})).toBeVisible();
-  await page.getByRole("button", {name:"Tải thêm video"}).click();
+  await tab(/Kênh đăng ký/).click();
+  await expect(page.getByText("tv-private-feed", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: /Tải thêm video/ }).click();
   await expect.poll(() => page.evaluate(() => Boolean(window.completeOldFeed))).toBe(true);
   await tvButton.click();
-  await page.getByText("Ngắt YouTube TV", {exact:true}).click();
-  await expect(page.getByRole("button",{name:"Kết nối YouTube TV",exact:true})).toBeVisible();
-  await expect(page.getByText("fallback-subs",{exact:true})).toBeVisible();
+  await page.getByText("Đăng xuất", { exact: true }).click();
+  await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
+  await expect(page.getByText("fallback-subs", { exact: true })).toBeVisible();
   await page.evaluate(() => window.completeOldFeed());
-  await expect(page.getByText("tv-private-feed",{exact:true})).toHaveCount(0);
-  await expect(page.getByText("STALE-private",{exact:true})).toHaveCount(0);
-  await expect(page.locator(".toast")).toContainText("Đã ngắt YouTube TV");
+  await expect(page.getByText("tv-private-feed", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("STALE-private", { exact: true })).toHaveCount(0);
+  await expect(page.locator(".toast")).toContainText("Đã đăng xuất YouTube TV");
   await page.evaluate(async () => {
     window.failOldToggle();
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   });
-  await expect(page.locator(".toast")).toContainText("Đã ngắt YouTube TV");
+  await expect(page.locator(".toast")).toContainText("Đã đăng xuất YouTube TV");
   console.log("PASS a delayed failure from the previous account does not overwrite the disconnect notice");
   const afterDisconnect = await page.evaluate(() => window.calls.slice(window.calls.findIndex(([c])=>c==="yt_tv_disconnect")));
   assert.ok(afterDisconnect.some(([c,a])=>c==="youtube_subscriptions_feed" && a.refresh));

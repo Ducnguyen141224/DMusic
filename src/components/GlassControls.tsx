@@ -3,46 +3,29 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
+  useState,
   useSyncExternalStore,
   type ReactNode,
 } from "react";
 import { flushSync } from "react-dom";
 import { Button } from "@ui-sdk/react/button";
+import { type GlassButtonProps } from "./liquid-glass/glass-button";
+import { type GlassActionButtonProps } from "./liquid-glass/glass-action-button";
 import {
-  GlassButton as UpstreamButton,
-  type GlassButtonProps,
-} from "./liquid-glass/glass-button";
-import {
-  GlassActionButton as UpstreamActionButton,
-  type GlassActionButtonProps,
-} from "./liquid-glass/glass-action-button";
-import {
-  GlassButtonGroup as UpstreamButtonGroup,
   GlassButtonGroupItem,
   GlassButtonGroupSeparator,
   GlassButtonGroupText,
   type GlassButtonGroupProps,
 } from "./liquid-glass/glass-button-group";
-import {
-  GlassTabs as UpstreamTabs,
-  type GlassTabsProps,
-} from "./liquid-glass/glass-tabs";
+import { type GlassTabsProps } from "./liquid-glass/glass-tabs";
 import {
   GlassCard as UpstreamCard,
   type GlassCardProps,
 } from "./liquid-glass/glass-card";
-import {
-  GlassBadge as UpstreamBadge,
-  type GlassBadgeProps,
-} from "./liquid-glass/glass-badge";
-import {
-  GlassInput as UpstreamInput,
-  type GlassInputProps,
-} from "./liquid-glass/glass-input";
-import {
-  GlassSearch as UpstreamSearch,
-  type GlassSearchProps,
-} from "./liquid-glass/glass-search";
+import { type GlassBadgeProps } from "./liquid-glass/glass-badge";
+import { type GlassInputProps } from "./liquid-glass/glass-input";
+import { type GlassSearchProps } from "./liquid-glass/glass-search";
 import {
   GlassPopover,
   GlassPopoverClose,
@@ -88,14 +71,8 @@ import {
 import { android } from "../backend";
 import { GlassCounter } from "./liquid-glass/glass-counter";
 import type { GlassOptics } from "./liquid-glass/glass-layer";
-import {
-  RangeSlider as UpstreamRangeSlider,
-  type RangeSliderProps,
-} from "./liquid-glass/controls/RangeSlider";
-import {
-  Switch as UpstreamSwitch,
-  type SwitchProps,
-} from "./liquid-glass/controls/Switch";
+import { type RangeSliderProps } from "./liquid-glass/controls/RangeSlider";
+import { type SwitchProps } from "./liquid-glass/controls/Switch";
 import { setGlassTempo } from "./liquid-glass/engine";
 import {
   sweepFrom,
@@ -246,79 +223,23 @@ export function GlassPanel({
 export function GlassWidgetCard({
   children,
   className = "",
-  tint = 0.28,
-  blur = 4,
-  live = false,
-  optics,
-  except,
-  gpuCss = false,
+  tint: _tint,
+  blur: _blur,
+  live: _live,
+  optics: _optics,
+  except: _except,
+  gpuCss: _gpuCss,
   ...props
 }: GlassCardProps & { gpuCss?: boolean }) {
-  const { reduced, tuning, tintColor } = useContext(EffectsContext);
-  const widgetTint = Math.min(0.68, Math.max(0.14, tint));
-  const isCoarse = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
-  const widgetOptics = useMemo<GlassOptics>(
-    () => ({
-      tintColor,
-      borderColor: "#ffffff",
-      borderAlpha: 0.38,
-      borderWidth: 1.1,
-      outlineColor: "#000000",
-      outlineAlpha: 0.2,
-      outlineWidth: 0.5,
-      bendMode: "bezel",
-      bendDepth: 0.26,
-      refraction: Math.min(2.6, tuning.refraction * 1.2),
-      rimShine: 0.88,
-      dispersion: Math.min(0.6, tuning.dispersion * 1.45),
-      frostMix: 0.36,
-      frostEdge: 1.25,
-      saturation: 1.8,
-      zoom: 1.03,
-      light: 0.85,
-      fresnel: 1.35,
-      caustic: 1.3,
-      reflection: isCoarse ? 0 : 1.2,
-      mirror: isCoarse ? 0 : 1.25,
-      cursorLight: !isCoarse,
-      dark: {
-        tintColor,
-        tint: widgetTint,
-        borderColor: "#ffffff",
-        borderAlpha: 0.38,
-        outlineColor: "#000000",
-        outlineAlpha: 0.2,
-      },
-      ...optics,
-    }),
-    [tintColor, tuning.refraction, tuning.dispersion, widgetTint, optics, isCoarse],
-  );
-  const classes = `glass-widget-card ${className}`;
-  if (reduced || android || gpuCss) {
-    return (
-      <div {...props} className={`${classes} css-glass-widget`}>
-        {children}
-      </div>
-    );
-  }
+  // Keep WebGL2 shaders strictly on the 4 shell GlassPanels to minimize RAM.
   return (
-    <UpstreamCard
-      {...props}
-      className={classes}
-      tint={widgetTint}
-      blur={blur}
-      live={Boolean(live && tuning.liveGlass)}
-      except={except}
-      optics={widgetOptics}
-    >
+    <div {...props} className={`glass-widget-card css-glass-widget ${className}`}>
       {children}
-    </UpstreamCard>
+    </div>
   );
 }
 
 export function GlassButton(props: GlassButtonProps) {
-  const { reduced } = useContext(EffectsContext);
-  if (!reduced && !android) return <UpstreamButton {...props} />;
   const {
     children,
     icon,
@@ -345,33 +266,90 @@ export function GlassButton(props: GlassButtonProps) {
 }
 
 export function GlassActionButton(props: GlassActionButtonProps) {
-  const { reduced } = useContext(EffectsContext);
-  if (!reduced && !android) return <UpstreamActionButton {...props} />;
   const {
     children,
     onAction,
+    pendingLabel = "Đang xử lý…",
+    successLabel = "Đã xong",
+    errorLabel = "Thử lại",
+    resetAfter = 1800,
+    resetKey,
+    onActionError,
     size = "md",
     className = "",
     material = "clear",
     icon,
+    disabled,
+    type = "button",
+    sweep: _sweep,
+    tint: _tint,
+    ...rest
   } = props;
+  const [phase, setPhase] = useState<"idle" | "pending" | "success" | "failed">("idle");
+  const timerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+  useEffect(() => {
+    setPhase("idle");
+  }, [resetKey]);
+  const label =
+    phase === "pending"
+      ? pendingLabel
+      : phase === "success"
+        ? successLabel
+        : phase === "failed"
+          ? errorLabel
+          : children;
   return (
     <button
-      type="button"
-      className={`css-glass-button css-glass-${size} ${material === "clear" ? "css-glass-clear" : ""} ${className}`}
+      {...rest}
+      type={type}
+      disabled={disabled || phase === "pending"}
+      aria-busy={phase === "pending" || undefined}
+      className={`css-glass-button css-glass-${size} ${material === "clear" ? "css-glass-clear" : ""} ${phase !== "idle" ? `is-${phase}` : ""} ${className}`}
       onClick={() => {
-        void onAction();
+        if (phase === "pending") return;
+        if (timerRef.current !== null) {
+          window.clearTimeout(timerRef.current);
+          timerRef.current = null;
+        }
+        setPhase("pending");
+        Promise.resolve()
+          .then(() => onAction())
+          .then(() => {
+            if (!mountedRef.current) return;
+            setPhase("success");
+            if (resetAfter && resetAfter > 0) {
+              timerRef.current = window.setTimeout(() => {
+                if (mountedRef.current) setPhase("idle");
+              }, resetAfter);
+            }
+          })
+          .catch((err) => {
+            if (!mountedRef.current) return;
+            onActionError?.(err);
+            setPhase("failed");
+            if (resetAfter && resetAfter > 0) {
+              timerRef.current = window.setTimeout(() => {
+                if (mountedRef.current) setPhase("idle");
+              }, resetAfter);
+            }
+          });
       }}
     >
-      {children}
+      {label}
       {icon}
     </button>
   );
 }
 
 export function GlassButtonGroup(props: GlassButtonGroupProps) {
-  const { reduced } = useContext(EffectsContext);
-  if (!reduced && !android) return <UpstreamButtonGroup {...props} />;
   return (
     <div
       role="toolbar"
@@ -384,8 +362,6 @@ export function GlassButtonGroup(props: GlassButtonGroupProps) {
 }
 
 export function GlassBadge(props: GlassBadgeProps) {
-  const { reduced } = useContext(EffectsContext);
-  if (!reduced && !android) return <UpstreamBadge {...props} />;
   return (
     <span className={`css-glass-badge ${props.className ?? ""}`}>
       {props.children}
@@ -394,8 +370,6 @@ export function GlassBadge(props: GlassBadgeProps) {
 }
 
 export function GlassTabs<T extends string>(props: GlassTabsProps<T>) {
-  const { reduced } = useContext(EffectsContext);
-  if (!reduced && !android) return <UpstreamTabs {...props} />;
   return (
     <div
       role="radiogroup"
@@ -438,33 +412,27 @@ export function GlassRangeSlider({
   disabled = false,
   ...props
 }: RangeSliderProps & { disabled?: boolean }) {
-  const { reduced } = useContext(EffectsContext);
-  if (reduced || android || disabled) {
-    const min = props.min ?? 0;
-    const max = props.max ?? 100;
-    const value = props.value ?? min;
-    const pct = max > min ? Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100)) : 0;
-    return (
-      <input
-        type="range"
-        className="volume-range native-glass-range"
-        aria-label={props.label}
-        value={value}
-        min={min}
-        max={max}
-        step={props.step ?? 1}
-        disabled={disabled}
-        style={{ "--progress": `${pct}%` } as React.CSSProperties}
-        onChange={(event) => props.onChange?.(Number(event.target.value))}
-      />
-    );
-  }
-  return <UpstreamRangeSlider {...props} />;
+  const min = props.min ?? 0;
+  const max = props.max ?? 100;
+  const value = props.value ?? min;
+  const pct = max > min ? Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100)) : 0;
+  return (
+    <input
+      type="range"
+      className="volume-range native-glass-range"
+      aria-label={props.label}
+      value={value}
+      min={min}
+      max={max}
+      step={props.step ?? 1}
+      disabled={disabled}
+      style={{ "--progress": `${pct}%` } as React.CSSProperties}
+      onChange={(event) => props.onChange?.(Number(event.target.value))}
+    />
+  );
 }
 
 export function GlassSwitch(props: SwitchProps) {
-  const { reduced } = useContext(EffectsContext);
-  if (!reduced && !android) return <UpstreamSwitch {...props} />;
   const checked = Boolean(props.checked);
   return (
     <button
@@ -482,8 +450,6 @@ export function GlassSwitch(props: SwitchProps) {
 }
 
 export function GlassInput(props: GlassInputProps) {
-  const { reduced } = useContext(EffectsContext);
-  if (!reduced && !android) return <UpstreamInput {...props} />;
   const {
     start,
     end,
@@ -522,8 +488,6 @@ export function GlassInput(props: GlassInputProps) {
 }
 
 export function GlassSearch(props: GlassSearchProps) {
-  const { reduced } = useContext(EffectsContext);
-  if (!reduced && !android) return <UpstreamSearch {...props} />;
   return (
     <div className={`css-glass-search-fallback ${props.className ?? ""}`}>
       <p className="css-glass-search-title">{props.placeholder ?? props.label}</p>

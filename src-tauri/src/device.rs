@@ -215,20 +215,24 @@ pub async fn system_insets(app: AppHandle) -> Result<serde_json::Value> {
 }
 
 #[tauri::command]
-pub async fn set_video_fullscreen(app: AppHandle, enabled: bool) -> Result<()> {
+pub async fn set_video_fullscreen(
+    app: AppHandle,
+    enabled: bool,
+    manual: Option<bool>,
+) -> Result<()> {
     #[cfg(target_os = "android")]
     {
         call(
             &app,
             "setVideoFullscreen",
-            serde_json::json!({ "enabled": enabled }),
+            serde_json::json!({ "enabled": enabled, "manual": manual.unwrap_or(true) }),
         )
         .await?;
         Ok(())
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (app, enabled);
+        let _ = (app, enabled, manual);
         Ok(())
     }
 }
@@ -249,6 +253,55 @@ pub async fn set_keep_screen_on(app: AppHandle, enabled: bool) -> Result<()> {
     {
         let _ = (app, enabled);
         Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn set_pip_state(
+    app: AppHandle,
+    active: bool,
+    playing: bool,
+    aspect_width: u32,
+    aspect_height: u32,
+    video_id: Option<String>,
+) -> Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        call(
+            &app,
+            "setPipState",
+            serde_json::json!({
+                "active": active,
+                "playing": playing,
+                "aspectWidth": aspect_width,
+                "aspectHeight": aspect_height,
+                "videoId": video_id.unwrap_or_default(),
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, active, playing, aspect_width, aspect_height, video_id);
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn enter_pip(app: AppHandle) -> Result<bool> {
+    #[cfg(target_os = "android")]
+    {
+        let value = call(&app, "enterPip", serde_json::json!({})).await?;
+        Ok(value
+            .get("entered")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(false)
     }
 }
 
@@ -284,6 +337,14 @@ pub struct NativeVideoSurfacePayload {
     pub zoom_scale: f64,
     #[serde(default)]
     pub fill_zoom: bool,
+    #[serde(default)]
+    pub mini_mode: bool,
+    #[serde(default)]
+    pub mini_corner: String,
+    #[serde(default)]
+    pub safe_top_dp: f64,
+    #[serde(default)]
+    pub safe_bottom_dp: f64,
 }
 
 fn default_surface_zoom() -> f64 {
@@ -1259,12 +1320,30 @@ pub async fn start_native_video(
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+fn window_native_queue(tracks: &[crate::model::Track], target_id: &str, max_len: usize) -> Vec<crate::model::Track> {
+    if tracks.len() <= max_len {
+        return tracks.to_vec();
+    }
+    let idx = tracks.iter().position(|t| t.id == target_id).unwrap_or(0);
+    let half = max_len / 2;
+    let start = if idx + half >= tracks.len() {
+        tracks.len().saturating_sub(max_len)
+    } else {
+        idx.saturating_sub(half)
+    };
+    let end = (start + max_len).min(tracks.len());
+    tracks[start..end].to_vec()
+}
+
 #[tauri::command]
 pub async fn start_native_playback(
     app: AppHandle,
     tracks: Vec<crate::model::Track>,
     id: String,
     update: Option<bool>,
+    sleep_epoch: Option<u64>,
+    volume: Option<f64>,
 ) -> Result<()> {
     #[cfg(target_os = "android")]
     {
@@ -1274,14 +1353,15 @@ pub async fn start_native_playback(
             store::Store,
             stream::StreamProxy,
         };
-        if tracks.is_empty() || tracks.len() > 500 {
+        if tracks.is_empty() {
             return Err(AppError::InvalidInput);
         }
+        let windowed = window_native_queue(&tracks, &id, 500);
         let store = app.state::<Store>();
         let proxy = app.state::<StreamProxy>();
         let audius = app.state::<Audius>();
         let mut items = Vec::new();
-        for track in tracks {
+        for track in windowed {
             let url = if let Some(vid) = video_id(&track.id) {
                 proxy.lazy_audio_url(vid)
             } else if let Some(sc_id) = soundcloud_id(&track.id) {
@@ -1300,17 +1380,53 @@ pub async fn start_native_playback(
         if !items.iter().any(|t| t["id"] == id) {
             return Err(AppError::InvalidInput);
         }
-        call(
-            &app,
-            "startPlayback",
-            serde_json::json!({"items": items, "id": id, "update": update.unwrap_or(false)}),
-        )
-        .await?;
+        let mut payload = serde_json::json!({
+            "items": items,
+            "id": id,
+            "update": update.unwrap_or(false),
+        });
+        if let Some(ep) = sleep_epoch {
+            payload["sleepEpoch"] = serde_json::json!(ep);
+        }
+        if let Some(vol) = volume.filter(|v| v.is_finite()) {
+            payload["volume"] = serde_json::json!(vol.clamp(0.0, 1.0));
+        }
+        call(&app, "startPlayback", payload).await?;
         Ok(())
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (app, tracks, id, update);
+        let _ = (app, tracks, id, update, sleep_epoch, volume);
         Err(AppError::MediaUnavailable)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p03_window_native_queue_keeps_target_beyond_500() {
+        let tracks: Vec<crate::model::Track> = (0..1200)
+            .map(|i| crate::model::Track {
+                id: format!("ytm:{i:011}"),
+                title: format!("T{i}"),
+                artist: "A".into(),
+                image: String::new(),
+                duration: 180,
+                album: String::new(),
+            })
+            .collect();
+        let target = "ytm:00000000750";
+        let w = window_native_queue(&tracks, target, 500);
+        assert_eq!(w.len(), 500);
+        assert!(w.iter().any(|t| t.id == target));
+        assert_eq!(w.first().unwrap().id, "ytm:00000000500");
+        assert_eq!(w.last().unwrap().id, "ytm:00000000999");
+
+        let tail_target = "ytm:00000001199";
+        let w_tail = window_native_queue(&tracks, tail_target, 500);
+        assert_eq!(w_tail.len(), 500);
+        assert!(w_tail.iter().any(|t| t.id == tail_target));
     }
 }

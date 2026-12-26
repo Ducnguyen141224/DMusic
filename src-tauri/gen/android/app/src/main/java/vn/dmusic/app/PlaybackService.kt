@@ -50,6 +50,7 @@ class PlaybackService : MediaSessionService() {
         var sleepEpoch: Long = 0
             private set
         fun allowsVideoIntent(observedEpoch: Long): Boolean = observedEpoch == sleepEpoch
+        fun allowsPlaybackIntent(observedEpoch: Long): Boolean = observedEpoch < 0L || observedEpoch == sleepEpoch
         var sleepUntil: Long = 0
         var lastError: String = ""
         @Volatile var selectedVideoQualityHeight: Int = 0
@@ -89,11 +90,21 @@ class PlaybackService : MediaSessionService() {
                     if (playbackState == Player.STATE_ENDED && repeatModeName == "off") {
                         cycleEnded = true
                     }
-                    MainActivity.instance?.syncKeepScreenOn()
+                    MainActivity.instance?.let { main ->
+                        main.syncKeepScreenOn()
+                        if (mediaMetadata.extras?.getBoolean("youtubeVideo") == true || main.inPipMode || main.pipVideoActive) {
+                            main.refreshPipParams()
+                        }
+                    }
                     DMusicWidget.updateAll(this@PlaybackService, this@apply)
                 }
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
-                    MainActivity.instance?.syncKeepScreenOn()
+                    MainActivity.instance?.let { main ->
+                        main.syncKeepScreenOn()
+                        if (mediaMetadata.extras?.getBoolean("youtubeVideo") == true || main.inPipMode || main.pipVideoActive) {
+                            main.refreshPipParams()
+                        }
+                    }
                 }
                 override fun onEvents(player: Player, events: Player.Events) {
                     DMusicWidget.updateAll(this@PlaybackService, player)
