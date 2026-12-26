@@ -311,6 +311,14 @@ export const YouTubeView = memo(function YouTubeView({
     clipTop: number;
     clipBottom: number;
   } | null>(null);
+  const [drawerBounds, setDrawerBounds] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    borderBottomLeftRadius: string;
+    borderBottomRightRadius: string;
+  } | null>(null);
   const [miniCorner, setMiniCorner] = useState<"br" | "bl" | "tr" | "tl">("br");
   const [miniDragPos, setMiniDragPos] = useState<{ x: number; y: number } | null>(null);
   const playerSlotRef = useRef<HTMLDivElement>(null);
@@ -2031,6 +2039,45 @@ export const YouTubeView = memo(function YouTubeView({
 
   const showSidebarOnDesktop = !isMobile && !(watching && watchingOnActiveTab && !minimized);
   const showTabStrip = !isMobile || mobileTabsOpen;
+
+  useEffect(() => {
+    if (!watchDrawerOpen || showSidebarOnDesktop) {
+      setDrawerBounds(null);
+      return;
+    }
+    const measureDrawer = () => {
+      const mainEl = document.getElementById("main-content");
+      if (!mainEl) return;
+      const mainRect = mainEl.getBoundingClientRect();
+      const chromeRect = chromeRef.current?.getBoundingClientRect();
+      const top = chromeRect
+        ? Math.min(mainRect.bottom, Math.max(mainRect.top, chromeRect.bottom))
+        : mainRect.top;
+      const radiusHost = mainEl.parentElement ?? mainEl;
+      const hostStyle = getComputedStyle(radiusHost);
+      setDrawerBounds({
+        left: mainRect.left,
+        top,
+        width: mainRect.width,
+        height: Math.max(0, mainRect.bottom - top),
+        borderBottomLeftRadius: hostStyle.borderBottomLeftRadius || "0px",
+        borderBottomRightRadius: hostStyle.borderBottomRightRadius || "0px",
+      });
+    };
+    measureDrawer();
+    const ro =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(measureDrawer) : null;
+    const mainEl = document.getElementById("main-content");
+    if (mainEl) ro?.observe(mainEl);
+    if (chromeRef.current) ro?.observe(chromeRef.current);
+    mainEl?.addEventListener("scroll", measureDrawer, { passive: true });
+    window.addEventListener("resize", measureDrawer, { passive: true });
+    return () => {
+      ro?.disconnect();
+      mainEl?.removeEventListener("scroll", measureDrawer);
+      window.removeEventListener("resize", measureDrawer);
+    };
+  }, [watchDrawerOpen, showSidebarOnDesktop]);
   const activeVideosForHome = useMemo(() => {
     const raw = homeFeeds[homeCategory]?.videos ?? [];
     return deArrowEnabled
@@ -2584,6 +2631,20 @@ export const YouTubeView = memo(function YouTubeView({
             role="dialog"
             aria-modal="true"
             aria-label="Điều hướng YouTube"
+            style={
+              drawerBounds
+                ? {
+                    left: `${drawerBounds.left}px`,
+                    top: `${drawerBounds.top}px`,
+                    right: "auto",
+                    bottom: "auto",
+                    width: `${drawerBounds.width}px`,
+                    height: `${drawerBounds.height}px`,
+                    borderBottomLeftRadius: drawerBounds.borderBottomLeftRadius,
+                    borderBottomRightRadius: drawerBounds.borderBottomRightRadius,
+                  }
+                : undefined
+            }
             onClick={() => setWatchDrawerOpen(false)}
           >
             <div
