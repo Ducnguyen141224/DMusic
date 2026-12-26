@@ -164,6 +164,7 @@ function chatHarness() {
   const notices = [];
   const scope = {
     native: true, channelId: "channel-A", videoId: "A", draft: "Tin đầu",
+    externalSending: false, onSendMessage: undefined,
     sendSessionRef: ref(0), draftVersionRef: ref(0), sendingRef: ref(false),
     backend: { ytTvSendLiveChat: (...args) => { calls.push(args); return pending.promise; } },
     setDraft: (s) => { scope.draft = s; }, setSending: noop, onNotify: (s) => notices.push(s),

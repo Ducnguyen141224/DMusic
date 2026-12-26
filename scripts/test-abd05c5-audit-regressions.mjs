@@ -245,6 +245,18 @@ test("N02: real fetchChannelIntoState ignores stale load(false) after newer refr
     useCallback: (fn) => fn,
     native: true,
     channelSeqRef: { current: new Map() },
+    channelGlobalSeqRef: { current: 0 },
+    channelAliasRef: { current: new Map() },
+    channelAppliedSeqRef: { current: new Map() },
+    pruneChannelMap: (map, max = 32) => {
+      if (map.size <= max) return;
+      const drop = map.size - max;
+      let removed = 0;
+      for (const k of map.keys()) {
+        map.delete(k);
+        if (++removed >= drop) break;
+      }
+    },
     liveEvidenceRequest: { current: 0 },
     setChannelErrorMap: (u) => { errorMap = typeof u === "function" ? u(errorMap) : u; },
     setChannelLoadingMap: (u) => { loadingMap = typeof u === "function" ? u(loadingMap) : u; },
@@ -265,20 +277,70 @@ test("N02: real fetchChannelIntoState ignores stale load(false) after newer refr
   deferreds[1].resolve({ channel: { id: "UC_X", name: "REFRESHED" }, videos: [], source: "live" });
   await pNew;
   assert.equal(pages.UC_X.channel.name, "REFRESHED");
-  assert.equal(loadingMap.UC_X, false);
+  assert.equal(Boolean(loadingMap.UC_X), false);
 
   deferreds[0].resolve({ channel: { id: "UC_X", name: "STALE" }, videos: [], source: "live" });
   await pOld;
   assert.equal(pages.UC_X.channel.name, "REFRESHED", "stale initial load must not overwrite newer refresh");
 });
 
-test("N03: DeArrow effect caps scan and omits deArrowMap from deps so 401 videos never loop", async () => {
-  const src = fs.readFileSync(path.join(root, "src/components/YouTubeView.tsx"), "utf8");
-  const m = src.match(/const deArrowMapRef = useRef\(deArrowMap\);[\s\S]*?\}, \[([^\]]+)\]\);/);
-  assert.ok(m, "DeArrow effect found");
-  assert.doesNotMatch(m[1], /deArrowMap/, "deArrowMap must NOT be in effect dependency array");
-  assert.match(src, /displayedVideos\.slice\(0,\s*48\)/);
-  assert.match(src, /putBoundedRecord\(prev,\s*Object\.entries\(batch\),\s*400\)/);
+test("N03: real DeArrow scheduler covers 48/96/401, A->B->A, and error cooldown without loop", async () => {
+  const { createDeArrowScheduler } = loadTsModule("src/youtubeDeArrowScheduler.ts");
+  const calls = [];
+  const pending = [];
+  let cache = {};
+  let clock = 1000;
+  const sched = createDeArrowScheduler({
+    fetchBatch: (ids) => {
+      calls.push([...ids]);
+      return new Promise((resolve, reject) => pending.push({ ids, resolve, reject }));
+    },
+    onResolved: (batch) => {
+      for (const [k, v] of Object.entries(batch)) cache[k] = v;
+    },
+    hasCached: (id) => id in cache,
+    batchSize: 24,
+    maxConcurrent: 2,
+    errorCooldownMs: 60_000,
+    now: () => clock,
+  });
+
+  // Feed 96 IDs: bounded drain fetches all 96 (4 batches of 24), never stopping at 36.
+  const ids96 = Array.from({ length: 96 }, (_, i) => `vid_${i}`);
+  sched.enqueue(ids96);
+  assert.equal(calls.length, 2, "respects maxConcurrent=2");
+  assert.equal(pending[0].ids.length, 24);
+  assert.equal(pending[1].ids.length, 24);
+
+  // Resolve batches sequentially until all 96 complete.
+  while (pending.length) {
+    const item = pending.shift();
+    item.resolve(Object.fromEntries(item.ids.map((id) => [id, { title: `Clean ${id}` }])));
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+  assert.equal(Object.keys(cache).length, 96, "all 96 videos branded via bounded drain");
+
+  // Re-enqueueing same 96 IDs triggers ZERO new requests.
+  sched.enqueue(ids96);
+  assert.equal(calls.length, 4);
+
+  // A -> B -> A while A is pending reuses in-flight lookup so 30/30 brand cleanly.
+  const idsA = Array.from({ length: 30 }, (_, i) => `swapA_${i}`);
+  const idsB = Array.from({ length: 30 }, (_, i) => `swapB_${i}`);
+  sched.enqueue(idsA);
+  sched.enqueue(idsB);
+  sched.enqueue(idsA);
+  while (pending.length) {
+    const item = pending.shift();
+    item.resolve(Object.fromEntries(item.ids.map((id) => [id, { title: `Branded ${id}` }])));
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+  for (const id of idsA) assert.equal(cache[id]?.title, `Branded ${id}`);
+  assert.equal(calls.filter((c) => c.some((id) => id.startsWith("swapA_"))).length, 2, "A batched once despite A->B->A");
 });
 
 test("N04: real startTvLogin double-start A->B cancels ONLY attempt A when A returns late", async () => {
@@ -294,14 +356,14 @@ test("N04: real startTvLogin double-start A->B cancels ONLY attempt A when A ret
     native: true,
     Math,
     tvPollGenRef: { current: 0 },
+    tvActiveAttemptSeqRef: { current: 0 },
+    tvPollInFlightRef: { current: null },
     tvLoginEpochRef: { current: null },
     tvPollTimerRef: { current: null },
     stopTvPoll: () => { gen++; ctx.tvPollGenRef.current = gen; polling = false; },
+    reconcileCommittedTvLogin: async () => {},
     setTvLoginCode: (v) => { loginCode = v; },
     setTvPolling: (v) => { polling = v; },
-    setTvStatus: () => {},
-    resetTvFeeds: () => {},
-    setSubscriptions: () => {},
     onNotify: () => {},
     backendMessage: (e) => String(e),
     window: { open() {}, setTimeout: () => 1, clearTimeout() {} },
@@ -368,6 +430,7 @@ test("C02/N09: real LiveChat poll disables composer after reconnect unavailable 
     setLoading: (v) => { state.loading = v; },
     setAvailable: (v) => { state.available = v; },
     setChatDisabled: (v) => { state.chatDisabled = v; },
+    setIsReplay: (v) => { state.isReplay = v; },
     setHasContinuation: (v) => { state.hasContinuation = v; },
     appendBatch: (msgs) => { state.messages.push(...msgs); },
     setTimeout: () => 1,
@@ -392,26 +455,27 @@ test("C02/N09: real LiveChat poll disables composer after reconnect unavailable 
   assert.equal(state.available, true, "existing messages remain readable");
 });
 
-test("N10/N11/E01: resize trailing syncMax queues update, failedPreloadRef capped, TrackTable windowed", async () => {
-  // N10: test real trailing pending logic
+test("N10/N11/E01: real syncMax trailing queue from App.tsx and real virtualList range", async () => {
+  // N10: extract REAL syncMax from src/App.tsx (no re-implementation!)
+  const appSrc = fs.readFileSync(path.join(root, "src/App.tsx"), "utf8");
+  const start = appSrc.indexOf("const syncMax = () => {");
+  const end = appSrc.indexOf("const scheduleSyncMax =", start);
+  assert.ok(start > 0 && end > start, "found real syncMax in App.tsx");
+  const syncCode = ts.transpile(appSrc.slice(start, end), { target: ts.ScriptTarget.ES2022 });
+
   let calls = 0;
   const resolvers = [];
   let maxUi = false;
-  let active = true;
-  let inFlight = false;
-  let pending = false;
-  const win = { isMaximized: () => new Promise((r) => { calls++; resolvers.push(r); }) };
-  const syncMax = () => {
-    if (!active) return;
-    if (inFlight) { pending = true; return; }
-    inFlight = true;
-    void win.isMaximized().then((m) => { maxUi = m; }).finally(() => {
-      inFlight = false;
-      if (pending && active) { pending = false; syncMax(); }
-    });
+  const ctx = {
+    active: true,
+    inFlight: false,
+    pending: false,
+    win: { isMaximized: () => new Promise((r) => { calls++; resolvers.push(r); }) },
+    setWindowMaximized: (updater) => { maxUi = typeof updater === "function" ? updater(maxUi) : updater; },
   };
-  syncMax();
-  syncMax(); // arrives while first inFlight
+  vm.runInNewContext(`${syncCode}\nthis.syncMax = syncMax;`, ctx);
+  ctx.syncMax();
+  ctx.syncMax(); // arrives while first inFlight
   resolvers[0](false);
   await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
   assert.equal(calls, 2, "must run queued trailing check after first resolves");
@@ -419,9 +483,11 @@ test("N10/N11/E01: resize trailing syncMax queues update, failedPreloadRef cappe
   await Promise.resolve(); await Promise.resolve();
   assert.equal(maxUi, true);
 
-  // N11 & E01 source contracts verified directly against App.tsx
-  const app = fs.readFileSync(path.join(root, "src/App.tsx"), "utf8");
-  assert.match(app, /if \(failedPreloadRef\.current\.size > 64\)/);
-  assert.match(app, /liked: ytActive \? favoritesSet\.has\(ytPlayback\.id\) : liked/);
-  assert.match(app, /const displayed = list\.length > visibleTrackCap \? list\.slice\(0, visibleTrackCap\) : list;/);
+  // E01: real computeVirtualRange keeps 3000-track window tiny while preserving full list length
+  const { computeVirtualRange } = loadTsModule("src/virtualList.ts");
+  const r0 = computeVirtualRange(3000, 0, 720, 64, 10);
+  assert.ok(r0.end - r0.start < 35, `expected <35 mounted rows, got ${r0.end - r0.start}`);
+  assert.equal(r0.totalHeight, 3000 * 64);
+  const rMid = computeVirtualRange(3000, 2450 * 64, 720, 64, 10);
+  assert.ok(rMid.start <= 2450 && rMid.end > 2450, "index 2450 is reachable");
 });

@@ -523,6 +523,8 @@ export const backend = {
       attemptId: attemptId ?? null,
     }),
   ytTvDisconnect: () => invoke<void>("yt_tv_disconnect"),
+  ytToggleFavorite: (track: Track, enabled: boolean) =>
+    invoke<LibraryState>("yt_toggle_favorite", { track, enabled }),
   ytLegacyOAuthStatus: () => invoke<{ present: boolean }>("yt_legacy_oauth_status"),
   ytLegacyOAuthDisconnect: () => invoke<void>("yt_legacy_oauth_disconnect"),
   ytTvSyncChannels: () => invoke<Subscription[]>("yt_tv_sync_channels"),

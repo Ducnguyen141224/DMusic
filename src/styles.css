@@ -1309,11 +1309,10 @@ input[type="range"].native-glass-range::-webkit-slider-thumb {
 .track-row {
   padding: 8px 10px;
   border-radius: 14px;
-  min-height: 62px;
+  height: 64px;
+  min-height: 64px;
   color: #d6dae8;
   font-size: 13px;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 58px;
 }
 .track-row:hover {
   background: rgba(255, 255, 255, 0.09);
@@ -1632,6 +1631,20 @@ input[type="range"].native-glass-range::-webkit-slider-thumb {
   color: #b7bcd0;
   margin-top: 2px;
 }
+.queue-content {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+.queue-scroll-viewport {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  display: flex;
+  flex-direction: column;
+}
 .queue-content h2 {
   font-size: 17px;
   font-weight: 700;
@@ -1648,6 +1661,8 @@ input[type="range"].native-glass-range::-webkit-slider-thumb {
   align-items: center;
   padding: 2px;
   border-radius: 13px;
+  height: 58px;
+  flex-shrink: 0;
 }
 .queue-item .next-track {
   flex: 1;

@@ -82,6 +82,7 @@ export function YouTubeVideoCard({
   return (
     <article
       className="yt-card yt-st-card"
+      data-yt-video-id={video.id}
       onMouseEnter={() => onHoverStart?.(video)}
       onMouseLeave={() => onHoverEnd?.()}
       onContextMenu={(e) => {

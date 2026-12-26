@@ -1845,6 +1845,18 @@ impl YouTube {
         }
     }
 
+    pub async fn clear_avatar_cache(&self) {
+        {
+            let mut guard = self.avatar_cache.write().await;
+            *guard = None;
+        }
+        self.avatar_cache_dirty
+            .store(false, std::sync::atomic::Ordering::Release);
+        if let Ok(mut inflight) = self.avatar_inflight.lock() {
+            inflight.clear();
+        }
+    }
+
     async fn request<T>(
         &self,
         operation: impl std::future::Future<Output = std::result::Result<T, rustypipe::error::Error>>,
@@ -2255,38 +2267,50 @@ fn parse_next_video_owner(json: &serde_json::Value) -> Option<CachedVideoOwner> 
 }
 
 impl YouTube {
+    async fn seed_avatar_cache(&self, store: &Store, expected_epoch: u64) -> HashMap<String, CachedVideoOwner> {
+        {
+            let guard = self.avatar_cache.read().await;
+            if let Some(m) = guard.as_ref() {
+                return m.clone();
+            }
+        }
+        let seeded: HashMap<String, CachedVideoOwner> = store
+            .cache_get(TV_AVATAR_MAP_KEY)
+            .ok()
+            .flatten()
+            .and_then(|(raw, _)| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        if yt_tv::current_session_epoch() != expected_epoch {
+            return HashMap::new();
+        }
+        let mut guard = self.avatar_cache.write().await;
+        if let Some(existing) = guard.as_ref() {
+            return existing.clone();
+        }
+        if yt_tv::current_session_epoch() != expected_epoch {
+            return HashMap::new();
+        }
+        *guard = Some(seeded.clone());
+        seeded
+    }
+
     async fn enrich_tv_videos(&self, store: &Store, videos: &mut [YtVideo]) {
         if videos.is_empty() {
             return;
         }
+        let start_epoch = yt_tv::current_session_epoch();
         let subs = store.list_subscriptions().unwrap_or_default();
-        // Seed in-memory avatar cache once from SQLite, then apply synchronously for instant first paint.
-        {
-            let needs_seed = self.avatar_cache.read().await.is_none();
-            if needs_seed {
-                let seeded: HashMap<String, CachedVideoOwner> = store
-                    .cache_get(TV_AVATAR_MAP_KEY)
-                    .ok()
-                    .flatten()
-                    .and_then(|(raw, _)| serde_json::from_str(&raw).ok())
-                    .unwrap_or_default();
-                let mut guard = self.avatar_cache.write().await;
-                if guard.is_none() {
-                    *guard = Some(seeded);
-                }
-            }
+        let owner_snapshot = self.seed_avatar_cache(store, start_epoch).await;
+        if yt_tv::current_session_epoch() != start_epoch {
+            return;
         }
-
-        let owner_snapshot = {
-            let guard = self.avatar_cache.read().await;
-            guard.clone().unwrap_or_default()
-        };
         apply_cached_owners(videos, &subs, &owner_snapshot);
 
-        // Persist background enrichments lazily on subsequent feed calls.
+        // Persist background enrichments lazily on subsequent feed calls while session epoch matches.
         if self
             .avatar_cache_dirty
             .swap(false, std::sync::atomic::Ordering::AcqRel)
+            && yt_tv::current_session_epoch() == start_epoch
         {
             if let Ok(raw) = serde_json::to_string(&owner_snapshot) {
                 let _ = store.cache_put_raw(TV_AVATAR_MAP_KEY, &raw);
@@ -2380,10 +2404,16 @@ impl YouTube {
                     }
                 }
             }
+            if yt_tv::current_session_epoch() != start_epoch {
+                return;
+            }
             if !fetched.is_empty() {
                 let mut patches = Vec::with_capacity(fetched.len());
                 {
                     let mut guard = cache.write().await;
+                    if yt_tv::current_session_epoch() != start_epoch {
+                        return;
+                    }
                     let map = guard.get_or_insert_with(HashMap::new);
                     for (key, vid, owner) in fetched {
                         patches.push(serde_json::json!({
@@ -2422,6 +2452,9 @@ impl YouTube {
                     }
                     dirty.store(true, std::sync::atomic::Ordering::Release);
                 }
+                if yt_tv::current_session_epoch() != start_epoch {
+                    return;
+                }
                 if let Ok(guard) = app_handle.lock() {
                     if let Some(ref handle) = *guard {
                         use tauri::Emitter;
@@ -2436,18 +2469,17 @@ impl YouTube {
         if videos.is_empty() {
             return;
         }
+        let start_epoch = yt_tv::current_session_epoch();
         let subs = store.list_subscriptions().unwrap_or_default();
-        let owner_snapshot = {
-            let guard = self.avatar_cache.read().await;
-            match guard.as_ref() {
-                Some(m) => m.clone(),
-                None => return,
-            }
-        };
+        let owner_snapshot = self.seed_avatar_cache(store, start_epoch).await;
+        if yt_tv::current_session_epoch() != start_epoch {
+            return;
+        }
         apply_cached_owners(videos, &subs, &owner_snapshot);
         if self
             .avatar_cache_dirty
             .swap(false, std::sync::atomic::Ordering::AcqRel)
+            && yt_tv::current_session_epoch() == start_epoch
         {
             if let Ok(raw) = serde_json::to_string(&owner_snapshot) {
                 let _ = store.cache_put_raw(TV_AVATAR_MAP_KEY, &raw);
@@ -5045,5 +5077,83 @@ mod tests {
         apply_cached_owners(&mut videos, &[sub_x], &owner_map);
         assert_eq!(videos[0].channel_id, "UCyyyyyyyyyyyyyyyyyyyyyy");
         assert_eq!(videos[0].channel_avatar, "https://yt3.ggpht.com/exact-y=s88");
+    }
+
+    #[tokio::test]
+    async fn restart_cache_hit_seeds_avatar_map_from_sqlite_and_logout_clears_ram() {
+        let dir = std::env::temp_dir().join(format!("dmusic-yt-avatar-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("dmusic.sqlite3")).unwrap();
+
+        let mut persisted = HashMap::new();
+        persisted.insert(
+            "c:UC1234567890abcdef1234".to_owned(),
+            CachedVideoOwner {
+                channel_id: "UC1234567890abcdef1234".to_owned(),
+                channel_name: "Channel One".to_owned(),
+                channel_avatar: "https://yt3.ggpht.com/chan1=s88".to_owned(),
+            },
+        );
+        store
+            .cache_put_raw(TV_AVATAR_MAP_KEY, &serde_json::to_string(&persisted).unwrap())
+            .unwrap();
+
+        let yt = YouTube::new(RustyPipe::builder().storage_dir(&dir).build().unwrap()).unwrap();
+        assert!(yt.avatar_cache.read().await.is_none());
+
+        // Fresh restart: RAM map is None, apply_cached_owners_only MUST seed from SQLite and patch both videos of same channel!
+        let mut videos = vec![
+            YtVideo {
+                id: "vidAAAAAAA1".to_owned(),
+                title: "A".to_owned(),
+                channel_id: "UC1234567890abcdef1234".to_owned(),
+                channel_name: "YouTube".to_owned(),
+                channel_avatar: String::new(),
+                channel_verified: false,
+                thumbnail: String::new(),
+                duration: 60,
+                view_count: None,
+                published_at: None,
+                published_text: String::new(),
+                is_live: false,
+            },
+            YtVideo {
+                id: "vidBBBBBBB2".to_owned(),
+                title: "B".to_owned(),
+                channel_id: "UC1234567890abcdef1234".to_owned(),
+                channel_name: "YouTube".to_owned(),
+                channel_avatar: String::new(),
+                channel_verified: false,
+                thumbnail: String::new(),
+                duration: 90,
+                view_count: None,
+                published_at: None,
+                published_text: String::new(),
+                is_live: false,
+            },
+        ];
+        yt.apply_cached_owners_only(&store, &mut videos).await;
+        assert_eq!(videos[0].channel_avatar, "https://yt3.ggpht.com/chan1=s88");
+        assert_eq!(videos[1].channel_avatar, "https://yt3.ggpht.com/chan1=s88");
+        assert_eq!(videos[0].channel_name, "Channel One");
+        assert!(yt.avatar_cache.read().await.is_some());
+
+        // Stale epoch seed must never populate RAM cache.
+        yt.clear_avatar_cache().await;
+        let stale_epoch = yt_tv::current_session_epoch().wrapping_sub(1);
+        let seeded_stale = yt.seed_avatar_cache(&store, stale_epoch).await;
+        assert!(seeded_stale.is_empty());
+        assert!(yt.avatar_cache.read().await.is_none());
+
+        // Logout clears RAM map, dirty flag, and inflight set.
+        yt.avatar_cache_dirty.store(true, std::sync::atomic::Ordering::Release);
+        yt.avatar_inflight.lock().unwrap().insert("c:UC1234567890abcdef1234".to_owned());
+        *yt.avatar_cache.write().await = Some(persisted);
+        yt.clear_avatar_cache().await;
+        assert!(yt.avatar_cache.read().await.is_none());
+        assert!(!yt.avatar_cache_dirty.load(std::sync::atomic::Ordering::Acquire));
+        assert!(yt.avatar_inflight.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,4 +1,6 @@
 import { MAX_BACKUP_BYTES, backupSizeNotice } from "./backupLimits";
+import { computeVirtualRange } from "./virtualList";
+import { VirtualizedTrackTable } from "./components/VirtualizedTrackTable";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -2916,7 +2918,33 @@ export default function App() {
     togglePlay,
     skip,
     toggleFavorite: () => {
-      if (ytActive) return;
+      if (ytActive) {
+        const ytTrack: Track = {
+          id: ytPlayback.id,
+          title: ytPlayback.title,
+          artist: ytPlayback.artist,
+          album: "YouTube",
+          image: ytPlayback.image,
+          duration: ytPlayback.duration || 0,
+        };
+        const enabled = !favoritesSet.has(ytTrack.id);
+        if (native) {
+          void backend
+            .ytToggleFavorite(ytTrack, enabled)
+            .then((lib) => {
+              setFavorites(lib.favorites);
+              setPlaylists(lib.playlists);
+            })
+            .catch((e) => showNotice(backendMessage(e)));
+        } else {
+          setFavorites((prev) =>
+            enabled
+              ? prev.includes(ytTrack.id) ? prev : [...prev, ytTrack.id]
+              : prev.filter((x) => x !== ytTrack.id),
+          );
+        }
+        return;
+      }
       if (current.id && current.id !== "idle") toggleFavorite(current.id);
     },
     seekTo,
@@ -3445,29 +3473,69 @@ export default function App() {
     onOpenFullPlayer: openWidgetFullPlayer,
   };
 
-  const [visibleTrackCap, setVisibleTrackCap] = useState(120);
+  const rightQueueScrollRef = useRef<HTMLDivElement>(null);
+  const [rightQueueViewport, setRightQueueViewport] = useState({ scrollTop: 0, height: 520 });
   useEffect(() => {
-    setVisibleTrackCap(120);
-  }, [page, selectedPlaylist, query, collection?.id]);
+    if (!rightOpen || rightTab !== "queue") return;
+    const el = rightQueueScrollRef.current;
+    if (!el) return;
+    let rafId = 0;
+    const sync = () => {
+      rafId = 0;
+      const nextTop = el.scrollTop;
+      const nextH = Math.max(200, el.clientHeight || 520);
+      setRightQueueViewport((prev) =>
+        Math.abs(prev.scrollTop - nextTop) < 20 && Math.abs(prev.height - nextH) < 8
+          ? prev
+          : { scrollTop: nextTop, height: nextH },
+      );
+    };
+    const schedule = () => {
+      if (!rafId) rafId = window.requestAnimationFrame(sync);
+    };
+    sync();
+    el.addEventListener("scroll", schedule, { passive: true });
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(schedule) : null;
+    ro?.observe(el);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      el.removeEventListener("scroll", schedule);
+      ro?.disconnect();
+    };
+  }, [rightOpen, rightTab, queue.length]);
+  const rightQueueRange = computeVirtualRange(
+    queue.length,
+    rightQueueViewport.scrollTop,
+    rightQueueViewport.height,
+    58,
+    8,
+  );
 
   function trackRows(list: Track[], options?: { radioOnSelect?: boolean }) {
     const startRadio = Boolean(options?.radioOnSelect);
-    const displayed = list.length > visibleTrackCap ? list.slice(0, visibleTrackCap) : list;
-    const remaining = list.length - displayed.length;
     return list.length ? (
-      <div className="track-table">
-        <div className="table-heading">
-          <span>#</span>
-          <span>Tiêu đề</span>
-          <span className="album-column">Album</span>
-          <span />
-          <Clock3 size={15} />
-          <span />
-        </div>
-        {displayed.map((track, i) => (
+      <VirtualizedTrackTable
+        itemCount={list.length}
+        itemHeight={64}
+        overscan={10}
+        heading={
+          <div className="table-heading">
+            <span>#</span>
+            <span>Tiêu đề</span>
+            <span className="album-column">Album</span>
+            <span />
+            <Clock3 size={15} />
+            <span />
+          </div>
+        }
+        renderRow={(i) => {
+          const track = list[i];
+          const menuKey = `${track.id}-${i}`;
+          return (
           <div
             className={`track-row ${track.id === current.id ? "current-track" : ""}`}
-            key={track.id}
+            key={menuKey}
+            data-track-index={i}
           >
             <button
               type="button"
@@ -3654,19 +3722,9 @@ export default function App() {
               )}
             </div>
           </div>
-        ))}
-        {remaining > 0 && (
-          <div style={{ display: "flex", justifyContent: "center", padding: "12px 0" }}>
-            <button
-              type="button"
-              className="secondary-action"
-              onClick={() => setVisibleTrackCap((prev) => prev + 120)}
-            >
-              Hiện thêm {Math.min(120, remaining)} bài ({remaining} còn lại)
-            </button>
-          </div>
-        )}
-      </div>
+          );
+        }}
+      />
     ) : (
       <div className="empty-state">
         <Music2 size={36} />
@@ -5522,37 +5580,54 @@ export default function App() {
                       <span>Auto Radio</span>
                     </button>
                   </div>
-                  {queue.map((t, i) => (
-                    <div
-                      className={`queue-item ${t.id === current.id ? "queue-current" : ""}`}
-                      key={`${t.id}-${i}`}
-                    >
-                      <button
-                        type="button"
-                        className="next-track"
-                        onClick={() => choose(t)}
-                      >
-                        <Artwork src={t.image} loading="lazy" />
-                        <span>
-                          <span className="queue-title-row">
-                            <strong>{t.title}</strong>
-                          </span>
-                          <small>{t.artist}</small>
-                        </span>
-                      </button>
-                      <IconButton
-                        label={`Xóa ${t.title} khỏi hàng đợi`}
-                        onClick={() =>
-                          commitQueueState(removeAt(queueStateRef.current, i), true)
-                        }
-                      >
-                        <X size={15} />
-                      </IconButton>
-                    </div>
-                  ))}
-                  {!queue.length && (
-                    <p className="muted">Chưa có bài hát trong hàng đợi.</p>
-                  )}
+                  <div
+                    ref={rightQueueScrollRef}
+                    className="queue-scroll-viewport"
+                    data-virtualized={queue.length > 0 ? "true" : "false"}
+                    data-total-rows={queue.length}
+                  >
+                    {rightQueueRange.topPad > 0 && (
+                      <div aria-hidden="true" style={{ height: rightQueueRange.topPad, flexShrink: 0 }} />
+                    )}
+                    {queue.slice(rightQueueRange.start, rightQueueRange.end).map((t, offset) => {
+                      const i = rightQueueRange.start + offset;
+                      return (
+                        <div
+                          className={`queue-item ${t.id === current.id ? "queue-current" : ""}`}
+                          key={`${t.id}-${i}`}
+                          data-queue-index={i}
+                        >
+                          <button
+                            type="button"
+                            className="next-track"
+                            onClick={() => choose(t)}
+                          >
+                            <Artwork src={t.image} loading="lazy" />
+                            <span>
+                              <span className="queue-title-row">
+                                <strong>{t.title}</strong>
+                              </span>
+                              <small>{t.artist}</small>
+                            </span>
+                          </button>
+                          <IconButton
+                            label={`Xóa ${t.title} khỏi hàng đợi`}
+                            onClick={() =>
+                              commitQueueState(removeAt(queueStateRef.current, i), true)
+                            }
+                          >
+                            <X size={15} />
+                          </IconButton>
+                        </div>
+                      );
+                    })}
+                    {rightQueueRange.bottomPad > 0 && (
+                      <div aria-hidden="true" style={{ height: rightQueueRange.bottomPad, flexShrink: 0 }} />
+                    )}
+                    {!queue.length && (
+                      <p className="muted">Chưa có bài hát trong hàng đợi.</p>
+                    )}
+                  </div>
                 </div>
               )}
             </aside>

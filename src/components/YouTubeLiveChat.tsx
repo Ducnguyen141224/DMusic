@@ -247,6 +247,8 @@ const ChatComposer = memo(function ChatComposer({
   channelId,
   initialDraft,
   onDraftChange,
+  onSendMessage,
+  externalSending = false,
   onDemoSend,
   onNotify,
 }: {
@@ -254,6 +256,8 @@ const ChatComposer = memo(function ChatComposer({
   channelId: string;
   initialDraft: string;
   onDraftChange: (text: string) => void;
+  onSendMessage?: (text: string) => Promise<void>;
+  externalSending?: boolean;
   onDemoSend: (text: string) => void;
   onNotify?: (msg: string) => void;
 }) {
@@ -262,6 +266,7 @@ const ChatComposer = memo(function ChatComposer({
   const sendingRef = useRef(false);
   const sendSessionRef = useRef(0);
   const draftVersionRef = useRef(0);
+  const isBusy = sending || externalSending;
 
   useEffect(() => {
     setDraft(initialDraft);
@@ -279,7 +284,7 @@ const ChatComposer = memo(function ChatComposer({
       onSubmit={(e) => {
         e.preventDefault();
         const text = draft.trim();
-        if (!text || sendingRef.current) return;
+        if (!text || sendingRef.current || externalSending) return;
         if (!native) {
           onDemoSend(text);
           setDraft("");
@@ -290,18 +295,22 @@ const ChatComposer = memo(function ChatComposer({
         const draftVersion = draftVersionRef.current;
         sendingRef.current = true;
         setSending(true);
-        void backend
-          .ytTvSendLiveChat(channelId, videoId, text)
+        const promise = onSendMessage
+          ? onSendMessage(text)
+          : backend.ytTvSendLiveChat(channelId, videoId, text);
+        void promise
           .then(() => {
             if (sendSessionRef.current !== session) return;
             if (draftVersionRef.current === draftVersion) {
               setDraft("");
               onDraftChange("");
             }
-            onNotify?.("Đã gửi tin nhắn vào trò chuyện trực tiếp.");
+            if (!onSendMessage) {
+              onNotify?.("Đã gửi tin nhắn vào trò chuyện trực tiếp.");
+            }
           })
           .catch((err) => {
-            if (sendSessionRef.current === session) {
+            if (sendSessionRef.current === session && !onSendMessage) {
               onNotify?.(backendMessage(err));
             }
           })
@@ -326,7 +335,7 @@ const ChatComposer = memo(function ChatComposer({
       />
       <button
         type="submit"
-        disabled={sending || !draft.trim()}
+        disabled={isBusy || !draft.trim()}
         aria-label="Gửi tin nhắn"
       >
         <Send size={15} />
@@ -347,6 +356,10 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
   onClose,
   onSignIn,
   onAvailabilityChange,
+  draftValue,
+  onDraftChange,
+  sendingExternal = false,
+  onSendMessage,
 }: {
   videoId: string;
   channelId?: string;
@@ -359,6 +372,10 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
   onClose?: () => void;
   onSignIn?: () => void;
   onAvailabilityChange?: (available: boolean) => void;
+  draftValue?: string;
+  onDraftChange?: (text: string) => void;
+  sendingExternal?: boolean;
+  onSendMessage?: (text: string) => Promise<void>;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   const [mode, setMode] = useState<"top" | "live">("live");
@@ -368,6 +385,7 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
   );
   const [available, setAvailable] = useState(!native || isLive);
   const [chatDisabled, setChatDisabled] = useState(false);
+  const [isReplay, setIsReplay] = useState(false);
   const [hasContinuation, setHasContinuation] = useState(!native);
   const [chatError, setChatError] = useState(false);
   const [retrySeq, setRetrySeq] = useState(0);
@@ -377,12 +395,15 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
   const draftKey = `${videoId}:${canSend ? "auth" : "ro"}`;
   const onAvailabilityChangeRef = useRef(onAvailabilityChange);
   onAvailabilityChangeRef.current = onAvailabilityChange;
+  const resolvedInitialDraft =
+    draftValue !== undefined ? draftValue : (draftByKeyRef.current.get(draftKey) ?? "");
   const handleDraftChange = useCallback(
     (text: string) => {
       if (text) draftByKeyRef.current.set(draftKey, text);
       else draftByKeyRef.current.delete(draftKey);
+      onDraftChange?.(text);
     },
-    [draftKey],
+    [draftKey, onDraftChange],
   );
 
   const listRef = useRef<HTMLDivElement>(null);
@@ -431,6 +452,7 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
     backoffStepRef.current = 0;
     setHasUnread(false);
     setChatDisabled(false);
+    setIsReplay(false);
     setChatError(false);
     setHasContinuation(!native);
     if (!native) {
@@ -492,6 +514,7 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
         setLoading(false);
         if (!res.available) {
           setChatDisabled(true);
+          setIsReplay(false);
           setHasContinuation(false);
           contRef.current = null;
           if (seenIdsRef.current.size === 0) {
@@ -500,17 +523,19 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
           }
           return;
         }
-        setChatDisabled(false);
+        const replayMode = Boolean(res.isReplay);
+        setIsReplay(replayMode);
+        setChatDisabled(replayMode);
         setAvailable(true);
         onAvailabilityChangeRef.current?.(true);
         if (res.topContinuation) modeContsRef.current.top = res.topContinuation;
         if (res.liveContinuation) modeContsRef.current.live = res.liveContinuation;
         contRef.current = res.continuation ?? null;
-        setHasContinuation(Boolean(contRef.current) || Boolean(res.isReplay));
+        setHasContinuation(Boolean(contRef.current));
         pollMsRef.current = Math.max(1200, Math.min(5000, res.pollMs || 2000));
         // Always flush final batch BEFORE stopping/flagging missing continuation (N09).
         appendBatch(res.messages);
-        if (!res.continuation && !res.isReplay) {
+        if (!res.continuation && !replayMode) {
           if (seenIdsRef.current.size === 0) {
             setChatError(true);
           } else {
@@ -518,7 +543,7 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
           }
           return;
         }
-        if (contRef.current && !res.isReplay) {
+        if (contRef.current && !replayMode) {
           timer = setTimeout(() => void poll(false), pollMsRef.current);
         }
       } catch {
@@ -551,9 +576,23 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
   const viewerLabel = viewerCount && viewerCount > 0 ? formatCompactCount(viewerCount) : "";
   const modeLabel = mode === "top" ? "Tin nhắn hàng đầu" : "Tất cả tin nhắn";
   const composerAllowed =
-    isLive && available && !chatDisabled && (!native || hasContinuation);
+    isLive && !isReplay && available && !chatDisabled && (!native || hasContinuation);
 
-  if (!available) return null;
+  const retryLoad = () => {
+    contRef.current = null;
+    modeContsRef.current[mode] = null;
+    consecutiveErrorsRef.current = 0;
+    backoffStepRef.current = 0;
+    setAvailable(true);
+    setChatDisabled(false);
+    setIsReplay(false);
+    setChatError(false);
+    setLoading(true);
+    onAvailabilityChangeRef.current?.(true);
+    setRetrySeq((n) => n + 1);
+  };
+
+  if (!available && !isLive) return null;
 
   if (variant === "mobile-portrait" && !open) {
     return (
@@ -726,27 +765,23 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
             {loading && messages.length === 0 && (
               <p className="yt-chat-empty">Đang kết nối trò chuyện trực tiếp…</p>
             )}
-            {!loading && chatError && messages.length === 0 && (
+            {!loading && (!available || chatError) && messages.length === 0 && (
               <div className="yt-chat-empty">
-                <p>Không tải được trò chuyện trực tiếp lúc này.</p>
+                <p>
+                  {!available
+                    ? "Trò chuyện trực tiếp hiện không khả dụng."
+                    : "Không tải được trò chuyện trực tiếp lúc này."}
+                </p>
                 <button
                   type="button"
                   className="yt-st-pill-btn"
-                  onClick={() => {
-                    contRef.current = null;
-                    modeContsRef.current[mode] = null;
-                    consecutiveErrorsRef.current = 0;
-                    backoffStepRef.current = 0;
-                    setChatError(false);
-                    setLoading(true);
-                    setRetrySeq((n) => n + 1);
-                  }}
+                  onClick={retryLoad}
                 >
                   Thử lại
                 </button>
               </div>
             )}
-            {!loading && !chatError && messages.length === 0 && (
+            {!loading && available && !chatError && messages.length === 0 && (
               <p className="yt-chat-empty">Chưa có tin nhắn nào trong luồng phát này.</p>
             )}
 
@@ -769,8 +804,10 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
             <ChatComposer
               videoId={videoId}
               channelId={channelId}
-              initialDraft={draftByKeyRef.current.get(draftKey) ?? ""}
+              initialDraft={resolvedInitialDraft}
               onDraftChange={handleDraftChange}
+              onSendMessage={onSendMessage}
+              externalSending={sendingExternal}
               onDemoSend={handleDemoSend}
               onNotify={onNotify}
             />
@@ -784,7 +821,13 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
                 Đăng nhập để trò chuyện…
               </button>
             </div>
-          ) : null) : chatDisabled && messages.length > 0 ? (
+          ) : null) : isReplay ? (
+            <div className="yt-chat-composer is-readonly">
+              <span className="muted" style={{ fontSize: 12 }}>
+                Đang xem lại trò chuyện trực tiếp (chỉ đọc).
+              </span>
+            </div>
+          ) : chatDisabled && messages.length > 0 ? (
             <div className="yt-chat-composer is-readonly">
               <span className="muted" style={{ fontSize: 12 }}>
                 Trò chuyện trực tiếp đã tạm tắt hoặc kết thúc.

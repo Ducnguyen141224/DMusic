@@ -4657,6 +4657,8 @@ html.yt-is-fullscreen.yt-native-hole .yt-player-stage.is-fullscreen {
   align-items: center;
   gap: 8px;
   padding: 6px 8px;
+  height: 56px;
+  flex-shrink: 0;
   border-radius: 14px;
   background: rgba(255, 255, 255, 0.06);
   border: 1px solid rgba(255, 255, 255, 0.12);
@@ -4892,9 +4894,25 @@ html.yt-is-fullscreen.yt-native-hole .yt-player-stage.is-fullscreen {
 }
 .yt-player-portal-host.is-closing {
   pointer-events: none !important;
-  opacity: 0 !important;
-  transform: translate3d(0, 14px, 0) scale(0.84) !important;
-  transition: transform 140ms cubic-bezier(0.4, 0, 1, 1), opacity 120ms ease-out !important;
+  animation: yt-mini-close 150ms cubic-bezier(0.4, 0, 1, 1) forwards !important;
+}
+@keyframes yt-mini-close {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.84);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .yt-player-portal-host.is-closing {
+    animation-duration: 1ms !important;
+  }
+}
+html[data-effects="reduced"] .yt-player-portal-host.is-closing {
+  animation-duration: 1ms !important;
 }
 @keyframes yt-mini-enter {
   from {

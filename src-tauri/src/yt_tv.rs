@@ -90,7 +90,7 @@ struct StoredTvSession {
     account: Option<TvAccount>,
 }
 
-static TV_TOKEN_CACHE: OnceLock<RwLock<Option<(String, Instant, Duration)>>> = OnceLock::new();
+static TV_TOKEN_CACHE: OnceLock<RwLock<Option<(String, Instant, Duration, u64)>>> = OnceLock::new();
 static ACCOUNT_PROBE_BACKOFF: OnceLock<RwLock<Option<Instant>>> = OnceLock::new();
 static ACCOUNT_PROBE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static TV_SESSION_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -175,23 +175,30 @@ async fn clear_account_probe_backoff() {
     *account_probe_backoff().write().await = None;
 }
 
-fn tv_token_cache() -> &'static RwLock<Option<(String, Instant, Duration)>> {
+fn tv_token_cache() -> &'static RwLock<Option<(String, Instant, Duration, u64)>> {
     TV_TOKEN_CACHE.get_or_init(|| RwLock::new(None))
 }
 
-async fn cache_token(token: &str, expires_in_secs: Option<u64>) {
-    if token.is_empty() {
+async fn cache_token_locked(token: &str, expires_in_secs: Option<u64>, expected_epoch: u64) {
+    if token.is_empty() || current_session_epoch() != expected_epoch {
         return;
     }
     let ttl = expires_in_secs
         .map(|s| s.saturating_sub(120).clamp(60, 3300))
         .map(Duration::from_secs)
         .unwrap_or(ACCESS_TOKEN_TTL);
-    *tv_token_cache().write().await = Some((token.to_owned(), Instant::now(), ttl));
+    *tv_token_cache().write().await = Some((token.to_owned(), Instant::now(), ttl, expected_epoch));
 }
 
-async fn clear_token_cache() {
+async fn clear_token_cache_locked() {
     *tv_token_cache().write().await = None;
+}
+
+async fn clear_token_cache_if_epoch(expected_epoch: u64) {
+    let _commit_guard = login_commit_lock().lock().await;
+    if current_session_epoch() == expected_epoch {
+        clear_token_cache_locked().await;
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -200,7 +207,7 @@ fn tv_credential() -> Result<keyring::Entry> {
 }
 
 fn load_session(store: &Store) -> Option<StoredTvSession> {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(test)))]
     {
         if let Ok(entry) = tv_credential() {
             if let Ok(raw) = entry.get_password() {
@@ -258,7 +265,7 @@ fn valid_account(acct: TvAccount) -> Option<TvAccount> {
     })
 }
 
-fn update_stored_account(store: &Store, account: &TvAccount, expected_epoch: u64) {
+fn update_stored_account_locked(store: &Store, account: &TvAccount, expected_epoch: u64) {
     if current_session_epoch() != expected_epoch {
         return;
     }
@@ -268,7 +275,7 @@ fn update_stored_account(store: &Store, account: &TvAccount, expected_epoch: u64
     if let Ok(val) = serde_json::to_value(&clean) {
         let _ = store.set_setting(ACCOUNT_SETTING_KEY, &val);
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(test)))]
     {
         if let Some(mut session) = load_session(store) {
             if current_session_epoch() != expected_epoch {
@@ -282,7 +289,7 @@ fn update_stored_account(store: &Store, account: &TvAccount, expected_epoch: u64
             }
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(any(not(target_os = "windows"), test))]
     {
         if let Some(mut session) = load_session(store) {
             if current_session_epoch() != expected_epoch {
@@ -296,9 +303,14 @@ fn update_stored_account(store: &Store, account: &TvAccount, expected_epoch: u64
     }
 }
 
+async fn update_stored_account_checked(store: &Store, account: &TvAccount, expected_epoch: u64) {
+    let _commit_guard = login_commit_lock().lock().await;
+    update_stored_account_locked(store, account, expected_epoch);
+}
+
 fn save_session(store: &Store, session: &StoredTvSession) -> Result<()> {
     TV_SESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(test)))]
     {
         let raw = serde_json::to_string(session).map_err(|_| AppError::Storage)?;
         let entry = tv_credential().map_err(|_| AppError::Storage)?;
@@ -317,7 +329,7 @@ fn save_session(store: &Store, session: &StoredTvSession) -> Result<()> {
         clear_tv_feed_cache(store);
         return Ok(());
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(any(not(target_os = "windows"), test))]
     {
         let val = serde_json::to_value(session).map_err(|_| AppError::Storage)?;
         store.set_setting(SESSION_SETTING_KEY, &val)?;
@@ -338,7 +350,7 @@ fn save_session(store: &Store, session: &StoredTvSession) -> Result<()> {
 
 fn delete_session(store: &Store) -> Result<()> {
     TV_SESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(test)))]
     {
         match tv_credential()?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => (),
@@ -407,12 +419,12 @@ pub async fn status_with_profile(http: &Client, store: &Store) -> TvStatus {
                 .await
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(60));
             if still_needs && !cooling_down {
-                if let Some(tok) = current_access_token(http, store).await {
-                    if let Some(acct) = fetch_account_info(http, &tok).await {
+                if let Some((tok, tok_epoch)) = current_access_token_with_epoch(http, store).await {
+                    if let Some(acct) = fetch_account_info(http, &tok, tok_epoch).await {
                         if current_session_epoch() != start_epoch {
                             return status(store);
                         }
-                        update_stored_account(store, &acct, start_epoch);
+                        update_stored_account_checked(store, &acct, start_epoch).await;
                         if !acct.name.is_empty() && !acct.avatar.is_empty() {
                             clear_account_probe_backoff().await;
                         } else {
@@ -687,7 +699,9 @@ pub async fn poll_login(
     let expires_in = v.get("expires_in").and_then(Value::as_u64);
 
     // Atomic commit boundary: persist DB session FIRST, then publish token cache under lock.
-    let session_epoch = {
+    // Return immediately after commit so a concurrent cancel cannot race a 3s profile fetch;
+    // ytTvStatus/status_with_profile enriches the account metadata right after.
+    {
         let _commit_guard = login_commit_lock().lock().await;
         if !login_attempt_active(login_epoch, start_global) {
             return Ok(TvPollResult {
@@ -704,43 +718,41 @@ pub async fn poll_login(
                 account: None,
             },
         )?;
-        cache_token(&access_token, expires_in).await;
+        let committed_epoch = current_session_epoch();
+        cache_token_locked(&access_token, expires_in, committed_epoch).await;
         clear_account_probe_backoff().await;
-        current_session_epoch()
-    };
-
-    // Retain any partial account fields gathered before the outer 3s login deadline (D05).
-    let account =
-        fetch_account_info_with_deadline(&http, &access_token, Duration::from_secs(3)).await;
-    if let Some(ref acct) = account {
-        update_stored_account(store, acct, session_epoch);
     }
 
     Ok(TvPollResult {
         status: "approved".to_owned(),
-        account,
+        account: None,
         error: None,
         committed: Some(true),
     })
 }
 
 pub async fn disconnect(store: &Store) -> Result<()> {
-    let _commit_guard = login_commit_lock().lock().await;
-    cancel_login(None);
-    if let Some(session) = load_session(store) {
+    // Capture refresh token and wipe local session atomically WITHOUT holding commit lock across revoke HTTP.
+    let revoke_token = {
+        let _commit_guard = login_commit_lock().lock().await;
+        cancel_login(None);
+        let rt = load_session(store).map(|s| s.refresh_token);
+        clear_token_cache_locked().await;
+        clear_account_probe_backoff().await;
+        delete_session(store)?;
+        rt
+    };
+    if let Some(rt) = revoke_token {
         if let Ok(http) = build_client() {
             let _ = tokio::time::timeout(
                 Duration::from_secs(6),
                 http.post(REVOKE_URL)
-                    .form(&[("token", session.refresh_token.as_str())])
+                    .form(&[("token", rt.as_str())])
                     .send(),
             )
             .await;
         }
     }
-    clear_token_cache().await;
-    clear_account_probe_backoff().await;
-    delete_session(store)?;
     Ok(())
 }
 
@@ -749,30 +761,64 @@ fn tv_refresh_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-async fn current_access_token(http: &Client, store: &Store) -> Option<String> {
+async fn apply_refresh_outcome_locked(
+    store: &Store,
+    session_epoch: u64,
+    status_ok: bool,
+    is_invalid_grant: bool,
+    new_token: Option<&str>,
+    expires_in: Option<u64>,
+) -> Option<(String, u64)> {
+    if current_session_epoch() != session_epoch {
+        return None;
+    }
+    if !status_ok {
+        if is_invalid_grant {
+            clear_token_cache_locked().await;
+            clear_account_probe_backoff().await;
+            let _ = delete_session(store);
+        }
+        return None;
+    }
+    let tok = new_token?.trim();
+    if tok.is_empty() {
+        return None;
+    }
+    cache_token_locked(tok, expires_in, session_epoch).await;
+    Some((tok.to_owned(), session_epoch))
+}
+
+async fn current_access_token_with_epoch(http: &Client, store: &Store) -> Option<(String, u64)> {
     {
+        let cur_epoch = current_session_epoch();
         let guard = tv_token_cache().read().await;
-        if let Some((tok, created, ttl)) = guard.as_ref() {
-            if created.elapsed() < *ttl && !tok.is_empty() {
-                return Some(tok.clone());
+        if let Some((tok, created, ttl, cached_epoch)) = guard.as_ref() {
+            if *cached_epoch == cur_epoch && created.elapsed() < *ttl && !tok.is_empty() {
+                return Some((tok.clone(), *cached_epoch));
             }
         }
     }
     let _refresh_guard = tv_refresh_lock().lock().await;
     {
+        let cur_epoch = current_session_epoch();
         let guard = tv_token_cache().read().await;
-        if let Some((tok, created, ttl)) = guard.as_ref() {
-            if created.elapsed() < *ttl && !tok.is_empty() {
-                return Some(tok.clone());
+        if let Some((tok, created, ttl, cached_epoch)) = guard.as_ref() {
+            if *cached_epoch == cur_epoch && created.elapsed() < *ttl && !tok.is_empty() {
+                return Some((tok.clone(), *cached_epoch));
             }
         }
     }
-    let session_epoch = current_session_epoch();
-    let session = load_session(store)?;
+    // Snapshot epoch + refresh token under unified commit lock, then drop lock before HTTP await.
+    let (session_epoch, refresh_token) = {
+        let _commit_guard = login_commit_lock().lock().await;
+        let epoch = current_session_epoch();
+        let session = load_session(store)?;
+        (epoch, session.refresh_token)
+    };
     let body = json!({
         "client_id": TV_CLIENT_ID,
         "client_secret": TV_CLIENT_SECRET,
-        "refresh_token": session.refresh_token,
+        "refresh_token": refresh_token,
         "grant_type": "refresh_token"
     });
     let resp = tokio::time::timeout(
@@ -782,27 +828,38 @@ async fn current_access_token(http: &Client, store: &Store) -> Option<String> {
     .await
     .ok()?
     .ok()?;
-    let status = resp.status();
+    let status_ok = resp.status().is_success();
     let v: Value = resp.json().await.unwrap_or_default();
-    if current_session_epoch() != session_epoch {
-        return None;
-    }
-    if !status.is_success() {
-        if v.get("error").and_then(Value::as_str) == Some("invalid_grant") {
-            let _ = delete_session(store);
-            clear_token_cache().await;
-        }
-        return None;
-    }
-    let tok = v.get("access_token").and_then(Value::as_str)?.to_owned();
-    if tok.is_empty() {
-        return None;
-    }
-    cache_token(&tok, v.get("expires_in").and_then(Value::as_u64)).await;
-    Some(tok)
+    let is_invalid_grant = v.get("error").and_then(Value::as_str) == Some("invalid_grant");
+    let new_token = v.get("access_token").and_then(Value::as_str);
+    let expires_in = v.get("expires_in").and_then(Value::as_u64);
+
+    // Re-acquire unified commit lock and recheck epoch before publishing token or deleting session.
+    let _commit_guard = login_commit_lock().lock().await;
+    apply_refresh_outcome_locked(
+        store,
+        session_epoch,
+        status_ok,
+        is_invalid_grant,
+        new_token,
+        expires_in,
+    )
+    .await
 }
 
-async fn tv_post(http: &Client, token: &str, endpoint: &str, mut body: Value) -> Result<Value> {
+async fn current_access_token(http: &Client, store: &Store) -> Option<String> {
+    current_access_token_with_epoch(http, store)
+        .await
+        .map(|(tok, _)| tok)
+}
+
+async fn tv_post(
+    http: &Client,
+    token: &str,
+    token_epoch: u64,
+    endpoint: &str,
+    mut body: Value,
+) -> Result<Value> {
     body["context"] = tv_context();
     let url = format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false");
     let resp = tokio::time::timeout(
@@ -820,7 +877,7 @@ async fn tv_post(http: &Client, token: &str, endpoint: &str, mut body: Value) ->
     .map_err(|_| AppError::Timeout)?
     .map_err(|_| AppError::ProviderUnavailable)?;
     if resp.status().as_u16() == 401 {
-        clear_token_cache().await;
+        clear_token_cache_if_epoch(token_epoch).await;
         return Err(AppError::AuthRequired);
     }
     if resp.status().as_u16() == 429 {
@@ -835,15 +892,15 @@ async fn tv_post(http: &Client, token: &str, endpoint: &str, mut body: Value) ->
 }
 
 async fn tv_post_authed(http: &Client, store: &Store, endpoint: &str, body: Value) -> Result<Value> {
-    let token = current_access_token(http, store)
+    let (token, tok_epoch) = current_access_token_with_epoch(http, store)
         .await
         .ok_or(AppError::AuthRequired)?;
-    match tv_post(http, &token, endpoint, body.clone()).await {
+    match tv_post(http, &token, tok_epoch, endpoint, body.clone()).await {
         Err(AppError::AuthRequired) => {
-            let fresh = current_access_token(http, store)
+            let (fresh, fresh_epoch) = current_access_token_with_epoch(http, store)
                 .await
                 .ok_or(AppError::AuthRequired)?;
-            tv_post(http, &fresh, endpoint, body).await
+            tv_post(http, &fresh, fresh_epoch, endpoint, body).await
         }
         other => other,
     }
@@ -853,7 +910,13 @@ async fn tv_browse_authed(http: &Client, store: &Store, body: Value) -> Result<V
     tv_post_authed(http, store, "browse", body).await
 }
 
-async fn tv_post_web(http: &Client, token: &str, endpoint: &str, mut body: Value) -> Result<Value> {
+async fn tv_post_web(
+    http: &Client,
+    token: &str,
+    token_epoch: u64,
+    endpoint: &str,
+    mut body: Value,
+) -> Result<Value> {
     body["context"] = web_context();
     let url = format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false");
     let resp = tokio::time::timeout(
@@ -871,7 +934,7 @@ async fn tv_post_web(http: &Client, token: &str, endpoint: &str, mut body: Value
     .map_err(|_| AppError::Timeout)?
     .map_err(|_| AppError::ProviderUnavailable)?;
     if resp.status().as_u16() == 401 {
-        clear_token_cache().await;
+        clear_token_cache_if_epoch(token_epoch).await;
         return Err(AppError::AuthRequired);
     }
     if resp.status().as_u16() == 429 {
@@ -886,15 +949,15 @@ async fn tv_post_web(http: &Client, token: &str, endpoint: &str, mut body: Value
 }
 
 async fn web_browse_authed(http: &Client, store: &Store, body: Value) -> Result<Value> {
-    let token = current_access_token(http, store)
+    let (token, tok_epoch) = current_access_token_with_epoch(http, store)
         .await
         .ok_or(AppError::AuthRequired)?;
-    match tv_post_web(http, &token, "browse", body.clone()).await {
+    match tv_post_web(http, &token, tok_epoch, "browse", body.clone()).await {
         Err(AppError::AuthRequired) => {
-            let fresh = current_access_token(http, store)
+            let (fresh, fresh_epoch) = current_access_token_with_epoch(http, store)
                 .await
                 .ok_or(AppError::AuthRequired)?;
-            tv_post_web(http, &fresh, "browse", body).await
+            tv_post_web(http, &fresh, fresh_epoch, "browse", body).await
         }
         other => other,
     }
@@ -921,15 +984,20 @@ pub async fn search_suggestions(
     let mut req = http
         .get(url)
         .header("User-Agent", TV_UA);
-    if let Some(tok) = current_access_token(http, store).await {
+    let tok_epoch = if let Some((tok, epoch)) = current_access_token_with_epoch(http, store).await {
         req = req.header("Authorization", format!("Bearer {tok}"));
-    }
+        Some(epoch)
+    } else {
+        None
+    };
     let resp = tokio::time::timeout(Duration::from_secs(6), req.send())
         .await
         .map_err(|_| AppError::Timeout)?
         .map_err(|_| AppError::ProviderUnavailable)?;
     if resp.status().as_u16() == 401 {
-        clear_token_cache().await;
+        if let Some(epoch) = tok_epoch {
+            clear_token_cache_if_epoch(epoch).await;
+        }
         return Ok(Vec::new());
     }
     if !resp.status().is_success() {
@@ -1084,6 +1152,7 @@ fn merge_account_info(merged: &mut TvAccount, next: TvAccount) {
 async fn probe_account_endpoint(
     http: &Client,
     token: &str,
+    token_epoch: u64,
     endpoint: &str,
     is_web: bool,
     mut body: Value,
@@ -1110,7 +1179,7 @@ async fn probe_account_endpoint(
     .ok()?;
     let status = resp.status();
     if status.as_u16() == 401 {
-        clear_token_cache().await;
+        clear_token_cache_if_epoch(token_epoch).await;
         eprintln!("[yt_tv] probe {endpoint} web={is_web} status=401");
         return None;
     }
@@ -1131,7 +1200,7 @@ async fn probe_account_endpoint(
     parsed
 }
 
-async fn probe_google_userinfo(http: &Client, token: &str) -> Option<TvAccount> {
+async fn probe_google_userinfo(http: &Client, token: &str, token_epoch: u64) -> Option<TvAccount> {
     let resp = tokio::time::timeout(
         Duration::from_millis(2500),
         http.get("https://www.googleapis.com/oauth2/v2/userinfo")
@@ -1143,7 +1212,7 @@ async fn probe_google_userinfo(http: &Client, token: &str) -> Option<TvAccount> 
     .ok()?;
     let status = resp.status();
     if status.as_u16() == 401 {
-        clear_token_cache().await;
+        clear_token_cache_if_epoch(token_epoch).await;
         eprintln!("[yt_tv] userinfo status=401");
         return None;
     }
@@ -1172,6 +1241,7 @@ async fn probe_google_userinfo(http: &Client, token: &str) -> Option<TvAccount> 
 async fn fetch_account_info_with_deadline(
     http: &Client,
     token: &str,
+    token_epoch: u64,
     deadline: Duration,
 ) -> Option<TvAccount> {
     let partial = std::sync::Arc::new(std::sync::Mutex::new(TvAccount::default()));
@@ -1197,7 +1267,7 @@ async fn fetch_account_info_with_deadline(
             ("browse", true, json!({ "browseId": "FEwhat_to_watch" })),
         ];
         for (endpoint, is_web, body) in probes {
-            if let Some(found) = probe_account_endpoint(http, token, endpoint, is_web, body).await {
+            if let Some(found) = probe_account_endpoint(http, token, token_epoch, endpoint, is_web, body).await {
                 merge_into_partial(found);
             }
             if partial_ref
@@ -1211,7 +1281,7 @@ async fn fetch_account_info_with_deadline(
             .lock()
             .is_ok_and(|m| m.name.is_empty() || m.avatar.is_empty());
         if incomplete {
-            if let Some(found) = probe_google_userinfo(http, token).await {
+            if let Some(found) = probe_google_userinfo(http, token, token_epoch).await {
                 merge_into_partial(found);
             }
         }
@@ -1227,8 +1297,8 @@ async fn fetch_account_info_with_deadline(
     result
 }
 
-async fn fetch_account_info(http: &Client, token: &str) -> Option<TvAccount> {
-    fetch_account_info_with_deadline(http, token, Duration::from_secs(6)).await
+async fn fetch_account_info(http: &Client, token: &str, token_epoch: u64) -> Option<TvAccount> {
+    fetch_account_info_with_deadline(http, token, token_epoch, Duration::from_secs(6)).await
 }
 
 fn extract_account_fields(h: &Value) -> Option<TvAccount> {
@@ -1538,9 +1608,9 @@ pub async fn sync_subscriptions(http: &Client, store: &Store) -> Result<Vec<Subs
         .as_ref()
         .is_none_or(|a| a.avatar.is_empty() || a.name.is_empty());
     if needs_profile {
-        if let Some(tok) = current_access_token(http, store).await {
-            if let Some(acct) = fetch_account_info(http, &tok).await {
-                update_stored_account(store, &acct, start_epoch);
+        if let Some((tok, tok_epoch)) = current_access_token_with_epoch(http, store).await {
+            if let Some(acct) = fetch_account_info(http, &tok, tok_epoch).await {
+                update_stored_account_checked(store, &acct, start_epoch).await;
             }
         }
     }
@@ -2443,5 +2513,145 @@ mod tests {
         assert!(next_g > g);
         assert!(!login_attempt_active(Some(b), g));
         assert!(login_attempt_active(Some(begin_login_attempt()), next_g));
+    }
+
+    #[tokio::test]
+    async fn unified_commit_lock_blocks_stale_account_a_after_b_commits() {
+        let dir = std::env::temp_dir().join(format!("dmusic-tv-lock-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = std::sync::Arc::new(Store::open(&dir.join("dmusic.sqlite3")).unwrap());
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let b_done = std::sync::Arc::new(tokio::sync::Notify::new());
+
+        // Commit fake Account A first.
+        let epoch_a = {
+            let _g = login_commit_lock().lock().await;
+            save_session(
+                &store,
+                &StoredTvSession {
+                    refresh_token: "rt_fake_A".to_owned(),
+                    account: Some(TvAccount {
+                        name: "Fake A".to_owned(),
+                        handle: "@fakea".to_owned(),
+                        avatar: String::new(),
+                    }),
+                },
+            )
+            .unwrap();
+            let ep = current_session_epoch();
+            cache_token_locked("tok_A", Some(3600), ep).await;
+            ep
+        };
+
+        let store_a = store.clone();
+        let barrier_a = barrier.clone();
+        let b_done_a = b_done.clone();
+        let task_a = tokio::spawn(async move {
+            // A snapshots epoch before waiting outside lock (simulating slow OAuth HTTP).
+            barrier_a.wait().await;
+            b_done_a.notified().await;
+            // All late mutations from A MUST be rejected under unified lock!
+            let stale_invalid = {
+                let _g = login_commit_lock().lock().await;
+                apply_refresh_outcome_locked(&store_a, epoch_a, false, true, None, None).await
+            };
+            let stale_publish = {
+                let _g = login_commit_lock().lock().await;
+                apply_refresh_outcome_locked(&store_a, epoch_a, true, false, Some("tok_A_stale"), Some(3600)).await
+            };
+            clear_token_cache_if_epoch(epoch_a).await;
+            update_stored_account_checked(
+                &store_a,
+                &TvAccount {
+                    name: "Stale A Metadata".to_owned(),
+                    handle: "@staleA".to_owned(),
+                    avatar: String::new(),
+                },
+                epoch_a,
+            )
+            .await;
+            (stale_invalid, stale_publish)
+        });
+
+        // Wait until A has snapshotted epoch_a, then commit fake Account B.
+        barrier.wait().await;
+        let epoch_b = {
+            let _g = login_commit_lock().lock().await;
+            save_session(
+                &store,
+                &StoredTvSession {
+                    refresh_token: "rt_fake_B".to_owned(),
+                    account: Some(TvAccount {
+                        name: "Fake B".to_owned(),
+                        handle: "@fakeb".to_owned(),
+                        avatar: String::new(),
+                    }),
+                },
+            )
+            .unwrap();
+            let ep = current_session_epoch();
+            cache_token_locked("tok_B", Some(3600), ep).await;
+            ep
+        };
+        assert!(epoch_b > epoch_a);
+        b_done.notify_one();
+
+        let (stale_invalid, stale_publish) = task_a.await.unwrap();
+        assert!(stale_invalid.is_none());
+        assert!(stale_publish.is_none());
+
+        // Account B's session, token, and metadata MUST remain completely intact!
+        let st = status(&store);
+        assert!(st.connected);
+        assert_eq!(st.account.as_ref().map(|a| a.name.as_str()), Some("Fake B"));
+        assert_eq!(load_session(&store).unwrap().refresh_token, "rt_fake_B");
+        {
+            let guard = tv_token_cache().read().await;
+            let (tok, _, _, cached_ep) = guard.as_ref().unwrap();
+            assert_eq!(tok, "tok_B");
+            assert_eq!(*cached_ep, epoch_b);
+        }
+
+        // Same-epoch invalid_grant MUST clear the session & token cleanly.
+        {
+            let _g = login_commit_lock().lock().await;
+            let res = apply_refresh_outcome_locked(&store, epoch_b, false, true, None, None).await;
+            assert!(res.is_none());
+        }
+        assert!(!status(&store).connected);
+        assert!(tv_token_cache().read().await.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn yt_toggle_favorite_persists_like_and_unlike_without_schema_change() {
+        let dir = std::env::temp_dir().join(format!("dmusic-yt-fav-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("dmusic.sqlite3")).unwrap();
+        let track = crate::model::Track {
+            id: "yt:dQw4w9WgXcQ".to_owned(),
+            title: "Test YT Video".to_owned(),
+            artist: "Test Channel".to_owned(),
+            image: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".to_owned(),
+            duration: 212,
+            album: "YouTube".to_owned(),
+        };
+        store.upsert_tracks(std::slice::from_ref(&track)).unwrap();
+        let liked = store
+            .change(crate::store::LibraryAction::Favorite {
+                id: track.id.clone(),
+                enabled: true,
+            })
+            .unwrap();
+        assert!(liked.favorites.contains(&track.id));
+        let unliked = store
+            .change(crate::store::LibraryAction::Favorite {
+                id: track.id.clone(),
+                enabled: false,
+            })
+            .unwrap();
+        assert!(!unliked.favorites.contains(&track.id));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

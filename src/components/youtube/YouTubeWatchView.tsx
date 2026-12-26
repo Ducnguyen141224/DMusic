@@ -57,6 +57,10 @@ export function YouTubeWatchView({
   onSignIn,
   suppressLiveChat = false,
   onNotify,
+  chatDraft = "",
+  onChatDraftChange,
+  chatSending = false,
+  onChatSend,
   upNext,
   deArrowEnabled,
   deArrowMap,
@@ -101,6 +105,10 @@ export function YouTubeWatchView({
   onSignIn?: () => void;
   suppressLiveChat?: boolean;
   onNotify: (msg: string) => void;
+  chatDraft?: string;
+  onChatDraftChange?: (text: string) => void;
+  chatSending?: boolean;
+  onChatSend?: (text: string) => Promise<void>;
   upNext: YtVideo[];
   deArrowEnabled: boolean;
   deArrowMap: Record<string, { title?: string; thumbnailTime?: number; thumbnailUrl?: string }>;
@@ -125,6 +133,10 @@ export function YouTubeWatchView({
               variant="mobile-portrait"
               onSignIn={onSignIn}
               onNotify={onNotify}
+              draftValue={chatDraft}
+              onDraftChange={onChatDraftChange}
+              sendingExternal={chatSending}
+              onSendMessage={onChatSend}
             />
           )}
           {isMobile && chapters.length > 0 && (
@@ -385,6 +397,10 @@ export function YouTubeWatchView({
             canSend={tvConnected}
             onSignIn={onSignIn}
             onNotify={onNotify}
+            draftValue={chatDraft}
+            onDraftChange={onChatDraftChange}
+            sendingExternal={chatSending}
+            onSendMessage={onChatSend}
           />
         )}
 

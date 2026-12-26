@@ -392,8 +392,28 @@ fn yt_tv_cancel_login(attempt_id: Option<u64>) -> u64 {
 }
 
 #[tauri::command]
-async fn yt_tv_disconnect(store: State<'_, Store>) -> Result<()> {
-    yt_tv::disconnect(&store).await
+async fn yt_tv_disconnect(yt: State<'_, YouTube>, store: State<'_, Store>) -> Result<()> {
+    yt_tv::disconnect(&store).await?;
+    yt.clear_avatar_cache().await;
+    Ok(())
+}
+
+#[tauri::command]
+fn yt_toggle_favorite(
+    store: State<'_, Store>,
+    track: Track,
+    enabled: bool,
+) -> Result<Library> {
+    if crate::model::video_id(&track.id).is_none() || !track.id.starts_with("yt:") {
+        return Err(AppError::InvalidInput);
+    }
+    if enabled {
+        store.upsert_tracks(std::slice::from_ref(&track))?;
+    }
+    store.change(crate::store::LibraryAction::Favorite {
+        id: track.id,
+        enabled,
+    })
 }
 
 #[tauri::command]
@@ -1009,6 +1029,7 @@ pub fn run() {
             yt_tv_poll_login,
             yt_tv_cancel_login,
             yt_tv_disconnect,
+            yt_toggle_favorite,
             yt_legacy_oauth_status,
             yt_legacy_oauth_disconnect,
             yt_tv_sync_channels,
