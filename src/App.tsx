@@ -93,7 +93,7 @@ import { AudioSpectrum } from "./components/AudioSpectrum";
 import { Artwork } from "./components/Artwork";
 import { playbackTimeStore, youtubeTimeStore, usePlaybackTime } from "./playbackTime";
 import type { YouTubePlaybackControls, YouTubePlaybackState } from "./youtubePlayback";
-import { enqueueNativePlaybackWrite } from "./androidPlaybackLifecycle";
+import { androidSleepFence, enqueueNativePlaybackWrite } from "./androidPlaybackLifecycle";
 import {
   configureLimiterNode,
   getMusicRoutingMode,
@@ -606,6 +606,9 @@ export default function App() {
   });
   const liveQueue = useRef<QueueEntry[]>(queue);
   liveQueue.current = queue;
+  const favoritesRef = useRef<string[]>(favorites);
+  favoritesRef.current = favorites;
+  const pendingNativeRadioSyncRef = useRef<number | null>(null);
   const nativeError = useRef("");
   const recordedTrack = useRef<string | null>(null);
   const recorded30sTrack = useRef<string | null>(null);
@@ -1711,6 +1714,10 @@ export default function App() {
     const listenedSec = Math.round(heard.current.total);
     if (listenedSec < 1 && !completed) return;
     const earlySkip = !completed && listenedSec >= 1 && listenedSec < 10;
+    const shouldCountPlay = recordedTrack.current !== current.id;
+    if (shouldCountPlay && (listenedSec >= 5 || completed)) {
+      recordedTrack.current = current.id;
+    }
     void backend
       .recordPlayEvent({
         track: current,
@@ -1720,6 +1727,7 @@ export default function App() {
         completed,
         earlySkip,
         hourBucket: new Date().getHours(),
+        countPlay: shouldCountPlay,
       })
       .catch(() => {});
   }
@@ -1750,23 +1758,34 @@ export default function App() {
         if (!replaceAfterSeed && !cur.playQueue.some((t) => t.id === seed.id)) return;
         const nextQ = replaceAfterSeed
           ? appendRadioTracks(
-              initQueue([seed], seed.id, {
-                shuffle: cur.shuffle,
-                repeatMode: cur.repeatMode,
-                autoRadio: cur.autoRadio,
-                discoveryMode: false,
-              }),
+              initQueue(
+                [
+                  seed,
+                  ...cur.playQueue.filter((t, idx) => idx > 0 && t.id !== seed.id),
+                ],
+                seed.id,
+                {
+                  shuffle: cur.shuffle,
+                  repeatMode: cur.repeatMode,
+                  autoRadio: cur.autoRadio,
+                  discoveryMode: false,
+                },
+              ),
               additions,
             )
           : appendRadioTracks(cur, additions);
         if (nextQ === cur) return;
         commitQueueState(nextQ, false);
-        if (android && nativeReady.current && requestGeneration === pendingPlayback.current && nativeReady.current === seed.id) {
-          void enqueueNativePlaybackWrite(async () => {
-            if (requestGeneration !== pendingPlayback.current || nativeReady.current !== seed.id ||
-                playbackSourceRef.current !== "music") return;
-            await backend.startPlayer(nextQ.playQueue, seed.id, true);
-          }).catch(() => {});
+        if (android && requestGeneration === pendingPlayback.current) {
+          if (nativeReady.current === seed.id) {
+            void enqueueNativePlaybackWrite(async () => {
+              if (requestGeneration !== pendingPlayback.current || nativeReady.current !== seed.id ||
+                  playbackSourceRef.current !== "music") return;
+              await backend.startPlayer(nextQ.playQueue, seed.id, true);
+            }).catch(() => {});
+          } else if (!nativeReady.current) {
+            pendingNativeRadioSyncRef.current = requestGeneration;
+          }
         }
       })
       .catch(() => {})
@@ -2339,15 +2358,25 @@ export default function App() {
 
     if (android) {
       const playlist = shouldStartRadio ? [track] : nextQueueState.playQueue;
+      const sleepEpoch = androidSleepFence.capture();
+      pendingNativeRadioSyncRef.current = null;
       nativeReady.current = "";
       nativeStarting.current = true;
       void enqueueNativePlaybackWrite(async () => {
         if (request !== pendingPlayback.current) return;
         try {
-          await backend.startPlayer(playlist, track.id);
+          await backend.startPlayer(playlist, track.id, false, { sleepEpoch, volume });
           if (request !== pendingPlayback.current) return;
           nativeReady.current = track.id;
           setCurrent({ ...track, url: "native:player" });
+          if (pendingNativeRadioSyncRef.current === request) {
+            pendingNativeRadioSyncRef.current = null;
+            const latestQueue = queueStateRef.current.playQueue;
+            if (latestQueue.length > playlist.length) {
+              await backend.startPlayer(latestQueue, track.id, true);
+              if (request !== pendingPlayback.current) return;
+            }
+          }
           await backend.player("options", {
             shuffle: false,
             repeat: nextQueueState.repeatMode === "one",
@@ -2396,13 +2425,16 @@ export default function App() {
   }
 
   async function playResolved(track: Track, request: number, deck: "A" | "B" = activeDeckRef.current) {
+    const intent = ++desktopPlayIntent.current;
+    const isStale = () =>
+      request !== pendingPlayback.current || intent !== desktopPlayIntent.current;
     try {
       ensureWebAudio(deck);
       const resume = audioCtxRef.current?.resume();
       const src = await backend.playback(track.id);
       await resume;
       const player = getDeckEl(deck);
-      if (request !== pendingPlayback.current || !player) return;
+      if (isStale() || !player) return;
       setCurrent({ ...track, url: src });
       // Keep one owner of the media source. React must not rewrite src while play() waits.
       player.crossOrigin = "anonymous";
@@ -2413,9 +2445,9 @@ export default function App() {
         deck,
         isHls,
         undefined,
-        () => request !== pendingPlayback.current,
+        isStale,
       );
-      if (!attached || request !== pendingPlayback.current || !player) return;
+      if (!attached || isStale() || !player) return;
       player.volume = volume;
       await player.play();
 
@@ -2464,11 +2496,18 @@ export default function App() {
       return;
     }
     try {
-      const files = (await backend.pick()).map(decorate);
+      const picked = await backend.pick();
+      const files = (picked?.tracks ?? []).map(decorate);
       if (!files.length) return;
       applyLibrary(await backend.library());
       choose(files[0], files);
       navigate("local");
+      if (picked.skippedCap > 0 || picked.failedCount > 0) {
+        const parts = [`Đã thêm ${files.length} tệp âm thanh`];
+        if (picked.skippedCap > 0) parts.push(`bỏ qua ${picked.skippedCap} tệp vượt giới hạn 100`);
+        if (picked.failedCount > 0) parts.push(`${picked.failedCount} tệp không đọc được`);
+        showNotice(`${parts.join(" · ")}.`);
+      }
     } catch (error) {
       showNotice(backendMessage(error));
     }
@@ -2523,6 +2562,8 @@ export default function App() {
       return;
     if (heard.current.total >= 30 && recorded30sTrack.current !== current.id) {
       recorded30sTrack.current = current.id;
+      const shouldCountPlay = recordedTrack.current !== current.id;
+      if (shouldCountPlay) recordedTrack.current = current.id;
       void backend
         .recordPlayEvent({
           track: current,
@@ -2532,6 +2573,7 @@ export default function App() {
           completed: false,
           earlySkip: false,
           hourBucket: new Date().getHours(),
+          countPlay: shouldCountPlay,
         })
         .catch(() => {});
     }
@@ -2927,16 +2969,17 @@ export default function App() {
           image: ytPlayback.image,
           duration: ytPlayback.duration || 0,
         };
-        const enabled = !favoritesSet.has(ytTrack.id);
         if (native) {
-          void backend
-            .ytToggleFavorite(ytTrack, enabled)
-            .then((lib) => {
-              setFavorites(lib.favorites);
-              setPlaylists(lib.playlists);
-            })
-            .catch((e) => showNotice(backendMessage(e)));
+          const task = libraryWrites.current.then(async () => {
+            const enabled = !favoritesRef.current.includes(ytTrack.id);
+            const lib = await backend.ytToggleFavorite(ytTrack, enabled);
+            applyLibrary(lib);
+          });
+          libraryWrites.current = task.catch((e) => {
+            showNotice(backendMessage(e));
+          });
         } else {
+          const enabled = !favoritesRef.current.includes(ytTrack.id);
           setFavorites((prev) =>
             enabled
               ? prev.includes(ytTrack.id) ? prev : [...prev, ytTrack.id]
@@ -3646,8 +3689,13 @@ export default function App() {
                       className="popover-action-btn"
                       onClick={() => {
                         setOpenTrackMenu(null);
-                        commitQueueState(appendManualTrack(queueStateRef.current, track), true);
-                        showNotice("Đã thêm vào hàng đợi.");
+                        const nextQ = appendManualTrack(queueStateRef.current, track);
+                        if (nextQ === queueStateRef.current) {
+                          showNotice("Bài hát đã có trong hàng đợi.");
+                        } else {
+                          commitQueueState(nextQ, true);
+                          showNotice("Đã thêm vào hàng đợi.");
+                        }
                       }}
                     >
                       <ListMusic size={15} /> Thêm vào hàng đợi

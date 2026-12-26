@@ -359,6 +359,10 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
             val player: Player = PlaybackService.instance?.currentPlayer() ?: controller
             PlaybackService.lastError = ""
             val update = args.optBoolean("update", false)
+            if (!update && !PlaybackService.allowsPlaybackIntent(args.optLong("sleepEpoch", -1L))) {
+                invoke.resolve(JSObject().put("started", false).put("sleepEpoch", PlaybackService.sleepEpoch))
+                return@withPlayer
+            }
             val target = if (update) player.currentMediaItem?.mediaId ?: id else id
             // A radio response can arrive after a widget has selected another
             // track. Never replace that newer selection with the old seed.
@@ -405,13 +409,21 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
             } else {
                 PlaybackService.instance?.cycleEnded = false
             }
+            val prevVolume = player.volume
             player.setMediaItems(items, startIndex, position)
             player.setPlaybackSpeed(1.0f)
-            player.volume = 1.0f
+            if (!update && args.has("volume")) {
+                val reqVol = args.optDouble("volume", prevVolume.toDouble())
+                if (reqVol.isFinite()) {
+                    player.volume = reqVol.toFloat().coerceIn(0f, 1f)
+                }
+            } else {
+                player.volume = prevVolume
+            }
             player.prepare()
             player.playWhenReady = playing
             DMusicWidget.updateAll(activity, player)
-            invoke.resolve()
+            invoke.resolve(JSObject().put("started", true).put("sleepEpoch", PlaybackService.sleepEpoch))
         }
     }
     @Command

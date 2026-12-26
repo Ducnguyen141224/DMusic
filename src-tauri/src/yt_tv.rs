@@ -420,6 +420,9 @@ pub async fn status_with_profile(http: &Client, store: &Store) -> TvStatus {
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(60));
             if still_needs && !cooling_down {
                 if let Some((tok, tok_epoch)) = current_access_token_with_epoch(http, store).await {
+                    if current_session_epoch() != start_epoch {
+                        return status(store);
+                    }
                     if let Some(acct) = fetch_account_info(http, &tok, tok_epoch).await {
                         if current_session_epoch() != start_epoch {
                             return status(store);
@@ -431,9 +434,13 @@ pub async fn status_with_profile(http: &Client, store: &Store) -> TvStatus {
                             *account_probe_backoff().write().await = Some(Instant::now());
                         }
                         st.account = Some(acct);
-                    } else if current_session_epoch() == start_epoch {
+                    } else if current_session_epoch() != start_epoch {
+                        return status(store);
+                    } else {
                         *account_probe_backoff().write().await = Some(Instant::now());
                     }
+                } else if current_session_epoch() != start_epoch {
+                    return status(store);
                 }
             }
         }
@@ -891,6 +898,13 @@ async fn tv_post(
         .map_err(|_| AppError::ProviderUnavailable)
 }
 
+fn ensure_same_session_epoch(initial_epoch: u64, current_epoch: u64) -> Result<()> {
+    if current_epoch != initial_epoch {
+        return Err(AppError::AuthRequired);
+    }
+    Ok(())
+}
+
 async fn tv_post_authed(http: &Client, store: &Store, endpoint: &str, body: Value) -> Result<Value> {
     let (token, tok_epoch) = current_access_token_with_epoch(http, store)
         .await
@@ -900,6 +914,7 @@ async fn tv_post_authed(http: &Client, store: &Store, endpoint: &str, body: Valu
             let (fresh, fresh_epoch) = current_access_token_with_epoch(http, store)
                 .await
                 .ok_or(AppError::AuthRequired)?;
+            ensure_same_session_epoch(tok_epoch, fresh_epoch)?;
             tv_post(http, &fresh, fresh_epoch, endpoint, body).await
         }
         other => other,
@@ -957,6 +972,7 @@ async fn web_browse_authed(http: &Client, store: &Store, body: Value) -> Result<
             let (fresh, fresh_epoch) = current_access_token_with_epoch(http, store)
                 .await
                 .ok_or(AppError::AuthRequired)?;
+            ensure_same_session_epoch(tok_epoch, fresh_epoch)?;
             tv_post_web(http, &fresh, fresh_epoch, "browse", body).await
         }
         other => other,
@@ -1597,6 +1613,27 @@ pub async fn tv_history(
     })
 }
 
+async fn commit_synced_subscriptions(
+    store: &Store,
+    start_epoch: u64,
+    extracted: &[Subscription],
+) -> Result<Vec<Subscription>> {
+    let _commit_guard = login_commit_lock().lock().await;
+    if current_session_epoch() != start_epoch {
+        return Err(AppError::AuthRequired);
+    }
+    if extracted.is_empty() {
+        return store.list_subscriptions();
+    }
+    let result = store.import_subscriptions(extracted)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let _ = store.set_setting(SYNCED_SETTING_KEY, &now.into());
+    Ok(result)
+}
+
 pub async fn sync_subscriptions(http: &Client, store: &Store) -> Result<Vec<Subscription>> {
     let start_epoch = current_session_epoch();
     let resp = tv_browse_authed(http, store, json!({ "browseId": "FEsubscriptions" })).await?;
@@ -1614,20 +1651,8 @@ pub async fn sync_subscriptions(http: &Client, store: &Store) -> Result<Vec<Subs
             }
         }
     }
-    if current_session_epoch() != start_epoch {
-        return Err(AppError::AuthRequired);
-    }
     let extracted = parse_tv_subscribed_channels(&resp);
-    if extracted.is_empty() {
-        return store.list_subscriptions();
-    }
-    let result = store.import_subscriptions(&extracted)?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let _ = store.set_setting(SYNCED_SETTING_KEY, &now.into());
-    Ok(result)
+    commit_synced_subscriptions(store, start_epoch, &extracted).await
 }
 
 // ───────────────────────── JSON / Protobuf Parsers ─────────────────────────
@@ -2652,6 +2677,71 @@ mod tests {
             })
             .unwrap();
         assert!(!unliked.favorites.contains(&track.id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn o01_retry_aborts_on_cross_account_epoch_change() {
+        assert!(ensure_same_session_epoch(7, 7).is_ok());
+        assert!(matches!(
+            ensure_same_session_epoch(7, 8),
+            Err(AppError::AuthRequired)
+        ));
+    }
+
+    #[tokio::test]
+    async fn o04_sync_subscriptions_commit_rejects_stale_epoch_under_lock() {
+        let dir = std::env::temp_dir().join(format!("dmusic-sync-epoch-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("dmusic.sqlite3")).unwrap();
+
+        let epoch_a = {
+            let _g = login_commit_lock().lock().await;
+            save_session(
+                &store,
+                &StoredTvSession {
+                    refresh_token: "rt_a".to_owned(),
+                    account: None,
+                },
+            )
+            .unwrap();
+            current_session_epoch()
+        };
+        let epoch_b = {
+            let _g = login_commit_lock().lock().await;
+            save_session(
+                &store,
+                &StoredTvSession {
+                    refresh_token: "rt_b".to_owned(),
+                    account: None,
+                },
+            )
+            .unwrap();
+            current_session_epoch()
+        };
+        assert!(epoch_b > epoch_a);
+
+        let sub_a = Subscription {
+            channel_id: "UCaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            name: "Channel A".to_owned(),
+            avatar: String::new(),
+            handle: String::new(),
+            subscribed_at: 1,
+        };
+        let res = commit_synced_subscriptions(&store, epoch_a, &[sub_a]).await;
+        assert!(matches!(res, Err(AppError::AuthRequired)));
+        assert!(store.list_subscriptions().unwrap().is_empty());
+
+        let sub_b = Subscription {
+            channel_id: "UCbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+            name: "Channel B".to_owned(),
+            avatar: String::new(),
+            handle: String::new(),
+            subscribed_at: 2,
+        };
+        let ok = commit_synced_subscriptions(&store, epoch_b, &[sub_b]).await.unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].channel_id, "UCbbbbbbbbbbbbbbbbbbbbbb");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

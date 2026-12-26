@@ -77,6 +77,7 @@ test("Item 2a: late error from startTvLogin A after B started does NOT stop B po
     Math,
     tvPollGenRef: { current: 0 },
     tvActiveAttemptSeqRef: { current: 0 },
+    tvReconciledAttemptRef: { current: null },
     tvPollInFlightRef: { current: null },
     tvLoginEpochRef: { current: null },
     tvPollTimerRef: { current: null },
@@ -132,6 +133,7 @@ test("Item 2b: cancelTvLogin after DB commit reconciles backend connected state"
     Array,
     tvPollGenRef: { current: 0 },
     tvActiveAttemptSeqRef: { current: 0 },
+    tvReconciledAttemptRef: { current: null },
     tvPollInFlightRef: { current: null },
     tvLoginEpochRef: { current: null },
     tvPollTimerRef: { current: null },
@@ -341,6 +343,7 @@ test("Item 5: @handle vs canonical UC... alias rejects stale overwrite and prune
     channelGlobalSeqRef: { current: 0 },
     channelAliasRef: { current: new Map() },
     channelAppliedSeqRef: { current: new Map() },
+    channelInFlightRef: { current: new Map() },
     pruneChannelMap: (map, max = 32) => {
       if (map.size <= max) return;
       const drop = map.size - max;
@@ -529,29 +532,40 @@ test("Item 9: App widget heart toggleFavorite toggles real yt: ID both like and 
   const ctx = {
     ytActive: true,
     ytPlayback: { id: "yt:dQw4w9WgXcQ", title: "Clip", artist: "Artist", image: "", duration: 200 },
+    favoritesRef: { current: favorites },
     favoritesSet: new Set(favorites),
+    libraryWrites: { current: Promise.resolve() },
     native: true,
     current: { id: "idle" },
-    setFavorites: (f) => { favorites = typeof f === "function" ? f(favorites) : f; ctx.favoritesSet = new Set(favorites); },
+    applyLibrary: (lib) => {
+      favorites = lib.favorites;
+      ctx.favoritesRef.current = favorites;
+      ctx.favoritesSet = new Set(favorites);
+    },
+    setFavorites: (f) => {
+      favorites = typeof f === "function" ? f(favorites) : f;
+      ctx.favoritesRef.current = favorites;
+      ctx.favoritesSet = new Set(favorites);
+    },
     setPlaylists: () => {},
     showNotice: () => {},
     backendMessage: (e) => String(e),
     backend: {
       ytToggleFavorite: async (track, enabled) => {
         calls.push({ id: track.id, enabled });
-        return { favorites: enabled ? [track.id] : [], playlists: [] };
+        return { favorites: enabled ? [track.id] : [], playlists: [], tracks: [] };
       },
     },
   };
   vm.runInNewContext(code, ctx);
 
   ctx.obj.toggleFavorite(); // LIKE
-  await new Promise((r) => setImmediate(r));
+  await ctx.libraryWrites.current;
   assert.deepEqual(calls, [{ id: "yt:dQw4w9WgXcQ", enabled: true }]);
   assert.deepEqual(favorites, ["yt:dQw4w9WgXcQ"]);
 
   ctx.obj.toggleFavorite(); // UNLIKE
-  await new Promise((r) => setImmediate(r));
+  await ctx.libraryWrites.current;
   assert.deepEqual(calls, [
     { id: "yt:dQw4w9WgXcQ", enabled: true },
     { id: "yt:dQw4w9WgXcQ", enabled: false },

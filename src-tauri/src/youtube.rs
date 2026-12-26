@@ -166,7 +166,9 @@ pub struct YouTube {
     http: Client,
     gate: Mutex<std::time::Instant>,
     avatar_cache: Arc<tokio::sync::RwLock<Option<HashMap<String, CachedVideoOwner>>>>,
-    avatar_cache_dirty: Arc<std::sync::atomic::AtomicBool>,
+    avatar_cache_epoch: Arc<std::sync::atomic::AtomicU64>,
+    avatar_cache_version: Arc<std::sync::atomic::AtomicU64>,
+    avatar_cache_persisted_version: Arc<std::sync::atomic::AtomicU64>,
     avatar_inflight: Arc<std::sync::Mutex<HashSet<String>>>,
     app_handle: Arc<std::sync::Mutex<Option<tauri::AppHandle>>>,
 }
@@ -1833,7 +1835,9 @@ impl YouTube {
             http,
             gate: Mutex::new(std::time::Instant::now()),
             avatar_cache: Arc::new(tokio::sync::RwLock::new(None)),
-            avatar_cache_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            avatar_cache_epoch: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+            avatar_cache_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            avatar_cache_persisted_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             avatar_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
             app_handle: Arc::new(std::sync::Mutex::new(None)),
         })
@@ -1849,9 +1853,14 @@ impl YouTube {
         {
             let mut guard = self.avatar_cache.write().await;
             *guard = None;
+            self.avatar_cache_epoch
+                .store(u64::MAX, std::sync::atomic::Ordering::Release);
+            let cur_ver = self
+                .avatar_cache_version
+                .load(std::sync::atomic::Ordering::Acquire);
+            self.avatar_cache_persisted_version
+                .store(cur_ver, std::sync::atomic::Ordering::Release);
         }
-        self.avatar_cache_dirty
-            .store(false, std::sync::atomic::Ordering::Release);
         if let Ok(mut inflight) = self.avatar_inflight.lock() {
             inflight.clear();
         }
@@ -2267,11 +2276,24 @@ fn parse_next_video_owner(json: &serde_json::Value) -> Option<CachedVideoOwner> 
 }
 
 impl YouTube {
-    async fn seed_avatar_cache(&self, store: &Store, expected_epoch: u64) -> HashMap<String, CachedVideoOwner> {
+    async fn seed_avatar_cache(
+        &self,
+        store: &Store,
+        expected_epoch: u64,
+    ) -> (HashMap<String, CachedVideoOwner>, u64) {
         {
             let guard = self.avatar_cache.read().await;
             if let Some(m) = guard.as_ref() {
-                return m.clone();
+                if self
+                    .avatar_cache_epoch
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == expected_epoch
+                {
+                    let ver = self
+                        .avatar_cache_version
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    return (m.clone(), ver);
+                }
             }
         }
         let seeded: HashMap<String, CachedVideoOwner> = store
@@ -2281,17 +2303,55 @@ impl YouTube {
             .and_then(|(raw, _)| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
         if yt_tv::current_session_epoch() != expected_epoch {
-            return HashMap::new();
+            return (HashMap::new(), 0);
         }
         let mut guard = self.avatar_cache.write().await;
         if let Some(existing) = guard.as_ref() {
-            return existing.clone();
+            if self
+                .avatar_cache_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                == expected_epoch
+            {
+                let ver = self
+                    .avatar_cache_version
+                    .load(std::sync::atomic::Ordering::Acquire);
+                return (existing.clone(), ver);
+            }
         }
         if yt_tv::current_session_epoch() != expected_epoch {
-            return HashMap::new();
+            return (HashMap::new(), 0);
         }
         *guard = Some(seeded.clone());
-        seeded
+        self.avatar_cache_epoch
+            .store(expected_epoch, std::sync::atomic::Ordering::Release);
+        let ver = self
+            .avatar_cache_version
+            .load(std::sync::atomic::Ordering::Acquire);
+        self.avatar_cache_persisted_version
+            .store(ver, std::sync::atomic::Ordering::Release);
+        (seeded, ver)
+    }
+
+    fn persist_avatar_snapshot_if_dirty(
+        &self,
+        store: &Store,
+        start_epoch: u64,
+        owner_snapshot: &HashMap<String, CachedVideoOwner>,
+        snapshot_ver: u64,
+    ) {
+        let persisted = self
+            .avatar_cache_persisted_version
+            .load(std::sync::atomic::Ordering::Acquire);
+        if snapshot_ver > persisted && yt_tv::current_session_epoch() == start_epoch {
+            if let Ok(raw) = serde_json::to_string(owner_snapshot) {
+                if yt_tv::current_session_epoch() == start_epoch
+                    && store.cache_put_raw(TV_AVATAR_MAP_KEY, &raw).is_ok()
+                {
+                    self.avatar_cache_persisted_version
+                        .fetch_max(snapshot_ver, std::sync::atomic::Ordering::AcqRel);
+                }
+            }
+        }
     }
 
     async fn enrich_tv_videos(&self, store: &Store, videos: &mut [YtVideo]) {
@@ -2300,22 +2360,12 @@ impl YouTube {
         }
         let start_epoch = yt_tv::current_session_epoch();
         let subs = store.list_subscriptions().unwrap_or_default();
-        let owner_snapshot = self.seed_avatar_cache(store, start_epoch).await;
+        let (owner_snapshot, snapshot_ver) = self.seed_avatar_cache(store, start_epoch).await;
         if yt_tv::current_session_epoch() != start_epoch {
             return;
         }
         apply_cached_owners(videos, &subs, &owner_snapshot);
-
-        // Persist background enrichments lazily on subsequent feed calls while session epoch matches.
-        if self
-            .avatar_cache_dirty
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-            && yt_tv::current_session_epoch() == start_epoch
-        {
-            if let Ok(raw) = serde_json::to_string(&owner_snapshot) {
-                let _ = store.cache_put_raw(TV_AVATAR_MAP_KEY, &raw);
-            }
-        }
+        self.persist_avatar_snapshot_if_dirty(store, start_epoch, &owner_snapshot, snapshot_ver);
 
         // Queue missing avatars in the background with global in-flight dedup so feeds never stall.
         let mut targets: Vec<(String, String)> = Vec::new();
@@ -2346,7 +2396,8 @@ impl YouTube {
 
         let http = self.http.clone();
         let cache = self.avatar_cache.clone();
-        let dirty = self.avatar_cache_dirty.clone();
+        let cache_epoch = self.avatar_cache_epoch.clone();
+        let cache_version = self.avatar_cache_version.clone();
         let inflight = self.avatar_inflight.clone();
         let app_handle = self.app_handle.clone();
         tokio::spawn(async move {
@@ -2450,7 +2501,8 @@ impl YouTube {
                             map.remove(&k);
                         }
                     }
-                    dirty.store(true, std::sync::atomic::Ordering::Release);
+                    cache_epoch.store(start_epoch, std::sync::atomic::Ordering::Release);
+                    cache_version.fetch_add(1, std::sync::atomic::Ordering::Release);
                 }
                 if yt_tv::current_session_epoch() != start_epoch {
                     return;
@@ -2471,20 +2523,12 @@ impl YouTube {
         }
         let start_epoch = yt_tv::current_session_epoch();
         let subs = store.list_subscriptions().unwrap_or_default();
-        let owner_snapshot = self.seed_avatar_cache(store, start_epoch).await;
+        let (owner_snapshot, snapshot_ver) = self.seed_avatar_cache(store, start_epoch).await;
         if yt_tv::current_session_epoch() != start_epoch {
             return;
         }
         apply_cached_owners(videos, &subs, &owner_snapshot);
-        if self
-            .avatar_cache_dirty
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-            && yt_tv::current_session_epoch() == start_epoch
-        {
-            if let Ok(raw) = serde_json::to_string(&owner_snapshot) {
-                let _ = store.cache_put_raw(TV_AVATAR_MAP_KEY, &raw);
-            }
-        }
+        self.persist_avatar_snapshot_if_dirty(store, start_epoch, &owner_snapshot, snapshot_ver);
     }
 
     pub async fn home_feed(&self, store: &Store, refresh: bool) -> Result<YtFeedResult> {
@@ -2623,7 +2667,9 @@ impl YouTube {
                             http,
                             gate: Mutex::new(std::time::Instant::now()),
                             avatar_cache: Arc::new(tokio::sync::RwLock::new(None)),
-                            avatar_cache_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                            avatar_cache_epoch: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+                            avatar_cache_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                            avatar_cache_persisted_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                             avatar_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
                             app_handle: Arc::new(std::sync::Mutex::new(None)),
                         };
@@ -5141,17 +5187,46 @@ mod tests {
         // Stale epoch seed must never populate RAM cache.
         yt.clear_avatar_cache().await;
         let stale_epoch = yt_tv::current_session_epoch().wrapping_sub(1);
-        let seeded_stale = yt.seed_avatar_cache(&store, stale_epoch).await;
+        let (seeded_stale, _) = yt.seed_avatar_cache(&store, stale_epoch).await;
         assert!(seeded_stale.is_empty());
         assert!(yt.avatar_cache.read().await.is_none());
 
-        // Logout clears RAM map, dirty flag, and inflight set.
-        yt.avatar_cache_dirty.store(true, std::sync::atomic::Ordering::Release);
+        // Versioned dirty tracking: persisting v1 must NOT clear a newer v2 enrichment!
+        let cur_epoch = yt_tv::current_session_epoch();
+        let v1 = yt
+            .avatar_cache_version
+            .fetch_add(1, std::sync::atomic::Ordering::Release)
+            + 1;
+        let v2 = yt
+            .avatar_cache_version
+            .fetch_add(1, std::sync::atomic::Ordering::Release)
+            + 1;
+        yt.persist_avatar_snapshot_if_dirty(&store, cur_epoch, &persisted, v1);
+        assert_eq!(
+            yt.avatar_cache_persisted_version
+                .load(std::sync::atomic::Ordering::Acquire),
+            v1
+        );
+        assert!(
+            yt.avatar_cache_version
+                .load(std::sync::atomic::Ordering::Acquire)
+                > yt.avatar_cache_persisted_version
+                    .load(std::sync::atomic::Ordering::Acquire),
+            "v2 must remain dirty after v1 persist"
+        );
+        assert_eq!(v2, v1 + 1);
+
+        // Logout clears RAM map, syncs persisted_version, and empties inflight set.
         yt.avatar_inflight.lock().unwrap().insert("c:UC1234567890abcdef1234".to_owned());
         *yt.avatar_cache.write().await = Some(persisted);
         yt.clear_avatar_cache().await;
         assert!(yt.avatar_cache.read().await.is_none());
-        assert!(!yt.avatar_cache_dirty.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            yt.avatar_cache_persisted_version
+                .load(std::sync::atomic::Ordering::Acquire),
+            yt.avatar_cache_version
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
         assert!(yt.avatar_inflight.lock().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);

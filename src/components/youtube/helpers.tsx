@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { type YtVideo } from "../../backend";
 import { art } from "../../data";
 
@@ -157,17 +157,42 @@ export function YtImage({
   className?: string;
   loading?: "lazy" | "eager";
 }) {
-  const [failed, setFailed] = useState<string>();
-  const resolved = src && src !== failed ? src : art.placeholder;
+  const [failedSrc, setFailedSrc] = useState<string>();
+  const [retryCount, setRetryCount] = useState(0);
+
+  useEffect(() => {
+    setFailedSrc(undefined);
+    setRetryCount(0);
+  }, [src]);
+
+  useEffect(() => {
+    if (!src || failedSrc !== src || retryCount >= 2) return;
+    let cancelled = false;
+    const retry = () => {
+      if (cancelled) return;
+      setRetryCount((c) => c + 1);
+      setFailedSrc(undefined);
+    };
+    const timer = window.setTimeout(retry, retryCount === 0 ? 2200 : 5000);
+    window.addEventListener("online", retry, { once: true });
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      window.removeEventListener("online", retry);
+    };
+  }, [src, failedSrc, retryCount]);
+
+  const resolved = src && src !== failedSrc ? src : art.placeholder;
   return (
     <img
+      key={`${resolved}:${retryCount}`}
       src={resolved}
       alt={alt}
       className={className}
       loading={loading}
       referrerPolicy="no-referrer"
       onError={() => {
-        if (resolved !== art.placeholder) setFailed(resolved);
+        if (resolved !== art.placeholder) setFailedSrc(resolved);
       }}
     />
   );

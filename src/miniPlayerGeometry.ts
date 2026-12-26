@@ -46,9 +46,16 @@ export function pickNearestMiniCorner(
   y: number,
   input: MiniBoundsInput,
 ): MiniCorner {
-  const cx = x + input.width / 2;
-  const cy = y + input.height / 2;
-  const horiz = cx < input.viewportWidth / 2 ? "l" : "r";
-  const vert = cy < input.viewportHeight / 2 ? "t" : "b";
-  return `${vert}${horiz}` as MiniCorner;
+  const corners: MiniCorner[] = ["tl", "tr", "bl", "br"];
+  let best: MiniCorner = "br";
+  let bestDist = Infinity;
+  for (const c of corners) {
+    const pos = miniCornerPosition(c, input);
+    const dist = Math.hypot(x - pos.x, y - pos.y);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = c;
+    }
+  }
+  return best;
 }

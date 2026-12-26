@@ -248,6 +248,7 @@ test("N02: real fetchChannelIntoState ignores stale load(false) after newer refr
     channelGlobalSeqRef: { current: 0 },
     channelAliasRef: { current: new Map() },
     channelAppliedSeqRef: { current: new Map() },
+    channelInFlightRef: { current: new Map() },
     pruneChannelMap: (map, max = 32) => {
       if (map.size <= max) return;
       const drop = map.size - max;

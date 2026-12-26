@@ -50,6 +50,7 @@ class PlaybackService : MediaSessionService() {
         var sleepEpoch: Long = 0
             private set
         fun allowsVideoIntent(observedEpoch: Long): Boolean = observedEpoch == sleepEpoch
+        fun allowsPlaybackIntent(observedEpoch: Long): Boolean = observedEpoch < 0L || observedEpoch == sleepEpoch
         var sleepUntil: Long = 0
         var lastError: String = ""
         @Volatile var selectedVideoQualityHeight: Int = 0

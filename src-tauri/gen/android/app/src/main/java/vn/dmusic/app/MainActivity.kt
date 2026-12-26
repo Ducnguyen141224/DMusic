@@ -130,8 +130,11 @@ class MainActivity : TauriActivity() {
   private var miniClosing: Boolean = false
   private var miniDragFrames: Int = 0
   private var miniSnapFrames: Int = 0
+  private var miniDroppedFrames: Int = 0
+  private var miniEventSeq: Long = 0L
+  private var pipRestoreGen: Long = 0L
   private var miniLastFrameNs: Long = 0L
-  private val miniFrameDeltasMs = ArrayList<Float>(128)
+  private val miniFrameDeltasMs = ArrayList<Float>(512)
   private val miniProgressHandler = Handler(Looper.getMainLooper())
   private val miniProgressRunnable = object : Runnable {
     override fun run() {
@@ -154,7 +157,11 @@ class MainActivity : TauriActivity() {
     if (!miniActive || miniPopup?.isShowing != true) return@FrameCallback
     if (miniLastFrameNs > 0L) {
       val dtMs = (frameTimeNanos - miniLastFrameNs) / 1_000_000f
-      if (dtMs in 1f..500f && miniFrameDeltasMs.size < 240) miniFrameDeltasMs.add(dtMs)
+      if (dtMs > 33.4f) miniDroppedFrames++
+      if (dtMs >= 0.5f) {
+        if (miniFrameDeltasMs.size >= 512) miniFrameDeltasMs.removeAt(0)
+        miniFrameDeltasMs.add(dtMs)
+      }
     }
     miniLastFrameNs = frameTimeNanos
     applyMiniPopupPosition(pendingMiniX, pendingMiniY)
@@ -488,6 +495,8 @@ class MainActivity : TauriActivity() {
         pv.scaleX = 1f
         pv.scaleY = 1f
         pv.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+        inlineZoomScale = -1f
+        inlineFillZoom = null
         val pvp = (pv.layoutParams as? FrameLayout.LayoutParams)
           ?: FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
         pvp.width = FrameLayout.LayoutParams.MATCH_PARENT
@@ -504,17 +513,52 @@ class MainActivity : TauriActivity() {
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.systemBars())
       }
-      // Restore cached non-PiP geometry AFTER Activity exits PINNED bounds so PopupWindow anchors cleanly at 1080x2400.
+      // Single restore owner after PiP: wait for WebView/decor layout to exit PINNED bounds (with generation guard).
+      val gen = ++pipRestoreGen
       val spec = lastInlineSpec
+      val notifyExit = Runnable {
+        pipExitNotifyRunnable = null
+        if (!isFinishing && !isDestroyed && !inPipMode && gen == pipRestoreGen) {
+          findWebView(window.decorView)?.evaluateJavascript(
+            "document.documentElement.classList.remove('yt-in-pip');window.dispatchEvent(new CustomEvent('dmusic-pip-changed', { detail: { inPip: false } }))",
+            null
+          )
+        }
+      }
       if (spec != null && spec.visible) {
         if (spec.miniMode) {
-          window.decorView.postDelayed({
-            if (!isFinishing && !isDestroyed && !inPipMode && lastInlineSpec?.miniMode == true) {
-              setInlineVideoSurface(lastInlineSpec!!)
+          val decor = window.decorView
+          var restored = false
+          val doRestore = {
+            if (!restored && !isFinishing && !isDestroyed && !inPipMode && gen == pipRestoreGen) {
+              restored = true
+              val latest = lastInlineSpec
+              if (latest != null && latest.visible && latest.miniMode) {
+                setInlineVideoSurface(latest)
+              }
+              notifyExit.run()
             }
-          }, 140L)
+          }
+          val layoutListener = object : View.OnLayoutChangeListener {
+            override fun onLayoutChange(v: View?, l: Int, t: Int, r: Int, b: Int, ol: Int, ot: Int, or: Int, ob: Int) {
+              val w = (r - l)
+              val h = (b - t)
+              if (w > 650 || h > 650) {
+                decor.removeOnLayoutChangeListener(this)
+                doRestore()
+              }
+            }
+          }
+          decor.addOnLayoutChangeListener(layoutListener)
+          pipExitNotifyRunnable = Runnable {
+            decor.removeOnLayoutChangeListener(layoutListener)
+            doRestore()
+          }
+          decor.postDelayed(pipExitNotifyRunnable!!, 260L)
         } else {
           setInlineVideoSurface(spec)
+          pipExitNotifyRunnable = notifyExit
+          window.decorView.post(notifyExit)
         }
       } else {
         inlineSurfaceActive = false
@@ -522,18 +566,9 @@ class MainActivity : TauriActivity() {
         dismissMiniPopupImmediate()
         inlineVideoSlot?.visibility = View.GONE
         inlinePlayerView?.player = null
+        pipExitNotifyRunnable = notifyExit
+        window.decorView.post(notifyExit)
       }
-      val notifyExit = Runnable {
-        pipExitNotifyRunnable = null
-        if (!isFinishing && !isDestroyed && !inPipMode) {
-          findWebView(window.decorView)?.evaluateJavascript(
-            "document.documentElement.classList.remove('yt-in-pip');window.dispatchEvent(new CustomEvent('dmusic-pip-changed', { detail: { inPip: false } }))",
-            null
-          )
-        }
-      }
-      pipExitNotifyRunnable = notifyExit
-      window.decorView.post(notifyExit)
     }
   }
 
@@ -546,9 +581,21 @@ class MainActivity : TauriActivity() {
     }
     window.decorView.postDelayed({
       if (miniActive && miniPopup?.isShowing == true && !inPipMode) {
-        val (nx, ny) = computeMiniCornerOrigin(miniCorner)
+        // Rebase/cancel any active drag across rotation so origin never goes stale (M09).
+        if (miniChoreographerScheduled) {
+          Choreographer.getInstance().removeFrameCallback(miniFrameCallback)
+          miniChoreographerScheduled = false
+        }
+        miniDragging = false
         miniSnapAnimator?.cancel()
-        applyMiniPopupPosition(nx, ny)
+        miniSnapAnimator = null
+        val spec = lastInlineSpec
+        if (spec != null && spec.miniMode) {
+          showOrUpdateMiniPopup(spec)
+        } else {
+          val (nx, ny) = computeMiniCornerOrigin(miniCorner)
+          applyMiniPopupPosition(nx, ny)
+        }
       }
       findWebView(window.decorView)?.evaluateJavascript(
         "window.dispatchEvent(new CustomEvent('dmusic-orientation-changed', { detail: { orientation: ${newConfig.orientation} } }))",
@@ -811,13 +858,37 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  private fun measureMiniSurfaceRelativeOffsetPx(): Int {
+    val c = miniContainer ?: return 0
+    val pv = miniPlayerView ?: return 0
+    val cLoc = IntArray(2)
+    val pLoc = IntArray(2)
+    c.getLocationInWindow(cLoc)
+    pv.getLocationInWindow(pLoc)
+    return maxOf(abs(pLoc[0] - cLoc[0]), abs(pLoc[1] - cLoc[1]))
+  }
+
+  private fun computeResponsiveMiniSize(vw: Int, vh: Int, density: Float): Pair<Int, Int> {
+    val marginX = (10f * density).roundToInt()
+    val maxW = (vw - marginX * 2).coerceAtLeast(1)
+    val capW = if (vw < (340f * density).roundToInt()) (vw * 0.72f).roundToInt().coerceAtMost(maxW) else maxW
+    var w = (214f * density).roundToInt().coerceAtMost(capW).coerceAtLeast(minOf((112f * density).roundToInt(), maxW))
+    var h = (w * 9f / 16f).roundToInt().coerceAtLeast(1)
+    val maxH = (vh * 0.45f).roundToInt().coerceAtLeast(1)
+    if (h > maxH) {
+      h = maxH
+      w = (h * 16f / 9f).roundToInt().coerceAtMost(maxW).coerceAtLeast(1)
+    }
+    return w to h
+  }
+
   private fun miniSafeBounds(): IntArray {
     val web = findWebView(window.decorView)
-    val vw = (web?.width ?: window.decorView.width).coerceAtLeast(320)
-    val vh = (web?.height ?: window.decorView.height).coerceAtLeast(320)
+    val vw = (web?.width ?: window.decorView.width).coerceAtLeast(120)
+    val vh = (web?.height ?: window.decorView.height).coerceAtLeast(120)
     val density = resources.displayMetrics.density.coerceAtLeast(1f)
     val isLandscape = vw > vh
-    val marginX = (10f * density).roundToInt()
+    val marginX = (10f * density).roundToInt().coerceAtMost((vw / 10).coerceAtLeast(0))
     val minX = marginX
     val maxX = (vw - miniWidthPx - marginX).coerceAtLeast(minX)
     val minY = if (isLandscape) (12f * density).roundToInt() else ((miniSafeTopDp + 58f) * density).roundToInt()
@@ -839,12 +910,18 @@ class MainActivity : TauriActivity() {
   }
 
   private fun pickNearestMiniCorner(x: Int, y: Int): String {
-    val b = miniSafeBounds()
-    val cx = x + miniWidthPx / 2f
-    val cy = y + miniHeightPx / 2f
-    val h = if (cx < b[4] / 2f) "l" else "r"
-    val v = if (cy < b[5] / 2f) "t" else "b"
-    return "$v$h"
+    val corners = arrayOf("tl", "tr", "bl", "br")
+    var best = "br"
+    var bestDist = Double.POSITIVE_INFINITY
+    for (c in corners) {
+      val (cx, cy) = computeMiniCornerOrigin(c)
+      val d = hypot((x - cx).toDouble(), (y - cy).toDouble())
+      if (d < bestDist) {
+        bestDist = d
+        best = c
+      }
+    }
+    return best
   }
 
   private fun applyMiniPopupPosition(x: Int, y: Int, sizeChanged: Boolean = false) {
@@ -870,7 +947,8 @@ class MainActivity : TauriActivity() {
     miniSnapFrames = 0
     if (startX == destX && startY == destY) {
       miniCorner = targetCorner
-      dispatchMiniEvent("dmusic-mini-corner", "{\"corner\":\"$targetCorner\"}")
+      val seq = ++miniEventSeq
+      dispatchMiniEvent("dmusic-mini-corner", "{\"corner\":\"$targetCorner\",\"id\":${JSONObject.quote(inlineActiveId)},\"seq\":$seq}")
       return
     }
     miniSnapAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
@@ -890,8 +968,10 @@ class MainActivity : TauriActivity() {
           miniSnapAnimator = null
           if (!cancelled) {
             miniCorner = targetCorner
-            Log.i("DMusicMini", "snap corner=$targetCorner x=$miniX y=$miniY dragFrames=$miniDragFrames snapFrames=$miniSnapFrames offsetPx=0")
-            dispatchMiniEvent("dmusic-mini-corner", "{\"corner\":\"$targetCorner\"}")
+            val relOff = measureMiniSurfaceRelativeOffsetPx()
+            val seq = ++miniEventSeq
+            Log.i("DMusicMini", "snap corner=$targetCorner x=$miniX y=$miniY dragFrames=$miniDragFrames snapFrames=$miniSnapFrames relOffsetPx=$relOff")
+            dispatchMiniEvent("dmusic-mini-corner", "{\"corner\":\"$targetCorner\",\"id\":${JSONObject.quote(inlineActiveId)},\"seq\":$seq}")
           }
         }
       })
@@ -964,24 +1044,31 @@ class MainActivity : TauriActivity() {
 
     overlay.addView(makeCircleBtn("playpause", "Phát hoặc tạm dừng", Gravity.TOP or Gravity.START) {
       val player = PlaybackService.instance?.currentPlayer()
-      if (player != null && player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true) {
-        if (player.playWhenReady && player.playbackState in intArrayOf(Player.STATE_BUFFERING, Player.STATE_READY)) {
+      val targetId = inlineActiveId
+      if (player != null && player.mediaMetadata.extras?.getBoolean("youtubeVideo") == true &&
+        (targetId.isEmpty() || player.currentMediaItem?.mediaId == targetId)
+      ) {
+        val willPlay = !(player.playWhenReady && player.playbackState in intArrayOf(Player.STATE_BUFFERING, Player.STATE_READY))
+        if (!willPlay) {
           player.pause()
-          miniPlayBtnIcon?.setPlaying(false)
         } else {
           if (player.playbackState == Player.STATE_IDLE) player.prepare()
           if (player.playbackState == Player.STATE_ENDED) player.seekToDefaultPosition()
           player.play()
-          miniPlayBtnIcon?.setPlaying(true)
         }
+        miniPlayBtnIcon?.setPlaying(willPlay)
+        val seq = ++miniEventSeq
+        // Report explicit resulting state (M01) with active media ID + seq (M02) so JS never double-toggles!
+        dispatchMiniEvent("dmusic-mini-action", "{\"action\":\"state\",\"playing\":$willPlay,\"id\":${JSONObject.quote(targetId)},\"seq\":$seq}")
       }
-      dispatchMiniEvent("dmusic-mini-action", "{\"action\":\"toggle\"}")
     })
 
     overlay.addView(makeCircleBtn("close", "Đóng video thu nhỏ", Gravity.TOP or Gravity.END) {
       if (miniClosing) return@makeCircleBtn
       miniClosing = true
-      dispatchMiniEvent("dmusic-mini-action", "{\"action\":\"close\"}")
+      val targetId = inlineActiveId
+      val seq = ++miniEventSeq
+      dispatchMiniEvent("dmusic-mini-action", "{\"action\":\"close\",\"id\":${JSONObject.quote(targetId)},\"seq\":$seq}")
       dismissMiniPopupAnimated()
     })
 
@@ -1049,7 +1136,8 @@ class MainActivity : TauriActivity() {
             if (miniDragging) applyMiniPopupPosition(pendingMiniX, pendingMiniY)
           }
           if (!miniDragging) {
-            dispatchMiniEvent("dmusic-mini-action", "{\"action\":\"expand\"}")
+            val seq = ++miniEventSeq
+            dispatchMiniEvent("dmusic-mini-action", "{\"action\":\"expand\",\"id\":${JSONObject.quote(inlineActiveId)},\"seq\":$seq}")
           } else {
             miniDragging = false
             snapMiniToNearestCorner()
@@ -1060,6 +1148,7 @@ class MainActivity : TauriActivity() {
           if (miniChoreographerScheduled) {
             Choreographer.getInstance().removeFrameCallback(miniFrameCallback)
             miniChoreographerScheduled = false
+            if (miniDragging) applyMiniPopupPosition(pendingMiniX, pendingMiniY)
           }
           if (miniDragging) {
             miniDragging = false
@@ -1095,8 +1184,9 @@ class MainActivity : TauriActivity() {
     val density = resources.displayMetrics.density.coerceAtLeast(1f)
     miniSafeTopDp = spec.safeTopDp
     miniSafeBottomDp = spec.safeBottomDp
-    val nextW = (214f * density).roundToInt()
-    val nextH = (nextW * 9f / 16f).roundToInt()
+    val vw = (web.width).takeIf { it > 0 } ?: window.decorView.width.coerceAtLeast(120)
+    val vh = (web.height).takeIf { it > 0 } ?: window.decorView.height.coerceAtLeast(120)
+    val (nextW, nextH) = computeResponsiveMiniSize(vw, vh, density)
     val sizeChanged = nextW != miniWidthPx || nextH != miniHeightPx
     miniWidthPx = nextW
     miniHeightPx = nextH
@@ -1116,6 +1206,7 @@ class MainActivity : TauriActivity() {
       (spec.id.isEmpty() || player.currentMediaItem?.mediaId == spec.id)
     if (!matchesVideo || player == null) {
       dismissMiniPopupImmediate()
+      dispatchMiniEvent("dmusic-mini-native-ready", "{\"visible\":false,\"id\":\"\"}")
       return
     }
     enableVideoTrackIfNeeded(player)
@@ -1171,11 +1262,13 @@ class MainActivity : TauriActivity() {
           alpha = 1f; scaleX = 1f; scaleY = 1f; translationY = 0f
         }
       }
-      miniProgressHandler.removeCallbacks(miniProgressRunnable)
-      miniProgressHandler.post(miniProgressRunnable)
     } else if (!miniDragging && miniSnapAnimator == null && (miniX != cx || miniY != cy || sizeChanged)) {
       applyMiniPopupPosition(cx, cy, sizeChanged)
     }
+    // Always restart progress ticker on show/reopen even if popup was mid-close animation (M07).
+    miniProgressHandler.removeCallbacks(miniProgressRunnable)
+    miniProgressHandler.post(miniProgressRunnable)
+    dispatchMiniEvent("dmusic-mini-native-ready", "{\"visible\":true,\"id\":${JSONObject.quote(spec.id)}}")
   }
 
   private fun dismissMiniPopupAnimated() {
@@ -1233,6 +1326,7 @@ class MainActivity : TauriActivity() {
     miniContainer?.animate()?.cancel()
     miniPlayerView?.player = null
     miniPopup?.let { p -> runCatching { if (p.isShowing) p.dismiss() } }
+    dispatchMiniEvent("dmusic-mini-native-ready", "{\"visible\":false,\"id\":\"\"}")
   }
 
   fun getMiniMetricsJson(): JSObject {
@@ -1240,6 +1334,7 @@ class MainActivity : TauriActivity() {
     val p50 = if (sorted.isNotEmpty()) sorted[sorted.size / 2] else 0f
     val p95 = if (sorted.isNotEmpty()) sorted[((sorted.size - 1) * 0.95f).roundToInt()] else 0f
     val maxMs = sorted.lastOrNull() ?: 0f
+    val relOff = measureMiniSurfaceRelativeOffsetPx()
     return JSObject()
       .put("miniActive", miniActive)
       .put("popupShowing", miniPopup?.isShowing == true)
@@ -1248,9 +1343,11 @@ class MainActivity : TauriActivity() {
       .put("y", miniY)
       .put("width", miniWidthPx)
       .put("height", miniHeightPx)
-      .put("surfaceRelativeOffsetPx", 0)
+      .put("surfaceRelativeOffsetPx", relOff)
       .put("dragFrames", miniDragFrames)
       .put("snapFrames", miniSnapFrames)
+      .put("droppedFrames", miniDroppedFrames)
+      .put("sampleCount", sorted.size)
       .put("p50Ms", p50.toDouble())
       .put("p95Ms", p95.toDouble())
       .put("maxMs", maxMs.toDouble())

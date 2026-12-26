@@ -322,7 +322,7 @@ export function FullPlayerModal(props: FullPlayerModalProps) {
       el.removeEventListener("scroll", schedule);
       ro?.disconnect();
     };
-  }, [activeTab, queue.length]);
+  }, [activeTab, desktopSideTab, queue.length]);
 
   const queueRange = computeVirtualRange(queue.length, queueViewport.scrollTop, queueViewport.height, 62, 8);
   const visibleQueueRows: ReactNode[] = [];

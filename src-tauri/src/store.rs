@@ -903,6 +903,7 @@ impl Store {
         completed: bool,
         early_skip: bool,
         hour_bucket: u8,
+        count_play: bool,
     ) -> Result<()> {
         if !valid_track_id(track_id) {
             return Err(AppError::InvalidInput);
@@ -952,11 +953,19 @@ impl Store {
             ],
         )?;
         if listened >= 5 || completed {
-            tx.execute(
-                "INSERT INTO history(track_id) VALUES(?1)
-                 ON CONFLICT(track_id) DO UPDATE SET last_played=unixepoch(), play_count=play_count+1",
-                [track_id],
-            )?;
+            if count_play {
+                tx.execute(
+                    "INSERT INTO history(track_id) VALUES(?1)
+                     ON CONFLICT(track_id) DO UPDATE SET last_played=unixepoch(), play_count=play_count+1",
+                    [track_id],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO history(track_id) VALUES(?1)
+                     ON CONFLICT(track_id) DO UPDATE SET last_played=unixepoch()",
+                    [track_id],
+                )?;
+            }
         }
         tx.execute(
             "DELETE FROM play_events WHERE id NOT IN (SELECT id FROM play_events ORDER BY id DESC LIMIT 2000)",
@@ -1192,5 +1201,46 @@ impl Store {
         let library = snapshot(&tx)?;
         tx.commit()?;
         Ok(library)
+    }
+}
+
+#[cfg(test)]
+mod play_count_tests {
+    use super::*;
+
+    #[test]
+    fn p06_play_count_increments_once_per_session_when_followups_pass_count_play_false() {
+        let dir = std::env::temp_dir().join(format!("dmusic-playcount-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("dmusic.sqlite3")).unwrap();
+        let track = Track {
+            id: "ytm:dQw4w9WgXcQ".to_owned(),
+            title: "Session Count Song".to_owned(),
+            artist: "Tester".to_owned(),
+            image: String::new(),
+            duration: 210,
+            album: "Album".to_owned(),
+        };
+        store.upsert_tracks(std::slice::from_ref(&track)).unwrap();
+        // 5s milestone calls record_play -> play_count = 1
+        store.record_play(&track.id).unwrap();
+        // 30s milestone & completion flush pass count_play = false -> play_count remains 1
+        store
+            .record_play_event(Some(&track), &track.id, 30, 210, false, false, 14, false)
+            .unwrap();
+        store
+            .record_play_event(Some(&track), &track.id, 210, 210, true, false, 14, false)
+            .unwrap();
+        let count: i64 = store
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT play_count FROM history WHERE track_id=?1",
+                [&track.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

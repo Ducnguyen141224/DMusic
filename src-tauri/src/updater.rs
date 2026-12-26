@@ -105,18 +105,97 @@ fn resolve_android_artifact(manifest: &AndroidManifest, abi: &str) -> Option<(St
     None
 }
 
-fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrereleasePart {
+    Num(u64),
+    Alpha(String),
+}
+
+impl Ord for PrereleasePart {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Num(a), Self::Num(b)) => a.cmp(b),
+            (Self::Num(_), Self::Alpha(_)) => std::cmp::Ordering::Less,
+            (Self::Alpha(_), Self::Num(_)) => std::cmp::Ordering::Greater,
+            (Self::Alpha(a), Self::Alpha(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PrereleasePart {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemver {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Vec<PrereleasePart>,
+}
+
+impl Ord for ParsedSemver {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                // Stable release is newer than any prerelease of the same core version.
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => self.prerelease.cmp(&other.prerelease),
+            })
+    }
+}
+
+impl PartialOrd for ParsedSemver {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_semver(raw: &str) -> Option<ParsedSemver> {
     let trimmed = raw.trim().trim_start_matches('v').trim_start_matches('V');
-    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, pre_opt) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
     let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    Some((major, minor, patch))
+    if parts.next().is_some() {
+        return None;
+    }
+    let mut prerelease = Vec::new();
+    if let Some(pre) = pre_opt {
+        if pre.is_empty() {
+            return None;
+        }
+        for seg in pre.split('.') {
+            if seg.is_empty() {
+                return None;
+            }
+            if seg.bytes().all(|b| b.is_ascii_digit()) {
+                prerelease.push(PrereleasePart::Num(seg.parse::<u64>().ok()?));
+            } else {
+                prerelease.push(PrereleasePart::Alpha(seg.to_owned()));
+            }
+        }
+    }
+    Some(ParsedSemver {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
 }
 
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
-    match (parse_semver_tuple(current), parse_semver_tuple(latest)) {
+    match (parse_semver(current), parse_semver(latest)) {
         (Some(cur), Some(lat)) => lat > cur,
         _ => false,
     }
@@ -224,12 +303,39 @@ async fn fetch_android_manifest() -> Result<AndroidManifest> {
 }
 
 #[cfg(any(target_os = "android", test))]
-fn cleanup_apk_files_in(dir: &std::path::Path) {
+fn verify_file_sha256(path: &std::path::Path, expected_hex: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    let digest: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    digest.eq_ignore_ascii_case(expected_hex)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn cleanup_apk_files_except(dir: &std::path::Path, keep: Option<&std::path::Path>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        if keep.is_some_and(|k| k == path) {
+            continue;
+        }
         if path
             .extension()
             .and_then(|s| s.to_str())
@@ -238,6 +344,11 @@ fn cleanup_apk_files_in(dir: &std::path::Path) {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+#[cfg(any(target_os = "android", test))]
+fn cleanup_apk_files_in(dir: &std::path::Path) {
+    cleanup_apk_files_except(dir, None);
 }
 
 #[cfg(target_os = "android")]
@@ -335,7 +446,6 @@ pub async fn install_app_update(app: AppHandle) -> Result<UpdateInstallResult> {
             .map_err(|_| AppError::Storage)?
             .join("updates");
         std::fs::create_dir_all(&updates_dir).map_err(|_| AppError::Storage)?;
-        cleanup_apk_files_in(&updates_dir);
         let safe_ver: String = manifest
             .version
             .chars()
@@ -343,77 +453,87 @@ pub async fn install_app_update(app: AppHandle) -> Result<UpdateInstallResult> {
             .collect();
         let apk_path = updates_dir.join(format!("DMusic_{safe_ver}.apk"));
 
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(300))
-            .build()
-            .map_err(|_| AppError::ProviderUnavailable)?;
-        let mut resp = client
-            .get(&manifest.url)
-            .header("User-Agent", "DMusic-Android-Updater")
-            .send()
-            .await
-            .map_err(|_| AppError::ProviderUnavailable)?;
-        if !resp.status().is_success() {
-            return Err(AppError::ProviderUnavailable);
-        }
-        let total = resp.content_length();
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&apk_path)
-            .map_err(|_| AppError::Storage)?;
-        let mut hasher = Sha256::new();
-        let mut downloaded: u64 = 0;
-        let mut last_emit: u8 = 255;
-
-        let write_result: Result<()> = async {
-            while let Some(chunk) = resp.chunk().await.map_err(|_| AppError::ProviderUnavailable)? {
-                file.write_all(&chunk).map_err(|_| AppError::Storage)?;
-                hasher.update(&chunk);
-                downloaded += chunk.len() as u64;
-                if downloaded > 300 * 1024 * 1024 {
-                    return Err(AppError::InvalidInput);
-                }
-                let percent = total
-                    .filter(|t| *t > 0)
-                    .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
-                if percent != Some(last_emit) {
-                    if let Some(p) = percent {
-                        last_emit = p;
-                    }
-                    let _ = app.emit(
-                        "app-update-progress",
-                        UpdateProgress {
-                            stage: "downloading".into(),
-                            downloaded,
-                            total,
-                            percent,
-                            message: "Đang tải bản cập nhật APK...".into(),
-                        },
-                    );
-                }
+        // Reuse verified cached APK if user is returning after granting "install from unknown sources".
+        let cached_ready = apk_path.is_file() && verify_file_sha256(&apk_path, &manifest.sha256);
+        let (downloaded, total) = if cached_ready {
+            cleanup_apk_files_except(&updates_dir, Some(&apk_path));
+            let size = std::fs::metadata(&apk_path).map(|m| m.len()).unwrap_or(0);
+            (size, Some(size))
+        } else {
+            cleanup_apk_files_in(&updates_dir);
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(300))
+                .build()
+                .map_err(|_| AppError::ProviderUnavailable)?;
+            let mut resp = client
+                .get(&manifest.url)
+                .header("User-Agent", "DMusic-Android-Updater")
+                .send()
+                .await
+                .map_err(|_| AppError::ProviderUnavailable)?;
+            if !resp.status().is_success() {
+                return Err(AppError::ProviderUnavailable);
             }
-            file.flush().map_err(|_| AppError::Storage)?;
-            Ok(())
-        }
-        .await;
+            let total = resp.content_length();
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&apk_path)
+                .map_err(|_| AppError::Storage)?;
+            let mut hasher = Sha256::new();
+            let mut downloaded: u64 = 0;
+            let mut last_emit: u8 = 255;
 
-        drop(file);
-        if let Err(err) = write_result {
-            let _ = std::fs::remove_file(&apk_path);
-            return Err(err);
-        }
+            let write_result: Result<()> = async {
+                while let Some(chunk) = resp.chunk().await.map_err(|_| AppError::ProviderUnavailable)? {
+                    file.write_all(&chunk).map_err(|_| AppError::Storage)?;
+                    hasher.update(&chunk);
+                    downloaded += chunk.len() as u64;
+                    if downloaded > 300 * 1024 * 1024 {
+                        return Err(AppError::InvalidInput);
+                    }
+                    let percent = total
+                        .filter(|t| *t > 0)
+                        .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
+                    if percent != Some(last_emit) {
+                        if let Some(p) = percent {
+                            last_emit = p;
+                        }
+                        let _ = app.emit(
+                            "app-update-progress",
+                            UpdateProgress {
+                                stage: "downloading".into(),
+                                downloaded,
+                                total,
+                                percent,
+                                message: "Đang tải bản cập nhật APK...".into(),
+                            },
+                        );
+                    }
+                }
+                file.flush().map_err(|_| AppError::Storage)?;
+                Ok(())
+            }
+            .await;
 
-        let digest: String = hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        if !digest.eq_ignore_ascii_case(&manifest.sha256) {
-            let _ = std::fs::remove_file(&apk_path);
-            return Err(AppError::InvalidInput);
-        }
+            drop(file);
+            if let Err(err) = write_result {
+                let _ = std::fs::remove_file(&apk_path);
+                return Err(err);
+            }
+
+            let digest: String = hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if !digest.eq_ignore_ascii_case(&manifest.sha256) {
+                let _ = std::fs::remove_file(&apk_path);
+                return Err(AppError::InvalidInput);
+            }
+            (downloaded, total)
+        };
 
         let _ = app.emit(
             "app-update-progress",
@@ -465,9 +585,36 @@ mod tests {
         assert!(is_newer_version("0.4.0", "v0.4.1"));
         assert!(is_newer_version("0.4.9", "0.10.0"));
         assert!(is_newer_version("0.4.0", "1.0.0"));
+        assert!(is_newer_version("0.6.3-beta.1", "0.6.3"));
+        assert!(is_newer_version("0.6.3-alpha.1", "0.6.3-beta.1"));
+        assert!(is_newer_version("0.6.3-beta.2", "0.6.3-beta.10"));
+        assert!(!is_newer_version("0.6.3", "0.6.3-beta.1"));
         assert!(!is_newer_version("0.4.0", "0.4.0"));
         assert!(!is_newer_version("0.4.0", "0.3.9"));
         assert!(!is_newer_version("0.4.0", "invalid"));
+    }
+
+    #[test]
+    fn cached_apk_matching_sha256_is_reused() {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::temp_dir().join(format!("dmusic-apk-reuse-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target_apk = dir.join("DMusic_0.6.4.apk");
+        let stale_apk = dir.join("DMusic_0.6.3.apk");
+        let payload = b"synthetic-apk-payload-0.6.4";
+        std::fs::write(&target_apk, payload).unwrap();
+        std::fs::write(&stale_apk, b"old-apk").unwrap();
+        let expected: String = Sha256::digest(payload)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        assert!(verify_file_sha256(&target_apk, &expected));
+        assert!(!verify_file_sha256(&target_apk, &"0".repeat(64)));
+        cleanup_apk_files_except(&dir, Some(&target_apk));
+        assert!(target_apk.exists());
+        assert!(!stale_apk.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -361,6 +361,8 @@ export const YouTubeView = memo(function YouTubeView({
   const [watchDetail, setWatchDetail] = useState<YtWatchDetail | null>(null);
   const [descExpanded, setDescExpanded] = useState(false);
   const [minimized, setMinimized] = useState(false);
+  const [nativeMiniReadyId, setNativeMiniReadyId] = useState<string | null>(null);
+  const lastMiniEventSeqRef = useRef(0);
   const [playerFullscreen, setPlayerFullscreen] = useState(false);
   const [slotRect, setSlotRect] = useState<{
     left: number;
@@ -549,9 +551,16 @@ export const YouTubeView = memo(function YouTubeView({
   const visibleSubSyncRevision =
     tab === "subscriptions" && !searchQuery ? subscriptionSyncRevision : 0;
 
+  const tvReconciledAttemptRef = useRef<number | null>(null);
+  const channelInFlightRef = useRef(new Map<string, Promise<void>>());
+
   const resetTvFeeds = useCallback(() => {
     ++tvAccountEpochRef.current;
     beginFeedLoad();
+    setOauthSyncing(false);
+    setChatDrafts({});
+    setChatSendingKeys({});
+    chatSendingRef.current.clear();
     setHomeFeeds({});
     setSubsFeedSnapshot(undefined);
     setCloudHistory(undefined);
@@ -682,7 +691,7 @@ export const YouTubeView = memo(function YouTubeView({
     timeoutId = window.setTimeout(() => {
       cancelled = true;
       ro?.disconnect();
-    }, 800);
+    }, 3000);
     return () => {
       cancelled = true;
       ro?.disconnect();
@@ -707,6 +716,8 @@ export const YouTubeView = memo(function YouTubeView({
   const reconcileCommittedTvLogin = useCallback(
     async (attemptLocal: number, notifyLateCommit = false) => {
       if (tvActiveAttemptSeqRef.current !== attemptLocal) return;
+      if (tvReconciledAttemptRef.current === attemptLocal) return;
+      tvReconciledAttemptRef.current = attemptLocal;
       try {
         const nextStatus = await backend.ytTvStatus();
         if (tvActiveAttemptSeqRef.current !== attemptLocal) return;
@@ -924,8 +935,16 @@ export const YouTubeView = memo(function YouTubeView({
         window.open(code.verificationUrl, "_blank", "noopener,noreferrer");
       });
       let pollIntervalMs = Math.max(3, code.interval || 5) * 1000;
+      const expiresAt = Date.now() + Math.max(60, code.expiresIn || 1800) * 1000;
       const pollOnce = async () => {
         if (tvPollGenRef.current !== gen) return;
+        if (Date.now() >= expiresAt) {
+          stopTvPoll();
+          tvLoginEpochRef.current = null;
+          setTvLoginCode(null);
+          onNotify("Mã kích hoạt YouTube TV đã hết hạn. Hãy thử lại.");
+          return;
+        }
         tvPollInFlightRef.current = gen;
         try {
           const res = await backend.ytTvPollLogin(
@@ -977,6 +996,13 @@ export const YouTubeView = memo(function YouTubeView({
           if (res.status === "slow_down") {
             pollIntervalMs += 5000;
           }
+          if (Date.now() + pollIntervalMs >= expiresAt) {
+            stopTvPoll();
+            tvLoginEpochRef.current = null;
+            setTvLoginCode(null);
+            onNotify("Mã kích hoạt YouTube TV đã hết hạn. Hãy thử lại.");
+            return;
+          }
           tvPollTimerRef.current = window.setTimeout(
             () => void pollOnce(),
             pollIntervalMs,
@@ -984,6 +1010,13 @@ export const YouTubeView = memo(function YouTubeView({
         } catch {
           if (tvPollInFlightRef.current === gen) tvPollInFlightRef.current = null;
           if (tvPollGenRef.current !== gen) return;
+          if (Date.now() + pollIntervalMs + 2000 >= expiresAt) {
+            stopTvPoll();
+            tvLoginEpochRef.current = null;
+            setTvLoginCode(null);
+            onNotify("Mã kích hoạt YouTube TV đã hết hạn. Hãy thử lại.");
+            return;
+          }
           tvPollTimerRef.current = window.setTimeout(
             () => void pollOnce(),
             pollIntervalMs + 2000,
@@ -1228,13 +1261,20 @@ export const YouTubeView = memo(function YouTubeView({
   const fetchChannelIntoState = useCallback(
     async (channelIdOrUrl: string, refresh = false) => {
       if (!channelIdOrUrl) return;
+      const knownCanonical = channelAliasRef.current.get(channelIdOrUrl);
+      if (!refresh) {
+        const existing =
+          channelInFlightRef.current.get(channelIdOrUrl) ??
+          (knownCanonical ? channelInFlightRef.current.get(knownCanonical) : undefined);
+        if (existing) return existing;
+      }
       const seq = ++channelGlobalSeqRef.current;
       channelSeqRef.current.set(channelIdOrUrl, seq);
-      const knownCanonical = channelAliasRef.current.get(channelIdOrUrl);
       if (knownCanonical) {
         channelSeqRef.current.set(knownCanonical, seq);
       }
       pruneChannelMap(channelSeqRef.current, 32);
+      const task = (async () => {
       setChannelErrorMap((prev) => {
         if (!prev[channelIdOrUrl] && (!knownCanonical || !prev[knownCanonical])) return prev;
         const next = { ...prev };
@@ -1335,6 +1375,19 @@ export const YouTubeView = memo(function YouTubeView({
             delete next[channelIdOrUrl];
             return next;
           });
+        }
+      }
+      })();
+      channelInFlightRef.current.set(channelIdOrUrl, task);
+      if (knownCanonical) channelInFlightRef.current.set(knownCanonical, task);
+      try {
+        await task;
+      } finally {
+        if (channelInFlightRef.current.get(channelIdOrUrl) === task) {
+          channelInFlightRef.current.delete(channelIdOrUrl);
+        }
+        if (knownCanonical && channelInFlightRef.current.get(knownCanonical) === task) {
+          channelInFlightRef.current.delete(knownCanonical);
         }
       }
     },
@@ -1461,16 +1514,28 @@ export const YouTubeView = memo(function YouTubeView({
       const cat = route.category ?? "all";
       if (refresh || !homeFeeds[cat]?.videos.length) {
         void loadTrending(refresh, cat);
+      } else {
+        beginFeedLoad();
+        setLoading(false);
+        setError("");
       }
     } else if (route.section === "history") {
       if (refresh || !cloudHistory) {
         void loadHistoryFeed(refresh);
+      } else {
+        beginFeedLoad();
+        setLoading(false);
+        setError("");
       }
     } else {
       const synced = appliedSubSyncRevision.current !== visibleSubSyncRevision;
       appliedSubSyncRevision.current = visibleSubSyncRevision;
       if (refresh || synced || !subsFeed?.videos.length) {
         void loadSubsFeed(refresh || synced);
+      } else {
+        beginFeedLoad();
+        setLoading(false);
+        setError("");
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1983,31 +2048,55 @@ export const YouTubeView = memo(function YouTubeView({
   useEffect(() => {
     if (!native || !android) return;
     const onMiniCorner = (ev: Event) => {
-      const c = (ev as CustomEvent<{ corner?: string }>).detail?.corner;
+      const detail = (ev as CustomEvent<{ corner?: string; id?: string; seq?: number }>).detail;
+      if (detail?.id && watchingIdRef.current && detail.id !== `yt:${watchingIdRef.current}`) {
+        return;
+      }
+      const c = detail?.corner;
       if (c === "br" || c === "bl" || c === "tr" || c === "tl") {
         setMiniCorner(c);
       }
     };
+    const onMiniReady = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ visible?: boolean; id?: string }>).detail;
+      if (detail?.visible && detail.id) {
+        setNativeMiniReadyId(detail.id);
+      } else {
+        setNativeMiniReadyId(null);
+      }
+    };
     const onMiniAction = (ev: Event) => {
-      const action = (ev as CustomEvent<{ action?: string }>).detail?.action;
+      const detail = (ev as CustomEvent<{ action?: string; id?: string; seq?: number; playing?: boolean }>).detail;
+      const action = detail?.action;
+      if (detail?.id && watchingIdRef.current && detail.id !== `yt:${watchingIdRef.current}`) {
+        return;
+      }
+      if (typeof detail?.seq === "number") {
+        if (detail.seq <= lastMiniEventSeqRef.current) return;
+        lastMiniEventSeqRef.current = detail.seq;
+      }
       if (action === "close") {
+        setNativeMiniReadyId(null);
         closeWatch();
       } else if (action === "expand") {
+        setNativeMiniReadyId(null);
         restorePlayingVideo();
-        onRestoreTab?.();
-        onScrollToTop();
+      } else if (action === "state" && typeof detail?.playing === "boolean") {
+        playerCtrlRef.current?.syncNativePlaying?.(detail.playing);
       } else if (action === "toggle") {
         playerCtrlRef.current?.toggle();
       }
     };
     window.addEventListener("dmusic-mini-corner", onMiniCorner);
+    window.addEventListener("dmusic-mini-ready", onMiniReady);
     window.addEventListener("dmusic-mini-action", onMiniAction);
     return () => {
       window.removeEventListener("dmusic-mini-corner", onMiniCorner);
+      window.removeEventListener("dmusic-mini-ready", onMiniReady);
       window.removeEventListener("dmusic-mini-action", onMiniAction);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [restorePlayingVideo, onRestoreTab, onScrollToTop]);
+  }, [restorePlayingVideo]);
 
   function handleCloseTab(tabId: string) {
     const willClosePlaying = tabsStateRef.current.playingTabId === tabId;
@@ -2427,7 +2516,7 @@ export const YouTubeView = memo(function YouTubeView({
       fetchBatch: (ids) => backend.ytDeArrowBatch(ids),
       onResolved: (batch) => {
         setDeArrowMap((prev) =>
-          putBoundedRecord(prev, Object.entries(batch), 400),
+          putBoundedRecord(prev, Object.entries(batch), 1200),
         );
       },
       hasCached: (id) => Object.prototype.hasOwnProperty.call(deArrowMapRef.current, id),
@@ -2500,11 +2589,15 @@ export const YouTubeView = memo(function YouTubeView({
           seen.add(v.id);
           return true;
         });
+        const mergedVideos = [...prev.videos, ...added].slice(0, 240);
         return {
           ...prev,
-          videos: [...prev.videos, ...added],
+          videos: mergedVideos,
           source: "live",
-          continuation: more.continuation === cont ? null : more.continuation ?? null,
+          continuation:
+            mergedVideos.length >= 240 || more.continuation === cont
+              ? null
+              : more.continuation ?? null,
           feedOrigin: more.feedOrigin ?? prev.feedOrigin ?? null,
         };
       };
@@ -2739,9 +2832,15 @@ export const YouTubeView = memo(function YouTubeView({
       : displayedVideos;
   }, [displayedVideos, deArrowEnabled, deArrowMap]);
 
-  const chatAccountKey = tvStatus?.connected
-    ? (tvStatus.account?.handle || tvStatus.account?.name || "tv")
-    : "ro";
+  const activeSearchResult = useMemo(() => {
+    if (!searchResult || !deArrowEnabled) return searchResult;
+    return {
+      ...searchResult,
+      videos: searchResult.videos.map((v) => applyDeArrow(v, deArrowMap[v.id])),
+    };
+  }, [searchResult, deArrowEnabled, deArrowMap]);
+
+  const chatAccountKey = tvStatus?.connected ? `tv:${tvAccountRevision}` : "ro";
   const activeChatDraftKey = watching ? `${watching.id}:${chatAccountKey}` : "";
   const activeChatDraft = activeChatDraftKey ? (chatDrafts[activeChatDraftKey] ?? "") : "";
   const activeChatSending = activeChatDraftKey ? Boolean(chatSendingKeys[activeChatDraftKey]) : false;
@@ -2953,7 +3052,7 @@ export const YouTubeView = memo(function YouTubeView({
               ),
             )
           }
-          result={searchResult}
+          result={activeSearchResult}
           loading={loading}
           error={error}
           subIds={subIds}
@@ -3377,7 +3476,7 @@ export const YouTubeView = memo(function YouTubeView({
         createPortal(
           <div
             ref={miniPortalHostRef}
-            className={`yt-player-portal-host is-st-watch ${minimized ? "is-minimized" : "is-full"} ${minimized && android ? "is-native-mini" : ""} ${minimized && !android && minimizingEnter ? "is-minimizing-enter" : ""} ${playerFullscreen ? "is-fs" : ""}`}
+            className={`yt-player-portal-host is-st-watch ${minimized ? "is-minimized" : "is-full"} ${minimized && android && nativeMiniReadyId === `yt:${watching.id}` ? "is-native-mini" : ""} ${minimized && !android && minimizingEnter ? "is-minimizing-enter" : ""} ${playerFullscreen ? "is-fs" : ""}`}
             data-corner={minimized ? miniCorner : undefined}
             style={portalStyle}
             onClick={
@@ -4499,6 +4598,7 @@ function ShakaVideoPlayer({
   // Keyboard shortcuts (Desktop)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
       const surfaceActive = visibleRef.current || isFullscreen;
       const canToggleSpace = surfaceActive || playAllowedRef.current;
       if (!surfaceActive && !canToggleSpace) return;
@@ -5276,11 +5376,13 @@ function ShakaVideoPlayer({
 
     let syncingObserver = false;
     const mo = new MutationObserver((mutations) => {
-      if (syncingObserver || minimized) return;
+      if (syncingObserver) return;
+      const isDocClassChange = mutations.some((m) => m.target === document.documentElement);
+      if (minimized && !isDocClassChange) return;
       syncingObserver = true;
       try {
         syncNativeSurfaceNow();
-        if (mutations.some((m) => m.target === hostEl && (m.attributeName === "class" || m.attributeName === "data-corner"))) {
+        if (!minimized && mutations.some((m) => m.target === hostEl && (m.attributeName === "class" || m.attributeName === "data-corner"))) {
           scheduleAnimationSync(280);
         }
       } finally {
@@ -5954,6 +6056,12 @@ function ShakaVideoPlayer({
     previous: () => onPreviousVideo(),
     next: () => { const next = upNextRef.current[0]; if (next) onAutoplayNextRef.current(next); },
     restore: () => onExpandRef.current(),
+    syncNativePlaying: (isPlaying: boolean) => {
+      playAllowedRef.current = isPlaying;
+      if (liveRef.current) livePausedRef.current = !isPlaying;
+      setPlaying(isPlaying);
+      setControlsVisible(true);
+    },
   };
 
   function triggerDoubleTapSeek(side: "left" | "right") {

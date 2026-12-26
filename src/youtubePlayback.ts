@@ -21,4 +21,5 @@ export interface YouTubePlaybackControls {
   previous: () => void;
   next: () => void;
   restore: () => void;
+  syncNativePlaying?: (playing: boolean) => void;
 }

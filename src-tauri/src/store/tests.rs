@@ -195,13 +195,13 @@ fn play_events_rank_affinity_and_suppress_early_skips() {
         duration: 200,
         album: "".into(),
     };
-    db.record_play_event(Some(&liked_track), &liked_track.id, 200, 210, true, false, 20)
+    db.record_play_event(Some(&liked_track), &liked_track.id, 200, 210, true, false, 20, true)
         .unwrap();
-    db.record_play_event(Some(&liked_track), &liked_track.id, 45, 210, false, false, 20)
+    db.record_play_event(Some(&liked_track), &liked_track.id, 45, 210, false, false, 20, true)
         .unwrap();
-    db.record_play_event(Some(&skipped_track), &skipped_track.id, 3, 200, false, true, 20)
+    db.record_play_event(Some(&skipped_track), &skipped_track.id, 3, 200, false, true, 20, true)
         .unwrap();
-    db.record_play_event(Some(&skipped_track), &skipped_track.id, 4, 200, false, true, 20)
+    db.record_play_event(Some(&skipped_track), &skipped_track.id, 4, 200, false, true, 20, true)
         .unwrap();
 
     let skips = db.early_skipped_ids(50).unwrap();

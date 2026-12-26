@@ -5,6 +5,13 @@ import { art, type EqPresetId, type Track, type WidgetKind, type WidgetPackId } 
 
 export const native = isTauri();
 export const android = native && /Android/i.test(navigator.userAgent);
+export type PickLocalResult = {
+  tracks: Track[];
+  totalSelected: number;
+  skippedCap: number;
+  failedCount: number;
+};
+
 export type HomeRecommendations = {
   greeting: string;
   subtitle: string;
@@ -451,6 +458,7 @@ export const backend = {
     completed: boolean;
     earlySkip: boolean;
     hourBucket: number;
+    countPlay?: boolean;
   }) => invoke<void>("record_play_event", payload),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   appVersion: () => invoke<string>("get_app_version"),
@@ -465,7 +473,7 @@ export const backend = {
   preferences: <T>() => invoke<T | null>("get_preferences"),
   setPreferences: (preferences: object) =>
     invoke<void>("set_preferences", { preferences }),
-  pick: () => invoke<Track[]>("pick_local_files"),
+  pick: () => invoke<PickLocalResult>("pick_local_files"),
   playback: async (id: string) => {
     const decision = await invoke<
       | { kind: "local"; path: string }
@@ -603,7 +611,19 @@ export const backend = {
       (payload.command === "play" || payload.command === "live_edge")
       ? { ...payload, sleepEpoch: androidSleepFence.capture() } : payload,
   }).then(state => { androidSleepFence.observe(state?.sleepEpoch); return state; }),
-  startPlayer: (tracks: Track[], id: string, update = false) => invoke<void>("start_native_playback", { tracks, id, update }),
+  startPlayer: (
+    tracks: Track[],
+    id: string,
+    update = false,
+    opts?: { sleepEpoch?: number; volume?: number },
+  ) =>
+    invoke<void>("start_native_playback", {
+      tracks,
+      id,
+      update,
+      sleepEpoch: opts?.sleepEpoch ?? null,
+      volume: opts?.volume ?? null,
+    }),
   startVideo: (track: Track, playback: VideoPlayback, live: boolean, show: boolean, sleepEpoch: number, startPositionSec = 0) =>
     invoke<{ started: boolean; sleepEpoch: number }>("start_native_video", { track, url: playback.url, kind: playback.kind, live, show, sleepEpoch, startPositionSec })
       .then(reply => { androidSleepFence.observe(reply.sleepEpoch); return reply.started; }),

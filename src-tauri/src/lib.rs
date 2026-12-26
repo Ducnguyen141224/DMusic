@@ -209,6 +209,7 @@ fn record_play_event(
     completed: bool,
     early_skip: bool,
     hour_bucket: u8,
+    count_play: Option<bool>,
 ) -> Result<()> {
     store.record_play_event(
         track.as_ref(),
@@ -218,6 +219,7 @@ fn record_play_event(
         completed,
         early_skip,
         hour_bucket,
+        count_play.unwrap_or(true),
     )
 }
 
@@ -393,9 +395,11 @@ fn yt_tv_cancel_login(attempt_id: Option<u64>) -> u64 {
 
 #[tauri::command]
 async fn yt_tv_disconnect(yt: State<'_, YouTube>, store: State<'_, Store>) -> Result<()> {
-    yt_tv::disconnect(&store).await?;
+    // Clear RAM avatar cache immediately before disconnect (avoid waiting up to 6s on revoke HTTP).
     yt.clear_avatar_cache().await;
-    Ok(())
+    let res = yt_tv::disconnect(&store).await;
+    yt.clear_avatar_cache().await;
+    res
 }
 
 #[tauri::command]
@@ -725,8 +729,18 @@ fn audio_path(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PickLocalResult {
+    tracks: Vec<Track>,
+    total_selected: usize,
+    skipped_cap: usize,
+    failed_count: usize,
+}
+
 #[tauri::command]
-async fn pick_local_files(app: AppHandle) -> Result<Vec<Track>> {
+async fn pick_local_files(app: AppHandle) -> Result<PickLocalResult> {
+    const MAX_PICK_FILES: usize = 100;
     let (send, recv) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
@@ -736,13 +750,21 @@ async fn pick_local_files(app: AppHandle) -> Result<Vec<Track>> {
         });
     let files = recv.await.map_err(|_| AppError::MediaUnavailable)?;
     if files.is_empty() {
-        return Ok(Vec::new());
+        return Ok(PickLocalResult {
+            tracks: Vec::new(),
+            total_selected: 0,
+            skipped_cap: 0,
+            failed_count: 0,
+        });
     }
+    let total_selected = files.len();
+    let skipped_cap = total_selected.saturating_sub(MAX_PICK_FILES);
     let state = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let store = state.state::<Store>();
         let mut tracks = Vec::new();
-        for file in files.into_iter().take(100) {
+        let mut failed_count: usize = 0;
+        for file in files.into_iter().take(MAX_PICK_FILES) {
             #[cfg(target_os = "android")]
             let track = copy_android_audio(&state, &store, file);
             #[cfg(not(target_os = "android"))]
@@ -757,14 +779,20 @@ async fn pick_local_files(app: AppHandle) -> Result<Vec<Track>> {
                         .unwrap_or("Tệp âm thanh");
                     store.register_local(path.to_str().ok_or(AppError::MediaUnavailable)?, title)
                 });
-            if let Ok(track) = track {
-                tracks.push(track);
+            match track {
+                Ok(t) => tracks.push(t),
+                Err(_) => failed_count += 1,
             }
         }
         if tracks.is_empty() {
             return Err(AppError::MediaUnavailable);
         }
-        Ok(tracks)
+        Ok(PickLocalResult {
+            tracks,
+            total_selected,
+            skipped_cap,
+            failed_count,
+        })
     })
     .await
     .map_err(|_| AppError::MediaUnavailable)?
