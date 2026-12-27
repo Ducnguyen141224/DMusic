@@ -927,6 +927,7 @@ class MainActivity : TauriActivity() {
   private fun applyMiniPopupPosition(x: Int, y: Int, sizeChanged: Boolean = false) {
     val popup = miniPopup ?: return
     val clamped = clampMiniOrigin(x, y)
+    if (!sizeChanged && miniX == clamped.first && miniY == clamped.second) return
     miniX = clamped.first
     miniY = clamped.second
     if (popup.isShowing) {
@@ -1133,12 +1134,15 @@ class MainActivity : TauriActivity() {
           if (miniChoreographerScheduled) {
             Choreographer.getInstance().removeFrameCallback(miniFrameCallback)
             miniChoreographerScheduled = false
-            if (miniDragging) applyMiniPopupPosition(pendingMiniX, pendingMiniY)
           }
           if (!miniDragging) {
             val seq = ++miniEventSeq
             dispatchMiniEvent("dmusic-mini-action", "{\"action\":\"expand\",\"id\":${JSONObject.quote(inlineActiveId)},\"seq\":$seq}")
           } else {
+            applyMiniPopupPosition(
+              (miniOriginX + ev.rawX - miniDownRawX).roundToInt(),
+              (miniOriginY + ev.rawY - miniDownRawY).roundToInt(),
+            )
             miniDragging = false
             snapMiniToNearestCorner()
           }
@@ -1206,7 +1210,6 @@ class MainActivity : TauriActivity() {
       (spec.id.isEmpty() || player.currentMediaItem?.mediaId == spec.id)
     if (!matchesVideo || player == null) {
       dismissMiniPopupImmediate()
-      dispatchMiniEvent("dmusic-mini-native-ready", "{\"visible\":false,\"id\":\"\"}")
       return
     }
     enableVideoTrackIfNeeded(player)
