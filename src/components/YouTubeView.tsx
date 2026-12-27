@@ -5830,6 +5830,7 @@ function ShakaVideoPlayer({
               id,
               height: level.height,
               frameRate: level.frameRate,
+              videoCodec: level.videoCodec,
               bandwidth: level.bitrate || 0,
             })), windowsVideo));
             syncHlsAudioTracks();
@@ -5974,6 +5975,7 @@ function ShakaVideoPlayer({
           bufferingGoal: desktopVideo ? 20 : 24,
           rebufferingGoal: 1.5,
           bufferBehind: windowsVideo ? 8 : desktopVideo ? 15 : 30,
+          ...(windowsVideo ? { dontChooseCodecs: true } : {}),
           lowLatencyMode: false,
           retryParameters: {
             maxAttempts: 4,
@@ -6752,7 +6754,7 @@ function ShakaVideoPlayer({
                       <option value="auto">{windowsVideo ? "Tự động (tiết kiệm GPU)" : "Tự động"}</option>
                       {qualities.map((q) => (
                         <option key={q.id} value={q.id}>
-                          {q.height}p{q.frameRate ? ` · ${q.frameRate} FPS` : ""}
+                          {q.height}p{q.frameRate ? ` · ${q.frameRate} FPS` : ""}{q.codec ? ` · ${q.codec}` : ""}
                         </option>
                       ))}
                     </select>

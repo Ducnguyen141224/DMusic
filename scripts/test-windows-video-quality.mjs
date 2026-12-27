@@ -24,31 +24,34 @@ test("Windows Auto budgets each presentation mode", () => {
   assert.equal(windowsAutoVideoHeight({ ...largeStage, renderedHeight: 320 }), 480);
 });
 
-test("HLS excludes expensive variants even at the same resolution", () => {
+test("HLS caps resolution and keeps every available frame rate within that height", () => {
   const levels = [
     { width: 640, height: 360, frameRate: 30 },
     { width: 1280, height: 720, frameRate: 30 },
     { width: 1280, height: 720, frameRate: 60 },
     { width: 1920, height: 1080, frameRate: 60 },
   ];
-  assert.equal(windowsHlsAutoLevel(levels, 720), 1);
-  assert.equal(windowsHlsAutoLevel(levels, 1080), 1);
-  assert.equal(windowsHlsAutoLevel([levels[0], levels[2], levels[3]], 1080), 1);
+  assert.equal(windowsHlsAutoLevel(levels, 720), 2);
+  assert.equal(windowsHlsAutoLevel(levels, 1080), 3);
+  assert.equal(windowsHlsAutoLevel([levels[0], levels[2], levels[3]], 1080), 2);
   assert.equal(windowsHlsAutoLevel(levels, 360), 0);
   assert.equal(windowsHlsAutoLevel(levels.slice(-1), 240), 0);
   assert.equal(windowsHlsAutoLevel([], 720), -1);
 });
 
-test("DASH restricts automatic track selection by height and frame rate", () => {
-  assert.deepEqual(windowsDashAutoRestrictions(720), { maxHeight: 720, maxFrameRate: 30 });
+test("DASH restricts automatic track selection by height", () => {
+  assert.deepEqual(windowsDashAutoRestrictions(720), { maxHeight: 720 });
 });
 
 test("Returning to DASH Auto keeps the audio track and picks the lowest available quality if needed", () => {
   const sameAudio = { id: 1, height: 720, frameRate: 30, audioId: 1, bandwidth: 2500, active: false };
   const otherAudio = { ...sameAudio, id: 2, height: 360, audioId: 2, bandwidth: 800 };
   const manual = { ...sameAudio, id: 3, height: 1080, frameRate: 60, active: true, bandwidth: 5500 };
+  const faster = { ...sameAudio, id: 4, frameRate: 60, bandwidth: 3500 };
+  assert.equal(windowsDashAutoTrack([manual, sameAudio, faster], 1080), undefined);
   assert.equal(windowsDashAutoTrack([manual, otherAudio, sameAudio], 480), sameAudio);
   assert.equal(windowsDashAutoTrack([manual, otherAudio], 480), undefined);
+  assert.equal(windowsDashAutoTrack([manual, sameAudio, faster], 720), faster);
 });
 
 test("Windows quality options preserve 30 and 60 fps at the same resolution", () => {
@@ -63,4 +66,13 @@ test("Windows quality options preserve 30 and 60 fps at the same resolution", ()
     [1, 30], [3, 60], [4, undefined],
   ]);
   assert.deepEqual(videoQualityOptions(tracks, false).map(({ id }) => id), [3, 4]);
+});
+
+test("Windows keeps alternative codecs at the same resolution and frame rate", () => {
+  const avc = { id: 1, height: 1080, frameRate: 60, bandwidth: 8000, videoCodec: "avc1.64002a" };
+  const vp9 = { ...avc, id: 2, bandwidth: 6000, videoCodec: "vp09.00.41.08" };
+  assert.deepEqual(videoQualityOptions([avc, vp9], true).map(({ id, codec }) => [id, codec]), [
+    [1, "H.264"], [2, "VP9"],
+  ]);
+  assert.deepEqual(videoQualityOptions([avc, vp9], false).map(({ id }) => id), [1]);
 });

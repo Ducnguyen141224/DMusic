@@ -1,5 +1,4 @@
 const qualityHeights = [240, 360, 480, 720, 1080];
-const autoFrameRate = 30;
 
 export function windowsAutoVideoHeight({
   renderedHeight,
@@ -22,30 +21,18 @@ export function windowsAutoVideoHeight({
 }
 
 export function windowsHlsAutoLevel(
-  levels: ReadonlyArray<{ width: number; height: number; frameRate: number }>,
+  levels: ReadonlyArray<{ height: number }>,
   maxHeight: number,
 ) {
   if (!levels.length) return -1;
-  const pixelBudget = maxHeight * maxHeight * (16 / 9) * autoFrameRate;
-  const firstOverBudget = levels.findIndex(({ width, height, frameRate }) =>
-    height > maxHeight ||
-    (width || height * (16 / 9)) * height * (frameRate || autoFrameRate) > pixelBudget,
-  );
+  const firstOverBudget = levels.findIndex(({ height }) => height > maxHeight);
   // hls.js caps a range of level indices. Keep its first level playable
   // when the server only offers variants above the budget.
-  const cap = firstOverBudget < 0 ? levels.length - 1 : Math.max(0, firstOverBudget - 1);
-  const firstHighFrameRate = levels.findIndex(({ frameRate }) => frameRate > autoFrameRate);
-  // Once the ladder offers HD at 30 fps, avoid paying for extra frames in Auto.
-  // Keep the pixel budget as the fallback for ladders that offer HD only at 60 fps.
-  if (firstHighFrameRate > 0 && firstHighFrameRate <= cap &&
-      levels[firstHighFrameRate - 1].height >= 720) {
-    return firstHighFrameRate - 1;
-  }
-  return cap;
+  return firstOverBudget < 0 ? levels.length - 1 : Math.max(0, firstOverBudget - 1);
 }
 
 export function windowsDashAutoRestrictions(maxHeight: number) {
-  return { maxHeight, maxFrameRate: autoFrameRate };
+  return { maxHeight };
 }
 
 export type VideoQualityOption = {
@@ -53,7 +40,21 @@ export type VideoQualityOption = {
   height: number;
   bandwidth: number;
   frameRate?: number;
+  codec?: string;
 };
+
+function videoCodecLabel(codec?: string | null) {
+  const profile = codec?.split(".")[0].toLowerCase();
+  switch (profile) {
+    case "vp9":
+    case "vp09": return "VP9";
+    case "avc1":
+    case "avc3": return "H.264";
+    case "av01": return "AV1";
+    case "hvc1":
+    case "hev1": return "HEVC";
+  }
+}
 
 export function videoQualityOptions(
   variants: ReadonlyArray<{
@@ -61,17 +62,19 @@ export function videoQualityOptions(
     height?: number | null;
     bandwidth: number;
     frameRate?: number | null;
+    videoCodec?: string | null;
   }>,
-  showFrameRates: boolean,
+  showStreamDetails: boolean,
 ) {
   const options = new Map<string, VideoQualityOption>();
-  for (const { id, height, bandwidth, frameRate } of variants) {
+  for (const { id, height, bandwidth, frameRate, videoCodec } of variants) {
     if (!height) continue;
-    const fps = showFrameRates && frameRate ? Math.round(frameRate) : undefined;
-    const key = `${height}:${fps ?? 0}`;
+    const fps = showStreamDetails && frameRate ? Math.round(frameRate) : undefined;
+    const codec = showStreamDetails ? videoCodecLabel(videoCodec) : undefined;
+    const key = `${height}:${fps ?? 0}:${codec ?? ""}`;
     const previous = options.get(key);
     if (!previous || bandwidth > previous.bandwidth) {
-      options.set(key, { id, height, bandwidth, frameRate: fps });
+      options.set(key, { id, height, bandwidth, frameRate: fps, codec });
     }
   }
   return [...options.values()].sort(
@@ -86,18 +89,17 @@ export type WindowsDashTrack = {
   audioId?: number | null;
   height?: number | null;
   frameRate?: number | null;
+  videoCodec?: string | null;
 };
 
 export function windowsDashAutoTrack(tracks: readonly WindowsDashTrack[], maxHeight: number) {
   const active = tracks.find((track) => track.active);
-  function fitsBudget(track: WindowsDashTrack) {
-    return (track.height ?? 0) <= maxHeight && (track.frameRate ?? 0) <= autoFrameRate;
-  }
-  if (!active || fitsBudget(active)) return undefined;
+  if (!active || (active.height ?? 0) <= maxHeight) return undefined;
 
   const compatible = tracks.filter((track) => track.height && track.audioId === active.audioId);
-  const preferred = compatible.filter(fitsBudget).sort(
-    (a, b) => (b.height ?? 0) - (a.height ?? 0) || a.bandwidth - b.bandwidth,
+  const preferred = compatible.filter((track) => (track.height ?? 0) <= maxHeight).sort(
+    (a, b) => (b.height ?? 0) - (a.height ?? 0)
+      || (b.frameRate ?? 0) - (a.frameRate ?? 0) || a.bandwidth - b.bandwidth,
   );
   const target = preferred[0] ?? compatible.sort((a, b) => a.bandwidth - b.bandwidth)[0];
   if (target?.id !== active.id) return target;
