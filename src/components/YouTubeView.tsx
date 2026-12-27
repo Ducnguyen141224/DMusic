@@ -7,7 +7,14 @@ import {
 import { createYouTubeWatchRequests } from "../youtubeWatchRequests";
 import { useBackHandler } from "../backNavigation";
 import { youtubeTimeStore } from "../playbackTime";
-import { isPageVisible, onPageVisibilityChange } from "../pageVisibility";
+import { isPageVisible, onPageVisibilityChange, usePageVisible } from "../pageVisibility";
+import {
+  windowsAutoVideoHeight,
+  windowsDashAutoRestrictions,
+  windowsDashAutoTrack,
+  windowsHlsAutoLevel,
+  type WindowsDashTrack,
+} from "../windowsVideoQuality";
 import type { YouTubePlaybackControls, YouTubePlaybackState } from "../youtubePlayback";
 import { createInlineVideoSurfaceWriter, enqueueNativePlaybackWrite } from "../androidPlaybackLifecycle";
 import {
@@ -3955,6 +3962,8 @@ function ShakaVideoPlayer({
   const videoRef = useRef<HTMLVideoElement>(null);
   const nativeMedia = native && android;
   const desktopVideo = native && !android;
+  const windowsVideo = desktopVideo && /Windows/i.test(navigator.userAgent);
+  const windowVisible = usePageVisible();
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
   const playAllowedRef = useRef(true);
@@ -4086,6 +4095,8 @@ function ShakaVideoPlayer({
     destroy: () => void;
     liveSyncPosition?: number | null;
     currentLevel: number;
+    autoLevelCapping: number;
+    levels: ReadonlyArray<{ width: number; height: number; frameRate: number }>;
     audioTrack: number;
     audioTracks: Array<{
       id: number;
@@ -4096,15 +4107,10 @@ function ShakaVideoPlayer({
   } | null>(null);
   const shakaRef = useRef<{
     destroy: () => Promise<void>;
-    selectVariantTrack: (t: unknown, clearBuffer?: boolean) => void;
+    selectVariantTrack: (t: unknown, clearBuffer?: boolean, safeMargin?: number) => void;
     configure: (cfg: object) => void;
     addEventListener: (name: string, fn: (ev: unknown) => void) => void;
-    getVariantTracks: () => Array<{
-      id: number;
-      height?: number | null;
-      bandwidth: number;
-      active: boolean;
-    }>;
+    getVariantTracks: () => WindowsDashTrack[];
   } | null>(null);
 
   const [playback, setPlayback] = useState<VideoPlayback | null>(null);
@@ -4123,14 +4129,16 @@ function ShakaVideoPlayer({
   const [bufferedEnd, setBufferedEnd] = useState(0);
   const [scrubTime, setScrubTime] = useState<number | null>(null);
 
-  useEffect(() => onPageVisibilityChange(() => {
+  const refreshVideoClock = useCallback(() => {
     const media = videoRef.current;
     if (!isPageVisible() || !media) return;
     setCurrentTime(media.currentTime);
     const ranges = media.buffered;
     setBufferedEnd(ranges.length > 0 ? ranges.end(ranges.length - 1) : 0);
     setLiveWindow(liveWindowRef.current);
-  }), []);
+  }, []);
+
+  useEffect(() => onPageVisibilityChange(refreshVideoClock), [refreshVideoClock]);
 
   const [controlsVisible, setControlsVisible] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -4160,6 +4168,35 @@ function ShakaVideoPlayer({
   const [isPinching, setIsPinching] = useState(false);
   const [videoAspect, setVideoAspect] = useState(16 / 9);
   const [stageSize, setStageSize] = useState({ w: 16, h: 9 });
+  const showVideoClock = !windowsVideo || minimized || controlsVisible || menuOpen || moreOpen;
+  useEffect(() => {
+    if (windowsVideo && showVideoClock) refreshVideoClock();
+  }, [windowsVideo, showVideoClock, refreshVideoClock]);
+
+  const windowsAutoHeight = windowsAutoVideoHeight({
+    renderedHeight: Math.min(stageSize.h, stageSize.w / videoAspect),
+    pixelRatio: window.devicePixelRatio,
+    minimized,
+    fullscreen: isFullscreen,
+    windowVisible,
+  });
+  const windowsAutoHeightRef = useRef(windowsAutoHeight);
+  windowsAutoHeightRef.current = windowsAutoHeight;
+
+  const updateHlsAutoLevel = useCallback(() => {
+    const hls = hlsRef.current;
+    if (windowsVideo && hls?.levels.length) {
+      hls.autoLevelCapping = windowsHlsAutoLevel(hls.levels, windowsAutoHeightRef.current);
+    }
+  }, [windowsVideo]);
+
+  useEffect(() => {
+    if (!windowsVideo) return;
+    updateHlsAutoLevel();
+    shakaRef.current?.configure({
+      abr: { restrictions: windowsDashAutoRestrictions(windowsAutoHeight) },
+    });
+  }, [windowsVideo, windowsAutoHeight, updateHlsAutoLevel]);
   const [zoomToast, setZoomToast] = useState<string | null>(null);
   const [seekRipple, setSeekRipple] = useState<{
     side: "left" | "right";
@@ -5538,7 +5575,7 @@ function ShakaVideoPlayer({
             maxBufferLength: 24,
             maxMaxBufferLength: desktopVideo ? 36 : 48,
             backBufferLength: desktopVideo ? 15 : 30,
-            capLevelToPlayerSize: true,
+            capLevelToPlayerSize: !windowsVideo,
             ...(android ? {
               // Some Android decoders reject the HE-AAC rendition that appears
               // first in YouTube live masters. Prefer the compatible AAC-LC group.
@@ -5558,6 +5595,7 @@ function ShakaVideoPlayer({
             levelLoadingTimeOut: 12000,
             manifestLoadingTimeOut: 12000,
             audioPreference: { audioCodec: "mp4a.40.2" },
+            ...(windowsVideo ? { startLevel: -1 } : {}),
             ...(liveRef.current ? liveConfig : {}),
           });
           hlsRef.current = hls as unknown as typeof hlsRef.current;
@@ -5776,8 +5814,10 @@ function ShakaVideoPlayer({
           };
 
           hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, syncHlsAudioTracks);
+          if (windowsVideo) hls.on(Hls.Events.LEVELS_UPDATED, updateHlsAutoLevel);
           hls.on(Hls.Events.MANIFEST_PARSED, (_ev, data) => {
             if (cancelled) return;
+            updateHlsAutoLevel();
             if (android && liveRef.current) {
               const compatible = data.levels
                 .map((level, id) => ({ level, id }))
@@ -5956,7 +5996,12 @@ function ShakaVideoPlayer({
             timeout: 15000,
           },
         },
-        abr: { enabled: true },
+        abr: {
+          enabled: true,
+          ...(windowsVideo ? {
+            restrictions: windowsDashAutoRestrictions(windowsAutoHeightRef.current),
+          } : {}),
+        },
       });
 
       const shakaStart =
@@ -6088,6 +6133,11 @@ function ShakaVideoPlayer({
     if (!player) return;
     if (val === "auto") {
       setSelectedQuality("auto");
+      if (windowsVideo) {
+        const target = windowsDashAutoTrack(player.getVariantTracks(), windowsAutoHeightRef.current);
+        // Let the lighter track start after two seconds of the existing buffer.
+        if (target) player.selectVariantTrack(target, true, 2);
+      }
       player.configure({ abr: { enabled: true } });
       return;
     }
@@ -6728,7 +6778,7 @@ function ShakaVideoPlayer({
                       value={String(selectedQuality)}
                       onChange={(e) => handleQualityChange(e.target.value)}
                     >
-                      <option value="auto">Tự động</option>
+                      <option value="auto">{windowsVideo ? "Tự động (tiết kiệm GPU)" : "Tự động"}</option>
                       {qualities.map((q) => (
                         <option key={q.id} value={q.id}>
                           {q.height}p
@@ -6991,7 +7041,7 @@ function ShakaVideoPlayer({
             }}
             onCanPlay={() => setBuffering(false)}
             onProgress={(e) => {
-              if (!isPageVisible()) return;
+              if (!showVideoClock || !isPageVisible()) return;
               const el = e.currentTarget;
               if (el.buffered.length > 0) {
                 setBufferedEnd(el.buffered.end(el.buffered.length - 1));
@@ -7017,7 +7067,7 @@ function ShakaVideoPlayer({
                 youtubeTimeStore.setTime(t, Number.isFinite(el.duration) ? el.duration : 0);
               }
               currentTimeRef.current = t;
-              if (isPageVisible()) {
+              if (showVideoClock && isPageVisible()) {
                 setCurrentTime(t);
                 if (el.buffered.length > 0) {
                   setBufferedEnd(el.buffered.end(el.buffered.length - 1));
