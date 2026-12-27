@@ -66,6 +66,24 @@
   outline-offset: 2px;
 }
 
+/* The shell already draws the glass underneath these surfaces. Avoid
+   resampling that backdrop every video frame in desktop WebView2. */
+[data-windows-video] .yt-st-chrome,
+[data-windows-video] .yt-st-root .yt-live-chat,
+[data-windows-video] .dmusic-glass-input.css-glass-input {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+[data-windows-video] .yt-st-chrome {
+  background: linear-gradient(135deg, #191929fa, #0d101cf7);
+}
+[data-windows-video] .yt-st-root .yt-live-chat {
+  background: linear-gradient(155deg, #202131df, #0e0f1ad9);
+}
+[data-windows-video] .yt-chat-list {
+  contain: paint;
+}
+
 /* ---------------- Sticky Frosted Glass Chrome ---------------- */
 .yt-st-chrome {
   position: sticky;

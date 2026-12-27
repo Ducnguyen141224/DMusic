@@ -58,6 +58,7 @@ export type WidgetPlayerState = {
   liked?: boolean;
   accent?: string;
   desktopMode?: boolean;
+  covered?: boolean;
   locked?: boolean;
   quickPicks?: WidgetTrackItem[];
   queue?: WidgetTrackItem[];
@@ -736,6 +737,7 @@ export function WidgetVisualSurface({
 
 export function DesktopWidget({ kind = "player" }: { kind?: WidgetKind }) {
   const nativeEnv = isTauri();
+  const [hidden, setHidden] = useState(() => document.hidden);
   const [state, setState] = useState<WidgetPlayerState>(() =>
     nativeEnv
       ? { desktopMode: true }
@@ -799,6 +801,7 @@ export function DesktopWidget({ kind = "player" }: { kind?: WidgetKind }) {
     });
     void off.then(refresh);
     const onVisible = () => {
+      setHidden(document.hidden);
       if (document.visibilityState === "visible") {
         receivedEvent = false;
         void refresh();
@@ -864,7 +867,7 @@ export function DesktopWidget({ kind = "player" }: { kind?: WidgetKind }) {
   };
 
   return (
-    <main className="dw-window-host">
+    <main className="dw-window-host" data-widget-covered={state.covered || hidden || undefined}>
       <WidgetVisualSurface
         kind={kind}
         state={state}

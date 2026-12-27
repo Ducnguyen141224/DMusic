@@ -1,3 +1,10 @@
+## v0.7.3
+
+- Giảm tải GPU Windows khi xem YouTube và mini-player, dừng sóng widget khi ẩn hoặc bị che hoàn toàn và khôi phục khi hiện lại.
+- Giảm blur chồng và cập nhật giao diện dư thừa.
+- Cho phép chọn livestream Windows tối đa 1440p, giữ chế độ tự động và phục hồi khi nguồn lỗi.
+- Kiểm tra nguồn HLS cục bộ 1080p60 và 1440p60, chưa xác minh livestream 1440p từ máy chủ YouTube.
+
 # DMusic 0.7.0 — cài đặt và phát hành
 
 Tải EXE Windows hoặc APK Android tại [DMusic Releases](https://github.com/Ducnguyen141224/DMusic/releases/latest). Bản **0.7.0** chuẩn hóa hoàn toàn cơ chế chống trùng chuyển bài SoundCloud, làm lại **Mix của bạn** tạo hàng đợi đa dạng trực tiếp, hợp nhất giao diện YouTube đa tab kiểu StreamTube mang phong cách Liquid Glass, đồng bộ kéo mini-player native trên Android (`PopupWindow` + `Choreographer` vsync) và xử lý toàn bộ 42 mục rà soát chuyên sâu (`PR #17`).

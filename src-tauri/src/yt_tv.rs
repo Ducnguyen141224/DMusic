@@ -2540,8 +2540,13 @@ mod tests {
         assert!(login_attempt_active(Some(begin_login_attempt()), next_g));
     }
 
+    // These independent scenarios share the process-wide session epoch. Keep
+    // the concurrent requests inside each scenario, but isolate their fixtures.
+    static SESSION_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn unified_commit_lock_blocks_stale_account_a_after_b_commits() {
+        let _scenario = SESSION_TEST_LOCK.lock().await;
         let dir = std::env::temp_dir().join(format!("dmusic-tv-lock-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = std::sync::Arc::new(Store::open(&dir.join("dmusic.sqlite3")).unwrap());
@@ -2691,6 +2696,7 @@ mod tests {
 
     #[tokio::test]
     async fn o04_sync_subscriptions_commit_rejects_stale_epoch_under_lock() {
+        let _scenario = SESSION_TEST_LOCK.lock().await;
         let dir = std::env::temp_dir().join(format!("dmusic-sync-epoch-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("dmusic.sqlite3")).unwrap();

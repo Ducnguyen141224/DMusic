@@ -41,7 +41,8 @@ assert.match(ytView, /fragLoadingMaxRetry:\s*6/, "Increase HLS fragment retries"
 assert.match(ytView, /const recoverVod = \(\) =>/, "HLS VOD must support bounded auto-recovery");
 assert.match(ytView, /const recoverShaka = \(\) =>/, "Shaka DASH must support bounded auto-recovery");
 assert.match(ytView, /stuckSeekSince/, "Live watchdog must detect stuck seeking");
-assert.match(ytView, /vodWatchdog = setInterval/, "Must run VOD stall watchdog");
+assert.match(ytView, /clearInterval\(playbackWatchdog\);\s*playbackWatchdog = liveRef.current\s*\? setInterval\(checkLiveProgress/, "Switch watchdog when a live playlist is detected");
+assert.match(ytView, /setInterval\(checkVodProgress, 4_000\)/, "Must run VOD stall watchdog");
 assert.match(ytView, /nativeLiveAutoRetryRef/, "Android native poll must auto-retry live/403/502 errors");
 assert.match(ytView, /withCacheBust\(fresh\.url\)/, "Recovery reloads must bust local proxy cache");
 

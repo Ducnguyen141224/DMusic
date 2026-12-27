@@ -1,4 +1,5 @@
-const qualityHeights = [240, 360, 480, 720, 1080];
+export const WINDOWS_LIVE_MAX_HEIGHT = 1440;
+const qualityHeights = [240, 360, 480, 720, 1080, WINDOWS_LIVE_MAX_HEIGHT];
 
 export function windowsAutoVideoHeight({
   renderedHeight,
@@ -6,17 +7,20 @@ export function windowsAutoVideoHeight({
   minimized,
   fullscreen,
   windowVisible,
+  live = false,
 }: {
   renderedHeight: number;
   pixelRatio: number;
   minimized: boolean;
   fullscreen: boolean;
   windowVisible: boolean;
+  live?: boolean;
 }) {
   if (!windowVisible) return 240;
-  const ceiling = minimized ? 360 : fullscreen ? 1080 : 720;
-  if (renderedHeight < 16) return ceiling;
-  const target = renderedHeight * Math.min(pixelRatio, 1.25);
+  const fullscreenLimit = live ? WINDOWS_LIVE_MAX_HEIGHT : 1080;
+  const ceiling = minimized ? 360 : fullscreen ? fullscreenLimit : 720;
+  if (renderedHeight < 16) return Math.min(1080, ceiling);
+  const target = renderedHeight * (live && fullscreen ? pixelRatio : Math.min(pixelRatio, 1.25));
   return Math.min(ceiling, qualityHeights.find((height) => height >= target) ?? ceiling);
 }
 

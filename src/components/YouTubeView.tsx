@@ -10,6 +10,7 @@ import { youtubeTimeStore } from "../playbackTime";
 import { isPageVisible, onPageVisibilityChange, usePageVisible } from "../pageVisibility";
 import {
   videoQualityOptions,
+  WINDOWS_LIVE_MAX_HEIGHT,
   windowsAutoVideoHeight,
   windowsDashAutoRestrictions,
   windowsDashAutoTrack,
@@ -4093,20 +4094,9 @@ function ShakaVideoPlayer({
     startScale: 1,
   });
 
-  const hlsRef = useRef<{
-    destroy: () => void;
-    liveSyncPosition?: number | null;
-    currentLevel: number;
-    autoLevelCapping: number;
-    levels: ReadonlyArray<{ width: number; height: number; frameRate: number }>;
-    audioTrack: number;
-    audioTracks: Array<{
-      id: number;
-      name?: string;
-      lang?: string;
-      default?: boolean;
-    }>;
-  } | null>(null);
+  const hlsRef = useRef<import("hls.js").default | null>(null);
+  const liveQualityRef = useRef<VideoQualityOption | null>(null);
+  const liveRecoveryHeight = useRef(WINDOWS_LIVE_MAX_HEIGHT);
   const shakaRef = useRef<{
     destroy: () => Promise<void>;
     selectVariantTrack: (t: unknown, clearBuffer?: boolean, safeMargin?: number) => void;
@@ -4170,7 +4160,11 @@ function ShakaVideoPlayer({
   const [isPinching, setIsPinching] = useState(false);
   const [videoAspect, setVideoAspect] = useState(16 / 9);
   const [stageSize, setStageSize] = useState({ w: 16, h: 9 });
-  const showVideoClock = !windowsVideo || minimized || controlsVisible || menuOpen || moreOpen;
+  // Live mini progress is fixed at 100%. Keep publishing to the shared
+  // time store for the footer and widget without repainting the player.
+  const showVideoClock = !windowsVideo || (minimized ? !isLive : controlsVisible || menuOpen || moreOpen);
+  const showVideoClockRef = useRef(showVideoClock);
+  showVideoClockRef.current = showVideoClock;
   useEffect(() => {
     if (windowsVideo && showVideoClock) refreshVideoClock();
   }, [windowsVideo, showVideoClock, refreshVideoClock]);
@@ -4181,6 +4175,7 @@ function ShakaVideoPlayer({
     minimized,
     fullscreen: isFullscreen,
     windowVisible,
+    live: isLive,
   });
   const windowsAutoHeightRef = useRef(windowsAutoHeight);
   windowsAutoHeightRef.current = windowsAutoHeight;
@@ -4188,7 +4183,10 @@ function ShakaVideoPlayer({
   const updateHlsAutoLevel = useCallback(() => {
     const hls = hlsRef.current;
     if (windowsVideo && hls?.levels.length) {
-      hls.autoLevelCapping = windowsHlsAutoLevel(hls.levels, windowsAutoHeightRef.current);
+      const limit = liveRef.current
+        ? Math.min(windowsAutoHeightRef.current, liveRecoveryHeight.current)
+        : windowsAutoHeightRef.current;
+      hls.autoLevelCapping = windowsHlsAutoLevel(hls.levels, limit);
     }
   }, [windowsVideo]);
 
@@ -5026,6 +5024,8 @@ function ShakaVideoPlayer({
     nativeStartedRef.current = false;
     nativeEndedSentRef.current = false;
     liveRef.current = video.isLive;
+    liveQualityRef.current = null;
+    liveRecoveryHeight.current = WINDOWS_LIVE_MAX_HEIGHT;
     livePausedRef.current = false;
     setIsLive(video.isLive);
     liveWindowRef.current = { start: 0, end: 0 };
@@ -5535,8 +5535,7 @@ function ShakaVideoPlayer({
 
     let cancelled = false;
     let liveRetryTimer: ReturnType<typeof setTimeout> | undefined;
-    let liveWatchdog: ReturnType<typeof setInterval> | undefined;
-    let vodWatchdog: ReturnType<typeof setInterval> | undefined;
+    let playbackWatchdog: ReturnType<typeof setInterval> | undefined;
     const withCacheBust = (url: string) =>
       `${url}${url.includes("?") ? "&" : "?"}r=${Date.now()}`;
 
@@ -5598,7 +5597,7 @@ function ShakaVideoPlayer({
             ...(windowsVideo ? { startLevel: -1 } : {}),
             ...(liveRef.current ? liveConfig : {}),
           });
-          hlsRef.current = hls as unknown as typeof hlsRef.current;
+          hlsRef.current = hls;
           let recoveredMedia = false;
           let retriedNetwork = false;
           let liveRetries = 0;
@@ -5694,17 +5693,57 @@ function ShakaVideoPlayer({
               });
           };
 
+          const syncQualities = () => {
+            if (windowsVideo && liveRef.current && hls.levels.length &&
+                hls.levels.every(level => level.height > WINDOWS_LIVE_MAX_HEIGHT)) {
+              // Level zero is still selectable by hls.js even with an ABR cap.
+              hls.config.autoStartLoad = false;
+              hls.stopLoad();
+              setQualities([]);
+              setBuffering(false);
+              setError("Livestream không có luồng phù hợp từ 1440p trở xuống.");
+              return false;
+            }
+            const options = videoQualityOptions(hls.levels.map((level, id) => ({
+              id, height: level.height, frameRate: level.frameRate,
+              videoCodec: level.videoCodec, bandwidth: level.bitrate || 0,
+            })), windowsVideo);
+            if (windowsVideo && liveRef.current) {
+              // Late live detection and a refreshed playlist can change level IDs.
+              const allowed = options.filter(q => q.height <= WINDOWS_LIVE_MAX_HEIGHT);
+              setQualities(allowed);
+              const manual = liveQualityRef.current;
+              if (manual) {
+                const match = allowed.find(q => q.height === manual.height &&
+                  q.frameRate === manual.frameRate && q.codec === manual.codec);
+                liveQualityRef.current = match ?? null;
+                setSelectedQuality(match?.id ?? "auto");
+                if (hls.manualLevel !== (match?.id ?? -1)) hls.loadLevel = match?.id ?? -1;
+              }
+            } else setQualities(options);
+            return true;
+          };
+
           hls.on(Hls.Events.LEVEL_LOADED, (_ev, { details }) => {
             if (cancelled) return;
             if (details.live && !liveRef.current) {
               liveRef.current = true;
+              startWatchdog();
               setIsLive(true);
               Object.assign(hls.config, liveConfig);
+              if (windowsVideo) {
+                updateHlsAutoLevel();
+                if (!syncQualities()) return;
+                if (hls.levels[hls.loadLevel]?.height > WINDOWS_LIVE_MAX_HEIGHT) {
+                  hls.currentLevel = -1;
+                  setSelectedQuality("auto");
+                }
+              }
             }
             if (details.live) {
               const start = details.fragments[0]?.start ?? 0;
               liveWindowRef.current = { start, end: details.edge };
-              if (isPageVisible()) setLiveWindow(liveWindowRef.current);
+              if (showVideoClockRef.current && isPageVisible()) setLiveWindow(liveWindowRef.current);
             }
           });
           hls.on(Hls.Events.FRAG_BUFFERED, () => {
@@ -5724,7 +5763,7 @@ function ShakaVideoPlayer({
               if (el.readyState >= 3) setError("");
             }
           });
-          liveWatchdog = setInterval(() => {
+          const checkLiveProgress = () => {
             if (cancelled || !liveRef.current) return;
             const now = performance.now();
             if (Math.abs(el.currentTime - lastPosition) > 0.1) {
@@ -5751,9 +5790,10 @@ function ShakaVideoPlayer({
                 recoverLive();
               }
             }
-          }, 3_000);
-          vodWatchdog = setInterval(() => {
-            if (cancelled || liveRef.current || el.paused || el.ended || !playAllowedRef.current) {
+          };
+          const checkVodProgress = () => {
+            if (cancelled || liveRef.current) return;
+            if (el.paused || el.ended || !playAllowedRef.current) {
               lastProgress = performance.now();
               lastPosition = el.currentTime;
               nudgedVodLoad = false;
@@ -5774,7 +5814,16 @@ function ShakaVideoPlayer({
               nudgedVodLoad = true;
               hls.startLoad(el.currentTime);
             }
-          }, 4_000);
+          };
+          // One owner for lastProgress. The VOD timer used to reset the live
+          // stall clock every four seconds, preventing automatic recovery.
+          function startWatchdog() {
+            clearInterval(playbackWatchdog);
+            playbackWatchdog = liveRef.current
+              ? setInterval(checkLiveProgress, 3_000)
+              : setInterval(checkVodProgress, 4_000);
+          }
+          startWatchdog();
 
           const syncHlsAudioTracks = () => {
             if (cancelled) return;
@@ -5814,7 +5863,18 @@ function ShakaVideoPlayer({
           };
 
           hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, syncHlsAudioTracks);
-          if (windowsVideo) hls.on(Hls.Events.LEVELS_UPDATED, updateHlsAutoLevel);
+          if (windowsVideo) hls.on(Hls.Events.LEVEL_SWITCHING, () => {
+            // hls.js may release a manual level during a nonfatal retry.
+            if (!cancelled && liveRef.current && hls.autoLevelEnabled && liveQualityRef.current) {
+              liveQualityRef.current = null;
+              setSelectedQuality("auto");
+            }
+          });
+          if (windowsVideo) hls.on(Hls.Events.LEVELS_UPDATED, () => {
+            if (cancelled) return;
+            updateHlsAutoLevel();
+            syncQualities();
+          });
           hls.on(Hls.Events.MANIFEST_PARSED, (_ev, data) => {
             if (cancelled) return;
             updateHlsAutoLevel();
@@ -5826,13 +5886,7 @@ function ShakaVideoPlayer({
                 .sort((a, b) => b.level.height - a.level.height);
               if (compatible.length) hls.startLevel = compatible[0].id;
             }
-            setQualities(videoQualityOptions(data.levels.map((level, id) => ({
-              id,
-              height: level.height,
-              frameRate: level.frameRate,
-              videoCodec: level.videoCodec,
-              bandwidth: level.bitrate || 0,
-            })), windowsVideo));
+            if (!syncQualities()) return;
             syncHlsAudioTracks();
             el.playbackRate = speedRef.current;
             if (pendingResumeTime !== null && pendingResumeTime > 0.5 && !liveRef.current) {
@@ -5848,6 +5902,17 @@ function ShakaVideoPlayer({
           hls.on(Hls.Events.ERROR, (_ev, data) => {
             if (cancelled || !data.fatal) return;
             if (liveRef.current) {
+              if (windowsVideo && (data.type === Hls.ErrorTypes.MEDIA_ERROR ||
+                  data.type === Hls.ErrorTypes.NETWORK_ERROR)) {
+                const failed = hls.levels[hls.loadLevel] ?? hls.levels[hls.currentLevel];
+                if (failed?.height > 1080 && hls.levels.some(l => l.height > 0 && l.height <= 1080)) {
+                  liveRecoveryHeight.current = 1080;
+                  liveQualityRef.current = null;
+                  setSelectedQuality("auto");
+                  updateHlsAutoLevel();
+                  hls.loadLevel = -1;
+                }
+              }
               if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recoveredMedia) {
                 recoveredMedia = true;
                 hls.recoverMediaError();
@@ -5952,7 +6017,7 @@ function ShakaVideoPlayer({
         }
       });
 
-      vodWatchdog = setInterval(() => {
+      playbackWatchdog = setInterval(() => {
         if (cancelled || el.paused || el.ended || !playAllowedRef.current) {
           shakaLastProgress = performance.now();
           shakaLastPos = el.currentTime;
@@ -5971,6 +6036,7 @@ function ShakaVideoPlayer({
       }, 4_000);
 
       player.configure({
+        ...(windowsVideo && liveRef.current ? { restrictions: { maxHeight: WINDOWS_LIVE_MAX_HEIGHT } } : {}),
         streaming: {
           bufferingGoal: desktopVideo ? 20 : 24,
           rebufferingGoal: 1.5,
@@ -6016,8 +6082,7 @@ function ShakaVideoPlayer({
     return () => {
       cancelled = true;
       clearTimeout(liveRetryTimer);
-      clearInterval(liveWatchdog);
-      clearInterval(vodWatchdog);
+      clearInterval(playbackWatchdog);
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
@@ -6092,6 +6157,13 @@ function ShakaVideoPlayer({
     }
     const hls = hlsRef.current;
     if (hls) {
+      if (windowsVideo && liveRef.current) {
+        const manual = qualities.find(q => q.id === Number(val));
+        if (val !== "auto" && (!manual || manual.height > WINDOWS_LIVE_MAX_HEIGHT)) return;
+        liveQualityRef.current = manual ?? null;
+        liveRecoveryHeight.current = WINDOWS_LIVE_MAX_HEIGHT;
+        updateHlsAutoLevel();
+      }
       if (val === "auto") {
         setSelectedQuality("auto");
         hls.currentLevel = -1;
@@ -6242,6 +6314,7 @@ function ShakaVideoPlayer({
   seekToRef.current = seekTo;
   controlRef.current = {
     seek: (seconds) => {
+      const liveWindow = liveWindowRef.current;
       const target = liveRef.current && liveWindow.end > liveWindow.start
         ? liveWindow.start + seconds
         : seconds;
@@ -6967,9 +7040,30 @@ function ShakaVideoPlayer({
             ref={videoRef}
             crossOrigin="anonymous"
             className={`yt-video-el ${isPinching ? "is-pinching" : ""}`}
-            style={{ transform: `scale(${zoomScale})` }}
+            style={{
+              transform: windowsVideo && zoomScale === 1 ? undefined : `scale(${zoomScale})`,
+              willChange: windowsVideo && !isPinching ? "auto" : undefined,
+            }}
             playsInline
             poster={video.thumbnail}
+            onResize={windowsVideo ? (e) => {
+              // Some single-rendition HLS playlists omit RESOLUTION entirely.
+              const media = e.currentTarget;
+              if (!liveRef.current || media.videoHeight <= WINDOWS_LIVE_MAX_HEIGHT) return;
+              const hls = hlsRef.current;
+              const level = hls?.currentLevel ?? -1;
+              if (hls && level >= 0 && hls.levels.some((l, i) =>
+                i !== level && l.height > 0 && l.height <= WINDOWS_LIVE_MAX_HEIGHT)) {
+                liveQualityRef.current = null;
+                setSelectedQuality("auto");
+                hls.removeLevel(level);
+                hls.currentLevel = -1;
+              } else {
+                hls?.stopLoad();
+                media.pause();
+                setError("Livestream không có luồng phù hợp từ 1440p trở xuống.");
+              }
+            } : undefined}
             onLoadedMetadata={(e) => {
               const el = e.currentTarget;
               el.volume = muted ? 0 : volume;
@@ -6992,7 +7086,7 @@ function ShakaVideoPlayer({
             }}
             onDurationChange={(e) => {
               const d = e.currentTarget.duration;
-              if (Number.isFinite(d) && d > 0) setDuration(d);
+              if ((!windowsVideo || !liveRef.current) && Number.isFinite(d) && d > 0) setDuration(d);
             }}
             onPlay={() => {
               if (!playAllowedRef.current) { videoRef.current?.pause(); return; }

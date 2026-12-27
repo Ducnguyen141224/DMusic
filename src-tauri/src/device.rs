@@ -6,6 +6,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
+#[cfg(target_os = "windows")]
+mod visibility;
+
 use crate::{
     model::{AppError, Result},
     store::Store,
@@ -551,6 +554,7 @@ fn spawn_or_show_widget(
                     }
                     shape_widget(&styled);
                     apply_widget_zorder(&styled, dm);
+                    visibility::watch(styled);
                 })
                 .map_err(|_| AppError::MediaUnavailable)?;
         }
@@ -863,6 +867,7 @@ unsafe extern "system" fn widget_frame_proc(
             }
             WM_PRINT => DefSubclassProc(hwnd, message, wparam, lparam & !(PRF_NONCLIENT as isize)),
             WM_NCDESTROY => {
+                visibility::unwatch(hwnd);
                 if let Ok(mut modes) = hwnd_modes().lock() {
                     modes.remove(&(hwnd as isize));
                 }
@@ -1049,6 +1054,8 @@ fn merged_state_for_label(app: &AppHandle, label: &str) -> serde_json::Value {
     if let Some(obj) = value.as_object_mut() {
         obj.insert("desktopMode".into(), pref.desktop_mode.into());
         obj.insert("locked".into(), pref.locked.into());
+        #[cfg(target_os = "windows")]
+        obj.insert("covered".into(), visibility::covered(label).into());
     }
     value
 }
@@ -1072,6 +1079,11 @@ pub fn publish_widget_state(
         .lock()
         .map_err(|_| AppError::Storage)? = state;
     for (_, label, ..) in WIDGET_SPECS {
+        // Store the latest state once, then replay it when the widget is exposed.
+        #[cfg(target_os = "windows")]
+        if visibility::covered(label) {
+            continue;
+        }
         if app.get_webview_window(label).is_some() {
             emit_state_to_label(&app, label);
         }
