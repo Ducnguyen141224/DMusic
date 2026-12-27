@@ -56,9 +56,21 @@ function Check([string]$Name, [scriptblock]$Body, [string]$ExpectedError = '') {
 }
 Push-Location
 try {
-    foreach ($file in @("DMusic_${version}_x64-setup.exe", "DMusic_${version}_x64-setup.exe.sig", 'latest.json')) {
+    $windowsExe = "DMusic_${version}_x64-setup.exe"
+    foreach ($file in @($windowsExe, "${windowsExe}.sig")) {
         [IO.File]::WriteAllText((Join-Path $testDir $file), 'offline')
     }
+    $windowsManifest = @{
+        version = $version
+        platforms = @{
+            'windows-x86_64' = @{
+                url = "$baseUrl/$windowsExe"
+                signature = 'offline'
+                sha256 = (Get-FileHash -LiteralPath (Join-Path $testDir $windowsExe) -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+        }
+    }
+    [IO.File]::WriteAllText((Join-Path $testDir 'latest.json'), ($windowsManifest | ConvertTo-Json -Depth 4))
     $common = @{ Repo = $repo; ManifestPath = $manifest; AndroidDir = $testDir; WindowsDir = $testDir }
     Write-Apk $arm @($armCore)
     Write-Apk $x64 @($x64Core)

@@ -170,7 +170,7 @@ $headSha = (& git rev-parse HEAD 2>$null | Out-String).Trim()
 if ($headSha -notmatch '^[0-9a-f]{40}$') {
     throw "Unable to determine current git HEAD commit SHA."
 }
-$existingTagSha = (& git rev-list -n 1 $tag 2>$null | Out-String).Trim()
+$existingTagSha = (& git rev-parse --verify --quiet "refs/tags/${tag}^{commit}" | Out-String).Trim()
 if ($existingTagSha -and $existingTagSha -ne $headSha) {
     throw "Existing git tag $tag points to $existingTagSha, which does not match HEAD ($headSha)."
 }
