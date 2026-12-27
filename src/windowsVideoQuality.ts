@@ -48,6 +48,37 @@ export function windowsDashAutoRestrictions(maxHeight: number) {
   return { maxHeight, maxFrameRate: autoFrameRate };
 }
 
+export type VideoQualityOption = {
+  id: number;
+  height: number;
+  bandwidth: number;
+  frameRate?: number;
+};
+
+export function videoQualityOptions(
+  variants: ReadonlyArray<{
+    id: number;
+    height?: number | null;
+    bandwidth: number;
+    frameRate?: number | null;
+  }>,
+  showFrameRates: boolean,
+) {
+  const options = new Map<string, VideoQualityOption>();
+  for (const { id, height, bandwidth, frameRate } of variants) {
+    if (!height) continue;
+    const fps = showFrameRates && frameRate ? Math.round(frameRate) : undefined;
+    const key = `${height}:${fps ?? 0}`;
+    const previous = options.get(key);
+    if (!previous || bandwidth > previous.bandwidth) {
+      options.set(key, { id, height, bandwidth, frameRate: fps });
+    }
+  }
+  return [...options.values()].sort(
+    (a, b) => b.height - a.height || (a.frameRate ?? 0) - (b.frameRate ?? 0),
+  );
+}
+
 export type WindowsDashTrack = {
   id: number;
   active: boolean;

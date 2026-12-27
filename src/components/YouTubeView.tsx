@@ -9,10 +9,12 @@ import { useBackHandler } from "../backNavigation";
 import { youtubeTimeStore } from "../playbackTime";
 import { isPageVisible, onPageVisibilityChange, usePageVisible } from "../pageVisibility";
 import {
+  videoQualityOptions,
   windowsAutoVideoHeight,
   windowsDashAutoRestrictions,
   windowsDashAutoTrack,
   windowsHlsAutoLevel,
+  type VideoQualityOption,
   type WindowsDashTrack,
 } from "../windowsVideoQuality";
 import type { YouTubePlaybackControls, YouTubePlaybackState } from "../youtubePlayback";
@@ -4204,9 +4206,7 @@ function ShakaVideoPlayer({
     seq: number;
   } | null>(null);
 
-  const [qualities, setQualities] = useState<
-    Array<{ id: number; height: number; bandwidth: number }>
-  >([]);
+  const [qualities, setQualities] = useState<VideoQualityOption[]>([]);
   const [selectedQuality, setSelectedQuality] = useState<number | "auto">(
     "auto",
   );
@@ -5574,7 +5574,7 @@ function ShakaVideoPlayer({
             maxLiveSyncPlaybackRate: 1,
             maxBufferLength: 24,
             maxMaxBufferLength: desktopVideo ? 36 : 48,
-            backBufferLength: desktopVideo ? 15 : 30,
+            backBufferLength: windowsVideo ? 6 : desktopVideo ? 15 : 30,
             capLevelToPlayerSize: !windowsVideo,
             ...(android ? {
               // Some Android decoders reject the HE-AAC rendition that appears
@@ -5586,7 +5586,7 @@ function ShakaVideoPlayer({
           const hls = new Hls({
             maxBufferLength: 30,
             maxMaxBufferLength: desktopVideo ? 45 : 60,
-            backBufferLength: desktopVideo ? 15 : 30,
+            backBufferLength: windowsVideo ? 8 : desktopVideo ? 15 : 30,
             ...(desktopVideo ? { maxBufferSize: 40 * 1024 * 1024 } : {}),
             fragLoadingMaxRetry: 6,
             levelLoadingMaxRetry: 4,
@@ -5826,25 +5826,12 @@ function ShakaVideoPlayer({
                 .sort((a, b) => b.level.height - a.level.height);
               if (compatible.length) hls.startLevel = compatible[0].id;
             }
-            const byHeight = new Map<
-              number,
-              { id: number; height: number; bandwidth: number }
-            >();
-            data.levels.forEach((lvl, idx) => {
-              if (!lvl.height) return;
-              const bw = lvl.bitrate || 0;
-              const prev = byHeight.get(lvl.height);
-              if (!prev || bw > prev.bandwidth) {
-                byHeight.set(lvl.height, {
-                  id: idx,
-                  height: lvl.height,
-                  bandwidth: bw,
-                });
-              }
-            });
-            setQualities(
-              [...byHeight.values()].sort((a, b) => b.height - a.height),
-            );
+            setQualities(videoQualityOptions(data.levels.map((level, id) => ({
+              id,
+              height: level.height,
+              frameRate: level.frameRate,
+              bandwidth: level.bitrate || 0,
+            })), windowsVideo));
             syncHlsAudioTracks();
             el.playbackRate = speedRef.current;
             if (pendingResumeTime !== null && pendingResumeTime > 0.5 && !liveRef.current) {
@@ -5986,7 +5973,7 @@ function ShakaVideoPlayer({
         streaming: {
           bufferingGoal: desktopVideo ? 20 : 24,
           rebufferingGoal: 1.5,
-          bufferBehind: desktopVideo ? 15 : 30,
+          bufferBehind: windowsVideo ? 8 : desktopVideo ? 15 : 30,
           lowLatencyMode: false,
           retryParameters: {
             maxAttempts: 4,
@@ -6014,23 +6001,7 @@ function ShakaVideoPlayer({
 
       el.playbackRate = speedRef.current;
 
-      const tracks = player.getVariantTracks();
-      const byHeight = new Map<
-        number,
-        { id: number; height: number; bandwidth: number }
-      >();
-      for (const t of tracks) {
-        if (!t.height) continue;
-        const prev = byHeight.get(t.height);
-        if (!prev || t.bandwidth > prev.bandwidth) {
-          byHeight.set(t.height, {
-            id: t.id,
-            height: t.height,
-            bandwidth: t.bandwidth,
-          });
-        }
-      }
-      setQualities([...byHeight.values()].sort((a, b) => b.height - a.height));
+      setQualities(videoQualityOptions(player.getVariantTracks(), windowsVideo));
       void el.play().catch(() => {});
     }
 
@@ -6781,7 +6752,7 @@ function ShakaVideoPlayer({
                       <option value="auto">{windowsVideo ? "Tự động (tiết kiệm GPU)" : "Tự động"}</option>
                       {qualities.map((q) => (
                         <option key={q.id} value={q.id}>
-                          {q.height}p
+                          {q.height}p{q.frameRate ? ` · ${q.frameRate} FPS` : ""}
                         </option>
                       ))}
                     </select>

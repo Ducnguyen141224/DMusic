@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  videoQualityOptions,
   windowsAutoVideoHeight,
   windowsDashAutoRestrictions,
   windowsDashAutoTrack,
@@ -48,4 +49,18 @@ test("Returning to DASH Auto keeps the audio track and picks the lowest availabl
   const manual = { ...sameAudio, id: 3, height: 1080, frameRate: 60, active: true, bandwidth: 5500 };
   assert.equal(windowsDashAutoTrack([manual, otherAudio, sameAudio], 480), sameAudio);
   assert.equal(windowsDashAutoTrack([manual, otherAudio], 480), undefined);
+});
+
+test("Windows quality options preserve 30 and 60 fps at the same resolution", () => {
+  const tracks = [
+    { id: 1, height: 1080, frameRate: 29.97, bandwidth: 5000 },
+    { id: 2, height: 1080, frameRate: 30, bandwidth: 4000 },
+    { id: 3, height: 1080, frameRate: 59.94, bandwidth: 8000 },
+    { id: 4, height: 720, bandwidth: 2500 },
+  ];
+  const options = videoQualityOptions(tracks, true);
+  assert.deepEqual(options.map(({ id, frameRate }) => [id, frameRate]), [
+    [1, 30], [3, 60], [4, undefined],
+  ]);
+  assert.deepEqual(videoQualityOptions(tracks, false).map(({ id }) => id), [3, 4]);
 });
