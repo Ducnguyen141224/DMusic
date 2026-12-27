@@ -27,9 +27,13 @@ use soundcloud::{
     SoundCloudResults,
 };
 use std::sync::Arc;
+#[cfg(desktop)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use store::{Backup, LibraryAction, Store};
 use stream::{StreamProxy, VideoPlayback};
 use tauri::{AppHandle, Manager, State};
+#[cfg(desktop)]
+use tauri::Emitter;
 use youtube::{
     parse_subscriptions_csv, SponsorSegment, YouTube, YtChannelPage, YtFeedResult,
     YtLiveChatResponse, YtSearchKind, YtWatchDetail,
@@ -739,9 +743,58 @@ fn hide_main_window(app: AppHandle) -> Result<()> {
     #[cfg(desktop)]
     if let Some(window) = app.get_webview_window("main") {
         window.hide().map_err(|_| AppError::MediaUnavailable)?;
+        set_main_window_backgrounded(&app, true);
     }
     let _ = app;
     Ok(())
+}
+
+#[cfg(desktop)]
+#[derive(Default)]
+struct MainWindowBackgrounded(AtomicBool);
+
+#[cfg(desktop)]
+fn set_main_window_backgrounded(app: &AppHandle, backgrounded: bool) {
+    let state = app.state::<MainWindowBackgrounded>();
+    if state.0.swap(backgrounded, Ordering::Relaxed) != backgrounded {
+        let _ = app.emit_to("main", "main-window-backgrounded", backgrounded);
+        #[cfg(windows)]
+        if let Some(window) = app.get_webview_window("main") {
+            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+            };
+            use windows_core::Interface;
+
+            let level = if backgrounded {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+            } else {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+            };
+            // Tauri runs this callback on the WebView's owning thread.
+            let _ = window.with_webview(move |platform| unsafe {
+                let controller = platform.controller();
+                let _ = controller.SetIsVisible(!backgrounded);
+                if let Ok(webview) = controller
+                    .CoreWebView2()
+                    .and_then(|webview| webview.cast::<ICoreWebView2_19>())
+                {
+                    let _ = webview.SetMemoryUsageTargetLevel(level);
+                }
+            });
+        }
+    }
+}
+
+#[cfg(desktop)]
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        if window.show().is_ok() {
+            set_main_window_backgrounded(app, false);
+        }
+        let _ = window.set_focus();
+    }
 }
 
 #[tauri::command]
@@ -1000,19 +1053,25 @@ fn open_external_url(app: AppHandle, url: String) -> Result<()> {
 pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
-        }
-    }));
+    let builder = builder
+        .manage(MainWindowBackgrounded::default())
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }));
     let builder = builder
         .manage(device::WidgetState::default())
         .plugin(device::init())
         .on_window_event(|window, event| {
             #[cfg(desktop)]
             if window.label() == "main" {
+                if matches!(
+                    event,
+                    tauri::WindowEvent::Focused(_) | tauri::WindowEvent::Resized(_)
+                ) {
+                    let backgrounded = window.is_minimized().unwrap_or(false)
+                        || !window.is_visible().unwrap_or(true);
+                    set_main_window_backgrounded(window.app_handle(), backgrounded);
+                }
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
                     let behavior = window
@@ -1023,16 +1082,13 @@ pub fn run() {
                         .unwrap_or_else(|| "ask".to_owned());
                     match normalize_close_behavior(&behavior) {
                         "tray" => {
-                            let _ = window.hide();
+                            let _ = hide_main_window(window.app_handle().clone());
                         }
                         "exit" => {
                             window.app_handle().exit(0);
                         }
                         _ => {
-                            use tauri::Emitter;
-                            let _ = window.unminimize();
-                            let _ = window.show();
-                            let _ = window.set_focus();
+                            show_main_window(window.app_handle());
                             let _ = window.emit("main-close-requested", ());
                         }
                     }

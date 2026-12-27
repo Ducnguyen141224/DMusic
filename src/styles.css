@@ -6,6 +6,17 @@
   --font-sans: "Be Vietnam Pro", sans-serif;
 }
 
+html[data-ui-hidden] body {
+  visibility: hidden;
+}
+
+html[data-ui-hidden] *,
+html[data-ui-hidden] *::before,
+html[data-ui-hidden] *::after {
+  animation-play-state: paused !important;
+  transition-duration: 0s !important;
+}
+
 @layer base {
   * {
     box-sizing: border-box;

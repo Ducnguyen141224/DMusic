@@ -987,21 +987,13 @@ pub fn setup_desktop(app: &AppHandle) -> tauri::Result<()> {
                 button: MouseButton::Left,
                 ..
             } => {
-                if let Some(w) = tray.app_handle().get_webview_window("main") {
-                    let _ = w.unminimize();
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
+                crate::show_main_window(tray.app_handle());
             }
             _ => {}
         })
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.unminimize();
-                    let _ = w.set_focus();
-                }
+                crate::show_main_window(app);
             }
             "widget" => {
                 let app = app.clone();
@@ -1110,11 +1102,7 @@ pub fn widget_action(
             .map_err(|_| AppError::MediaUnavailable),
         "open_lyrics" => {
             #[cfg(desktop)]
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.show();
-                let _ = w.unminimize();
-                let _ = w.set_focus();
-            }
+            crate::show_main_window(&app);
             app.emit_to("main", "player-action", "open_lyrics")
                 .map_err(|_| AppError::MediaUnavailable)
         }
@@ -1172,11 +1160,7 @@ pub fn widget_action(
         }
         "open" => {
             #[cfg(desktop)]
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.show();
-                let _ = w.unminimize();
-                let _ = w.set_focus();
-            }
+            crate::show_main_window(&app);
             Ok(())
         }
         _ => Err(AppError::InvalidInput),

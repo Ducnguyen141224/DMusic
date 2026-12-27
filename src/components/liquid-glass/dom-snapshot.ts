@@ -14,6 +14,8 @@
 //
 // COPY THIS FILE VERBATIM. MIT — https://github.com/bilalgursen/liquid-glass
 
+import { isPageVisible, onPageVisibilityChange } from "../../pageVisibility"
+
 type Box = { x: number; y: number; w: number; h: number }
 type Drawable = HTMLImageElement | HTMLCanvasElement | HTMLVideoElement
 /** A box's corners: one length when the four are alike, else each corner's two radii, clockwise from the top left. */
@@ -152,8 +154,8 @@ const copies = new Map<string, HTMLImageElement>()
 const MAX_IMAGE_COPIES = 64
 
 if (typeof document !== 'undefined') {
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) copies.clear()
+  onPageVisibilityChange(() => {
+    if (!isPageVisible()) copies.clear()
   })
 }
 

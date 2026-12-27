@@ -170,6 +170,13 @@ try {
       await expect.poll(() => page.locator("audio").evaluateAll(elements => elements.some(el => !el.paused))).toBe(true);
     }
     await nav.getByRole("button", { name: "YouTube", exact: true }).click();
+    if (!mobile && !live) {
+      const ytSearch = page.locator('input[aria-label="Tìm video hoặc kênh YouTube"]');
+      await expect(ytSearch).toBeVisible();
+      await nav.getByRole("button", { name: "Trang chủ", exact: true }).click();
+      await expect(ytSearch).toHaveCount(0);
+      await nav.getByRole("button", { name: "YouTube", exact: true }).click();
+    }
     try { await page.getByRole("button", { name: "Xem Video kiểm tra 1", exact: true }).first().click(); }
     catch (e) { console.log("STARTUP", await page.locator("main").innerText(), await page.evaluate(() => window.sessionCommands), errors); throw e; }
     const video = page.locator("video.yt-video-el");
@@ -197,7 +204,11 @@ try {
       await expect(page.locator("html")).not.toHaveClass(/yt-is-fullscreen/);
       await page.locator(".yt-player-stage button[aria-label='Quay lại']").click({ force: true });
       await expect(page.locator(".yt-player-portal-host")).toHaveClass(/is-minimized/);
-      await expect(page.locator("html")).toHaveClass(/yt-native-hole/);
+      await expect.poll(() => page.evaluate(() => {
+        const last = window.surfaceUpdates[window.surfaceUpdates.length - 1];
+        return last?.visible && last?.miniMode;
+      })).toBe(true);
+      await expect(page.locator("html")).not.toHaveClass(/yt-native-hole/);
       const miniBox = await page.locator(".yt-player-portal-host").boundingBox();
       const stageBox = await page.locator(".yt-player-stage").boundingBox();
       assert(stageBox.height <= miniBox.height + 1, "Inline Watch stage overflowed its minimized container");
@@ -221,6 +232,24 @@ try {
     await expect(footer).toHaveAttribute("data-playback-source", "youtube");
     await expect(footer.locator(".player-track-info strong")).toHaveText("Video kiểm tra 1");
     if (live) await expect(footer.locator(".progress-row")).toContainText("TRỰC TIẾP");
+    if (!live) {
+      const progress = footer.locator('[aria-label="Vị trí phát"]');
+      await page.evaluate(() => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await expect(page.locator("html")).toHaveAttribute("data-ui-hidden", "");
+      const frozen = await progress.inputValue();
+      const hiddenAt = await video.evaluate((el) => el.currentTime);
+      await expect.poll(() => video.evaluate((el) => el.currentTime)).toBeGreaterThan(hiddenAt + 1);
+      await expect(progress).toHaveValue(frozen);
+      await page.evaluate(() => {
+        Reflect.deleteProperty(document, "hidden");
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await expect(page.locator("html")).not.toHaveAttribute("data-ui-hidden", "");
+      await expect(progress).not.toHaveValue(frozen);
+    }
     await video.evaluate(v => { window.sessionVideo = v; });
     const requests = await page.evaluate(() => window.sessionCommands.filter(c => c === "request_video_playback").length);
     const before = await video.evaluate(v => v.currentTime);

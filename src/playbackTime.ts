@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { isPageVisible, onPageVisibilityChange } from "./pageVisibility";
 
 export interface PlaybackTimeSnapshot {
   position: number;
@@ -7,6 +8,7 @@ export interface PlaybackTimeSnapshot {
 
 export function createPlaybackTimeStore() {
   let snapshot: PlaybackTimeSnapshot = { position: 0, duration: 0 };
+  let displayed = snapshot;
   const listeners = new Set<() => void>();
 
   function emit() {
@@ -21,6 +23,19 @@ export function createPlaybackTimeStore() {
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
+      };
+    },
+    getVisualSnapshot(): PlaybackTimeSnapshot {
+      if (isPageVisible()) displayed = snapshot;
+      return displayed;
+    },
+    subscribeVisual(listener: () => void) {
+      const update = () => { if (isPageVisible()) listener(); };
+      listeners.add(update);
+      const stopVisibility = onPageVisibilityChange(update);
+      return () => {
+        listeners.delete(update);
+        stopVisibility();
       };
     },
     setPosition(nextPos: number) {
@@ -48,9 +63,5 @@ export const playbackTimeStore = createPlaybackTimeStore();
 export const youtubeTimeStore = createPlaybackTimeStore();
 
 export function usePlaybackTime(store = playbackTimeStore): PlaybackTimeSnapshot {
-  return useSyncExternalStore(
-    store.subscribe,
-    store.getSnapshot,
-    store.getSnapshot,
-  );
+  return useSyncExternalStore(store.subscribeVisual, store.getVisualSnapshot, store.getSnapshot);
 }
