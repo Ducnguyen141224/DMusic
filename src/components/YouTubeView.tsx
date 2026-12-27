@@ -2068,7 +2068,10 @@ export const YouTubeView = memo(function YouTubeView({
     const onMiniReady = (ev: Event) => {
       const detail = (ev as CustomEvent<{ visible?: boolean; id?: string }>).detail;
       if (detail?.visible && detail.id) {
-        setNativeMiniReadyId(detail.id);
+        const activeVideo = tabsStateRef.current.playingVideo;
+        if (activeVideo && detail.id === `yt:${activeVideo.id}`) {
+          setNativeMiniReadyId(detail.id);
+        }
       } else {
         setNativeMiniReadyId(null);
       }
@@ -2096,11 +2099,11 @@ export const YouTubeView = memo(function YouTubeView({
       }
     };
     window.addEventListener("dmusic-mini-corner", onMiniCorner);
-    window.addEventListener("dmusic-mini-ready", onMiniReady);
+    window.addEventListener("dmusic-mini-native-ready", onMiniReady);
     window.addEventListener("dmusic-mini-action", onMiniAction);
     return () => {
       window.removeEventListener("dmusic-mini-corner", onMiniCorner);
-      window.removeEventListener("dmusic-mini-ready", onMiniReady);
+      window.removeEventListener("dmusic-mini-native-ready", onMiniReady);
       window.removeEventListener("dmusic-mini-action", onMiniAction);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3240,6 +3243,8 @@ export const YouTubeView = memo(function YouTubeView({
     );
   };
 
+  const nativeMiniOwnsControls =
+    minimized && android && watching !== null && nativeMiniReadyId === `yt:${watching.id}`;
   const portalStyle: React.CSSProperties = playerFullscreen
     ? {}
     : minimized
@@ -3485,7 +3490,8 @@ export const YouTubeView = memo(function YouTubeView({
         createPortal(
           <div
             ref={miniPortalHostRef}
-            className={`yt-player-portal-host is-st-watch ${minimized ? "is-minimized" : "is-full"} ${minimized && android && nativeMiniReadyId === `yt:${watching.id}` ? "is-native-mini" : ""} ${minimized && !android && minimizingEnter ? "is-minimizing-enter" : ""} ${playerFullscreen ? "is-fs" : ""}`}
+            className={`yt-player-portal-host is-st-watch ${minimized ? "is-minimized" : "is-full"} ${nativeMiniOwnsControls ? "is-native-mini" : ""} ${minimized && !android && minimizingEnter ? "is-minimizing-enter" : ""} ${playerFullscreen ? "is-fs" : ""}`}
+            inert={nativeMiniOwnsControls}
             data-corner={minimized ? miniCorner : undefined}
             style={portalStyle}
             onClick={
