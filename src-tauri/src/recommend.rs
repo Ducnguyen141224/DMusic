@@ -5,10 +5,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     audius::Audius,
     catalog::{CacheSource, Catalog, Kind},
-    model::{remote_track_id, soundcloud_id, video_id, Result, Track},
+    model::{audius_id, soundcloud_id, video_id, Result, Track},
     soundcloud::SoundCloud,
     store::Store,
-    youtube::YouTube,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -761,6 +760,12 @@ fn push_unique_song_key(keys: &mut Vec<String>, key: String) {
     }
 }
 
+fn is_remote_music(track: &Track) -> bool {
+    (track.id.starts_with("ytm:") && video_id(&track.id).is_some())
+        || soundcloud_id(&track.id).is_some()
+        || audius_id(&track.id).is_some()
+}
+
 pub fn pick_diverse_mix_seeds(
     affinity: &[(Track, f64)],
     skipped: &HashSet<String>,
@@ -773,11 +778,7 @@ pub fn pick_diverse_mix_seeds(
     let mut eligible: Vec<Track> = affinity
         .iter()
         .map(|(t, _)| t.clone())
-        .filter(|t| {
-            remote_track_id(&t.id)
-                && !skipped.contains(&t.id)
-                && !(t.id.starts_with("yt:") && t.duration > 720)
-        })
+        .filter(|t| is_remote_music(t) && !skipped.contains(&t.id))
         .collect();
     if rotate && eligible.len() >= 4 {
         eligible.rotate_left(1);
@@ -1036,6 +1037,7 @@ pub async fn related_tracks(
         }
     }
 
+    diversified.retain(is_remote_music);
     let _ = store.upsert_tracks(&diversified);
     Ok(diversified)
 }
@@ -1044,7 +1046,6 @@ pub async fn home_recommendations(
     catalog: &Catalog,
     audius: &Audius,
     soundcloud: &SoundCloud,
-    yt: &YouTube,
     store: &Store,
     local_hour: u8,
     provider_enabled: bool,
@@ -1052,8 +1053,8 @@ pub async fn home_recommendations(
 ) -> Result<HomeRecommendations> {
     let hour = local_hour.min(23);
     let revision = store.history_revision()?;
-    // v4 isolates provider state and uses canonical song dedup + diverse seeds.
-    let cache_key = format!("home_rec:v4:{revision}:{hour}:{}", if provider_enabled { 1 } else { 0 });
+    // Retire cached recommendations seeded by videos from YouTube watch history.
+    let cache_key = format!("home_rec:v5:{revision}:{hour}:{}", if provider_enabled { 1 } else { 0 });
     if !refresh {
         if let Ok(Some((json, true))) = store.cache_get(&cache_key) {
             if let Ok(mut cached) = serde_json::from_str::<HomeRecommendations>(&json) {
@@ -1067,7 +1068,9 @@ pub async fn home_recommendations(
 
     let (greeting, subtitle) = greeting_for_hour(hour);
     let skipped = store.early_skipped_ids(200).unwrap_or_default();
-    let affinity = store.ranked_affinity_tracks(hour, 24).unwrap_or_default();
+    let mut affinity = store.ranked_affinity_tracks(hour, 60).unwrap_or_default();
+    affinity.retain(|(track, _)| is_remote_music(track) && !skipped.contains(&track.id));
+    affinity.truncate(24);
 
     let mut charts_tracks = Vec::new();
     if provider_enabled {
@@ -1095,7 +1098,7 @@ pub async fn home_recommendations(
         if shortcuts.len() >= 8 {
             break;
         }
-        if skipped.contains(&track.id) || shortcut_seen.contains(&track.id) {
+        if !is_remote_music(track) || skipped.contains(&track.id) || shortcut_seen.contains(&track.id) {
             continue;
         }
         let artist_key = primary_artist(&track.artist);
@@ -1114,7 +1117,7 @@ pub async fn home_recommendations(
         shortcuts.push(track.clone());
     }
 
-    // 2. Discover Mix (diverse artist seeds, skip long videos >12m, rotate on refresh)
+    // Discover Mix uses well-listened music and favorites as its diverse seeds.
     let seeds = pick_diverse_mix_seeds(&affinity, &skipped, 4, refresh);
     let has_sc_seed = seeds.iter().any(|s| soundcloud_id(&s.id).is_some());
     let seeds_mostly_derivative = !seeds.is_empty()
@@ -1181,7 +1184,7 @@ pub async fn home_recommendations(
         explore_source.extend(audius_tracks.clone());
     }
     for t in &explore_source {
-        if !seen_discover_ids.contains(&t.id) {
+        if is_remote_music(t) && !seen_discover_ids.contains(&t.id) {
             explore_pool.push(t.clone());
         }
     }
@@ -1233,60 +1236,22 @@ pub async fn home_recommendations(
         nr_seen.insert(t.id.clone());
         push_unique_song_key(&mut nr_keys, canonical_song_key(&t.title, &t.artist));
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    let cutoff = now - 28 * 86_400;
-
-    if let Ok(subs) = store.list_subscriptions() {
-        if !subs.is_empty() {
-            if let Ok(feed) = yt.subscriptions_feed(store, false, false).await {
-                let mut music_vids = Vec::new();
-                for v in feed.videos {
-                    if v.is_live || v.duration < 60 || v.duration > 600 {
-                        continue;
-                    }
-                    if let Some(pub_at) = v.published_at {
-                        if pub_at < cutoff {
-                            continue;
-                        }
-                    }
-                    let id = format!("yt:{}", v.id);
-                    if skipped.contains(&id) || shortcut_seen.contains(&id) || !nr_seen.insert(id.clone()) {
-                        continue;
-                    }
-                    let tk = canonical_song_key(&v.title, &v.channel_name);
-                    if !tk.is_empty() && nr_keys.iter().any(|k| is_same_song_key(k, &tk)) {
-                        continue;
-                    }
-                    push_unique_song_key(&mut nr_keys, tk);
-                    music_vids.push(Track {
-                        id,
-                        title: v.title,
-                        artist: v.channel_name,
-                        image: v.thumbnail,
-                        duration: v.duration,
-                        album: "Mới phát hành".into(),
-                    });
-                    if music_vids.len() >= 8 {
-                        break;
-                    }
-                }
-                let _ = store.upsert_tracks(&music_vids);
-                new_releases.extend(music_vids);
-            }
-        }
-    }
-
-    if new_releases.len() < 6 && provider_enabled {
-        let top_artists = store.top_artists(2).unwrap_or_default();
+    if provider_enabled {
+        let mut seen_artists = HashSet::new();
+        let top_artists = affinity.iter()
+            .map(|(track, _)| track.artist.split([',', '&', '×']).next().unwrap_or("").trim())
+            .filter(|artist| !artist.is_empty() && seen_artists.insert(primary_artist(artist)))
+            .take(2);
         for artist in top_artists {
             if new_releases.len() >= 10 {
                 break;
             }
-            if let Ok(found) = catalog.search(store, artist, Kind::Tracks, false).await {
-                for t in found.tracks.into_iter().take(4) {
+            if let Ok(found) = catalog.search(store, artist.to_owned(), Kind::Tracks, false).await {
+                let artist_key = primary_artist(artist);
+                for t in found.tracks.into_iter()
+                    .filter(|t| is_remote_music(t) && primary_artist(&t.artist) == artist_key)
+                    .take(4)
+                {
                     if skipped.contains(&t.id) || shortcut_seen.contains(&t.id) || !nr_seen.insert(t.id.clone()) {
                         continue;
                     }
@@ -1305,7 +1270,7 @@ pub async fn home_recommendations(
             if new_releases.len() >= 8 {
                 break;
             }
-            if skipped.contains(&t.id) || shortcut_seen.contains(&t.id) || !nr_seen.insert(t.id.clone()) {
+            if !is_remote_music(t) || skipped.contains(&t.id) || shortcut_seen.contains(&t.id) || !nr_seen.insert(t.id.clone()) {
                 continue;
             }
             let tk = canonical_song_key(&t.title, &t.artist);
@@ -1499,10 +1464,11 @@ mod tests {
     }
 
     #[test]
-    fn pick_diverse_mix_seeds_diversifies_artists_skips_long_videos_and_rotates() {
+    fn pick_diverse_mix_seeds_diversifies_artists_excludes_youtube_videos_and_rotates() {
         let mut long_yt = mk("yt:longvid1234", "Podcast Dài", "Host");
         long_yt.duration = 3600;
         let affinity = vec![
+            (mk("yt:shortclip01", "Trích đoạn game", "Streamer"), 100.0),
             (long_yt, 20.0),
             (mk("ytm:aaaaaaaaaa1", "Bài A1", "Nghệ sĩ A"), 10.0),
             (mk("ytm:aaaaaaaaaa2", "Bài A2", "Nghệ sĩ A"), 9.0),

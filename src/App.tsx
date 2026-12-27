@@ -510,7 +510,7 @@ export default function App() {
   const acceptDiscoverRecommendations = useCallback((rec: HomeRecommendations) => {
     if (historyRevision.current === homeRecResetKey) setHomeRec(rec);
   }, [homeRecResetKey]);
-  const [appVersion, setAppVersion] = useState("0.6.3");
+  const [appVersion, setAppVersion] = useState("0.7.1");
   const [windowMaximized, setWindowMaximized] = useState(false);
   const [ytMiniActive, setYtMiniActive] = useState(false);
   const [ytWatchOpen, setYtWatchOpen] = useState(false);

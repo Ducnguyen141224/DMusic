@@ -1,6 +1,6 @@
 import type { CatalogEntry, CatalogSource, HomeRecommendations } from "./backend";
 import type { Track } from "./data";
-import { dedupeSongTracks, diversifyArtists } from "./playbackQueue.ts";
+import { dedupeSongTracks, diversifyArtists, isPersonalMixTrack } from "./playbackQueue.ts";
 
 export type DiscoverKind = "albums" | "playlists";
 export type DiscoverFilter = "all" | DiscoverKind;
@@ -180,7 +180,7 @@ function uniqueTracks(lists: readonly (readonly Track[])[], limit = 25): Track[]
   const flat: Track[] = [];
   for (const list of lists) {
     for (const track of list) {
-      if (track?.id) flat.push(track);
+      if (track?.id && isPersonalMixTrack(track)) flat.push(track);
     }
   }
   return diversifyArtists(dedupeSongTracks(flat), limit);
