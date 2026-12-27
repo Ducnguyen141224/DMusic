@@ -16,6 +16,8 @@
 // COPY THIS FILE VERBATIM. Do not rewrite or "simplify" the shader: the look comes
 // from the exact constants below. MIT — https://github.com/bilalgursen/liquid-glass
 
+import { isPageVisible, onPageVisibilityChange } from "../../pageVisibility"
+
 export type Rgb = [number, number, number]
 export type Rgba = [number, number, number, number]
 
@@ -1808,18 +1810,9 @@ function createEngine(): GlassEngine | null {
   // painter first asks for one.
   type Layer = ReturnType<typeof layer>
   type Layers = { back: Layer; front: Layer | null; used: number }
-  const LAYER_SIZES = 6
+  const LAYER_SIZES = 4
   const layersOf = new Map<string, Layers>()
   let layerUse = 0
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) return
-      for (const entry of layersOf.values()) {
-        for (const o of [entry.back, entry.front]) if (o) o.canvas.width = o.canvas.height = 0
-      }
-      layersOf.clear()
-    })
-  }
   const sized = (w: number, h: number) => {
     const l = layer()
     l.canvas.width = w
@@ -2671,7 +2664,8 @@ function createEngine(): GlassEngine | null {
       st.height = `${m.height}px`
     }
     const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5)
+    // The shader draws blurred glass, while text and controls stay at native resolution.
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5, Math.sqrt(800_000 / (m.width * m.height)))
     const devW = Math.max(2, Math.round(m.width * dpr))
     const devH = Math.max(2, Math.round(m.height * dpr))
     if (v.canvas.width !== devW || v.canvas.height !== devH) {
@@ -3100,18 +3094,21 @@ function createEngine(): GlassEngine | null {
   // Without the engine (its context is lost) that motion goes on, on frames of its own: nothing
   // draws, but the hosts still have to get where they were going.
   let coasting = false
+  let coastRaf = 0
   let coastedAt = 0
   const coast = (now: number) => {
+    coastRaf = 0
+    if (!isPageVisible()) return
     const dt = coastedAt ? Math.min((now - coastedAt) / 1000, 1 / 30) : 1 / 60
     coastedAt = now
     coasting = stepDrivers(dt)
-    if (coasting) requestAnimationFrame(coast)
+    if (coasting) coastRaf = requestAnimationFrame(coast)
     else coastedAt = 0
   }
   const startCoast = () => {
-    if (coasting || !drivers.size) return
+    if (coasting || !drivers.size || !isPageVisible()) return
     coasting = true
-    requestAnimationFrame(coast)
+    coastRaf = requestAnimationFrame(coast)
   }
 
   let raf = 0
@@ -3119,7 +3116,7 @@ function createEngine(): GlassEngine | null {
   let lastScrollTs = -1000
   const frame = (now: number) => {
     raf = 0
-    if (dead) return
+    if (dead || !isPageVisible()) return
     const dt = last ? Math.min((now - last) / 1000, 1 / 30) : 1 / 60
     last = now
     const scrollActive = now - lastScrollTs < 220 && !pulls.size
@@ -3241,7 +3238,7 @@ function createEngine(): GlassEngine | null {
     if (turning.size || waiting) wake()
   }
   const wake = () => {
-    if (!raf && !dead) raf = requestAnimationFrame(frame)
+    if (!raf && !dead && isPageVisible()) raf = requestAnimationFrame(frame)
   }
   const invalidateAll = () => {
     for (const v of views) v.dirty = true
@@ -3516,6 +3513,48 @@ function createEngine(): GlassEngine | null {
     },
     true,
   )
+  onPageVisibilityChange(() => {
+    if (isPageVisible()) {
+      if (dead) startCoast()
+      else invalidateAll()
+      return
+    }
+
+    cancelAnimationFrame(raf)
+    cancelAnimationFrame(coastRaf)
+    raf = coastRaf = last = coastedAt = 0
+    coasting = false
+    for (const view of views) {
+      view.canvas.width = view.canvas.height = 0
+      shown.delete(view)
+    }
+    for (const { back, front } of layersOf.values()) {
+      back.canvas.width = back.canvas.height = 0
+      if (front) front.canvas.width = front.canvas.height = 0
+    }
+    layersOf.clear()
+    for (const { back, front } of painted.values()) {
+      gl.deleteTexture(back.tex)
+      gl.deleteTexture(front.tex)
+    }
+    painted.clear()
+    for (const reflection of mirrored.values()) {
+      clearTimeout(reflection.timer)
+      gl.deleteTexture(reflection.pic.tex)
+      gl.deleteTexture(reflection.was.tex)
+      gl.deleteTexture(reflection.next.tex)
+    }
+    mirrored.clear()
+    turning.clear()
+    pictured.length = 0
+    gl.deleteFramebuffer(frostPic.fbo)
+    gl.deleteTexture(frostPic.tex)
+    frostPic.fbo = frostPic.tex = null
+    frostPic.w = frostPic.h = 0
+    for (const canvas of [strip.canvas, back.canvas, front.canvas, around.canvas, glance, glCanvas]) {
+      canvas.width = canvas.height = 0
+    }
+  })
   // Theme switches (class="dark", data-theme, color-scheme) re-read every colour.
   new MutationObserver(invalidateAll).observe(document.documentElement, {
     attributes: true,

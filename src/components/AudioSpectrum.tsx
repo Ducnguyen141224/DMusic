@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { usePageVisible } from "../pageVisibility";
 
 const REST_SHAPE = [
   0.28, 0.44, 0.62, 0.36, 0.78, 0.54, 0.92, 0.48, 0.7, 0.38, 0.84, 0.58, 0.42,
@@ -23,9 +24,10 @@ export function AudioSpectrum({
   className?: string;
 }) {
   const barRefs = useRef<(HTMLSpanElement | null)[]>([]);
+  const visible = usePageVisible();
 
   useEffect(() => {
-    if (!playing || !analyser || reduced) return;
+    if (!visible || !playing || !analyser || reduced) return;
     let raf = 0;
     const bins = new Uint8Array(analyser.frequencyBinCount);
     const draw = () => {
@@ -43,7 +45,7 @@ export function AudioSpectrum({
     };
     raf = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(raf);
-  }, [analyser, playing, bars, reduced]);
+  }, [analyser, playing, bars, reduced, visible]);
 
   const animateFallback = playing && !analyser && !reduced;
   const isAnalyser = Boolean(playing && analyser && !reduced);

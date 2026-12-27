@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { backend, backendMessage, native, type YtLiveChatMessage } from "../backend";
+import { usePageVisible } from "../pageVisibility";
 import { formatCompactCount } from "./youtube/helpers";
 
 const DEMO_CHAT_MESSAGES: YtLiveChatMessage[] = [
@@ -466,8 +467,9 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
     setLoading(true);
   }, [videoId, isLive]);
 
+  const pageVisible = usePageVisible();
   useEffect(() => {
-    if (!native || !open) return;
+    if (!native || !open || !pageVisible) return;
 
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -570,7 +572,7 @@ export const YouTubeLiveChat = memo(function YouTubeLiveChat({
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [videoId, isLive, open, mode, retrySeq, scrollToBottom]);
+  }, [videoId, isLive, open, pageVisible, mode, retrySeq, scrollToBottom]);
 
   const isSheetStyle = variant === "mobile-portrait" || variant === "fs-side";
   const viewerLabel = viewerCount && viewerCount > 0 ? formatCompactCount(viewerCount) : "";

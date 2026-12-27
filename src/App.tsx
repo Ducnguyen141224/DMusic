@@ -5,6 +5,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -152,12 +154,12 @@ import { CloseWindowModal } from "./components/CloseWindowModal";
 import { FullPlayerModal, type FullPlayerTab } from "./components/FullPlayerModal";
 import { PullToRefresh } from "./components/PullToRefresh";
 import { SyncedLyricsView } from "./components/SyncedLyricsView";
+import type { YouTubeTabsState } from "./youtubeTabs";
 import {
   SoundCloudCatalog,
   SoundCloudLinkCard,
   SoundCloudView,
 } from "./components/SoundCloudView";
-import { YouTubeView } from "./components/YouTubeView";
 import {
   AURA_QUICK_THEMES,
   AURA_THEMES,
@@ -181,6 +183,9 @@ import {
   type WidgetPackId,
 } from "./data";
 
+const YouTubeView = lazy(() =>
+  import("./components/YouTubeView").then(({ YouTubeView }) => ({ default: YouTubeView })),
+);
 const CROSSFADE_DURATION_SEC = 3;
 
 type Page =
@@ -512,11 +517,15 @@ export default function App() {
   const showRightPanel = rightOpen && (page !== "youtube" || Boolean(query.trim()));
   const [ytPauseSignal, setYtPauseSignal] = useState(0);
   const [ytMounted, setYtMounted] = useState(false);
+  const ytTabsSnapshot = useRef<YouTubeTabsState | null>(null);
   const [playbackSource, setPlaybackSource] = useState<"music" | "youtube">("music");
   const [ytPlayback, setYtPlayback] = useState<YouTubePlaybackState | null>(null);
   const [nativeVideoId, setNativeVideoId] = useState("");
   const [nativeVideoLive, setNativeVideoLive] = useState(false);
   const [ytOpenWatchRequest, setYtOpenWatchRequest] = useState<{ video: YtVideo; seq: number } | null>(null);
+  const acknowledgeYtWatchRequest = useCallback((seq: number) => {
+    setYtOpenWatchRequest((request) => request?.seq === seq ? null : request);
+  }, []);
   const ytControls = useRef<YouTubePlaybackControls | null>(null);
   const ytActive = playbackSource === "youtube" && ytPlayback !== null;
   const playbackSourceRef = useRef<"music" | "youtube">(playbackSource);
@@ -528,7 +537,13 @@ export default function App() {
   const lastYtVolumeRef = useRef(1);
   if (ytPlayback && ytPlayback.volume > 0) lastYtVolumeRef.current = ytPlayback.volume;
   const keydownHandlerRef = useRef<((e: KeyboardEvent) => void) | null>(null);
-  useEffect(() => { if (page === "youtube") setYtMounted(true); }, [page]);
+  useEffect(() => {
+    if (page === "youtube") {
+      setYtMounted(true);
+    } else if (!ytPlayback && !ytMiniActive && !ytWatchOpen) {
+      setYtMounted(false);
+    }
+  }, [page, ytPlayback, ytMiniActive, ytWatchOpen]);
   const receiveYouTubePlayback = useCallback((state: YouTubePlaybackState | null) => {
     setYtPlayback(state);
     if (!state) {
@@ -3359,6 +3374,7 @@ export default function App() {
     const sourceTime = ytActive ? youtubeTimeStore : playbackTimeStore;
     const snap = sourceTime.getSnapshot();
     push(snap.position, ytActive ? snap.duration : duration || snap.duration);
+    if (!systemWidgetPinned && pinnedWidgets.length === 0) return;
     const unsub = sourceTime.subscribe(() => {
       const next = sourceTime.getSnapshot();
       const now = Date.now();
@@ -5648,21 +5664,25 @@ export default function App() {
             )}
             {(page === "youtube" || ytMounted) && (
               <div style={page === "youtube" && !query.trim() ? undefined : { display: "none" }}>
-                <YouTubeView
-                  activeTab={page === "youtube" && !query.trim()}
-                  pauseSignal={ytPauseSignal}
-                  accent={trackAccent}
-                  onPauseAudio={activateYouTube}
-                  playbackControlRef={ytControls}
-                  onPlaybackChange={receiveYouTubePlayback}
-                  onNotify={showNotice}
-                  onScrollToTop={scrollToTop}
-                  onRegisterRefresh={registerYtRefresh}
-                  onRestoreTab={() => navigate("youtube")}
-                  onMiniStateChange={setYtMiniActive}
-                  onWatchOpenChange={setYtWatchOpen}
-                  openWatchRequest={ytOpenWatchRequest}
-                />
+                <Suspense fallback={<p role="status">Đang mở YouTube…</p>}>
+                  <YouTubeView
+                    activeTab={page === "youtube" && !query.trim()}
+                    pauseSignal={ytPauseSignal}
+                    accent={trackAccent}
+                    onPauseAudio={activateYouTube}
+                    playbackControlRef={ytControls}
+                    onPlaybackChange={receiveYouTubePlayback}
+                    onNotify={showNotice}
+                    onScrollToTop={scrollToTop}
+                    onRegisterRefresh={registerYtRefresh}
+                    onRestoreTab={() => navigate("youtube")}
+                    onMiniStateChange={setYtMiniActive}
+                    onWatchOpenChange={setYtWatchOpen}
+                    openWatchRequest={ytOpenWatchRequest}
+                    onWatchRequestHandled={acknowledgeYtWatchRequest}
+                    tabsSnapshot={ytTabsSnapshot}
+                  />
+                </Suspense>
               </div>
             )}
             {renderContent()}

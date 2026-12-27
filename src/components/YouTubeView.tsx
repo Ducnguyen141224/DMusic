@@ -7,6 +7,7 @@ import {
 import { createYouTubeWatchRequests } from "../youtubeWatchRequests";
 import { useBackHandler } from "../backNavigation";
 import { youtubeTimeStore } from "../playbackTime";
+import { isPageVisible, onPageVisibilityChange } from "../pageVisibility";
 import type { YouTubePlaybackControls, YouTubePlaybackState } from "../youtubePlayback";
 import { createInlineVideoSurfaceWriter, enqueueNativePlaybackWrite } from "../androidPlaybackLifecycle";
 import {
@@ -221,6 +222,8 @@ export const YouTubeView = memo(function YouTubeView({
   playbackControlRef,
   onPlaybackChange,
   openWatchRequest,
+  onWatchRequestHandled,
+  tabsSnapshot,
 }: {
   activeTab?: boolean;
   pauseSignal?: number;
@@ -235,12 +238,17 @@ export const YouTubeView = memo(function YouTubeView({
   playbackControlRef?: React.MutableRefObject<YouTubePlaybackControls | null>;
   onPlaybackChange?: (state: YouTubePlaybackState | null) => void;
   openWatchRequest?: { video: YtVideo; seq: number } | null;
+  onWatchRequestHandled?: (seq: number) => void;
+  tabsSnapshot?: React.MutableRefObject<YouTubeTabsState | null>;
 }) {
   const [tabsState, setTabsState] = useState<YouTubeTabsState>(() =>
-    createInitialTabsState(),
+    tabsSnapshot?.current ?? createInitialTabsState(),
   );
   const tabsStateRef = useRef(tabsState);
   tabsStateRef.current = tabsState;
+  useLayoutEffect(() => {
+    if (tabsSnapshot) tabsSnapshot.current = tabsState;
+  }, [tabsState, tabsSnapshot]);
 
   const currentTab =
     tabsState.tabs.find((t) => t.id === tabsState.activeTabId) ??
@@ -2276,8 +2284,9 @@ export const YouTubeView = memo(function YouTubeView({
   useEffect(() => {
     if (!openWatchRequest?.video?.id) return;
     openWatch(openWatchRequest.video);
+    onWatchRequestHandled?.(openWatchRequest.seq);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openWatchRequest?.seq]);
+  }, [openWatchRequest?.seq, onWatchRequestHandled]);
 
   useEffect(() => {
     onMiniStateChange?.(Boolean(watching && minimized));
@@ -4050,6 +4059,7 @@ function ShakaVideoPlayer({
   const livePausedRef = useRef(false);
   const [isLive, setIsLive] = useState(video.isLive);
   const [liveWindow, setLiveWindow] = useState({ start: 0, end: 0 });
+  const liveWindowRef = useRef(liveWindow);
   const autoplayRef = useRef(readBoolPref("dmusic-yt-autoplay", DEFAULT_YT_AUTOPLAY));
   const hideTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -4102,10 +4112,19 @@ function ShakaVideoPlayer({
   const bufferingRef = useRef(false);
   bufferingRef.current = buffering;
   const [currentTime, setCurrentTime] = useState(0);
-  currentTimeRef.current = currentTime;
+  currentTimeRef.current = videoRef.current?.currentTime ?? currentTime;
   const [duration, setDuration] = useState(video.duration || 0);
   const [bufferedEnd, setBufferedEnd] = useState(0);
   const [scrubTime, setScrubTime] = useState<number | null>(null);
+
+  useEffect(() => onPageVisibilityChange(() => {
+    const media = videoRef.current;
+    if (!isPageVisible() || !media) return;
+    setCurrentTime(media.currentTime);
+    const ranges = media.buffered;
+    setBufferedEnd(ranges.length > 0 ? ranges.end(ranges.length - 1) : 0);
+    setLiveWindow(liveWindowRef.current);
+  }), []);
 
   const [controlsVisible, setControlsVisible] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -4966,7 +4985,8 @@ function ShakaVideoPlayer({
     liveRef.current = video.isLive;
     livePausedRef.current = false;
     setIsLive(video.isLive);
-    setLiveWindow({ start: 0, end: 0 });
+    liveWindowRef.current = { start: 0, end: 0 };
+    setLiveWindow(liveWindowRef.current);
     setQualities([]);
     setSelectedQuality("auto");
     setAudioTracks([]);
@@ -5510,8 +5530,8 @@ function ShakaVideoPlayer({
             liveMaxLatencyDurationCount: Infinity,
             maxLiveSyncPlaybackRate: 1,
             maxBufferLength: 24,
-            maxMaxBufferLength: 48,
-            backBufferLength: 30,
+            maxMaxBufferLength: desktopVideo ? 36 : 48,
+            backBufferLength: desktopVideo ? 15 : 30,
             capLevelToPlayerSize: true,
             ...(android ? {
               // Some Android decoders reject the HE-AAC rendition that appears
@@ -5522,8 +5542,9 @@ function ShakaVideoPlayer({
           };
           const hls = new Hls({
             maxBufferLength: 30,
-            maxMaxBufferLength: 60,
-            backBufferLength: 30,
+            maxMaxBufferLength: desktopVideo ? 45 : 60,
+            backBufferLength: desktopVideo ? 15 : 30,
+            ...(desktopVideo ? { maxBufferSize: 40 * 1024 * 1024 } : {}),
             fragLoadingMaxRetry: 6,
             levelLoadingMaxRetry: 4,
             manifestLoadingMaxRetry: 4,
@@ -5638,7 +5659,8 @@ function ShakaVideoPlayer({
             }
             if (details.live) {
               const start = details.fragments[0]?.start ?? 0;
-              setLiveWindow({ start, end: details.edge });
+              liveWindowRef.current = { start, end: details.edge };
+              if (isPageVisible()) setLiveWindow(liveWindowRef.current);
             }
           });
           hls.on(Hls.Events.FRAG_BUFFERED, () => {
@@ -5916,9 +5938,9 @@ function ShakaVideoPlayer({
 
       player.configure({
         streaming: {
-          bufferingGoal: 24,
+          bufferingGoal: desktopVideo ? 20 : 24,
           rebufferingGoal: 1.5,
-          bufferBehind: 30,
+          bufferBehind: desktopVideo ? 15 : 30,
           lowLatencyMode: false,
           retryParameters: {
             maxAttempts: 4,
@@ -6963,6 +6985,7 @@ function ShakaVideoPlayer({
             }}
             onCanPlay={() => setBuffering(false)}
             onProgress={(e) => {
+              if (!isPageVisible()) return;
               const el = e.currentTarget;
               if (el.buffered.length > 0) {
                 setBufferedEnd(el.buffered.end(el.buffered.length - 1));
@@ -6978,17 +7001,21 @@ function ShakaVideoPlayer({
             onTimeUpdate={(e) => {
               const el = e.currentTarget;
               const t = el.currentTime;
-              if (liveRef.current && liveWindow.end > liveWindow.start) {
+              const { start, end } = liveWindowRef.current;
+              if (liveRef.current && end > start) {
                 youtubeTimeStore.setTime(
-                  Math.max(0, t - liveWindow.start),
-                  liveWindow.end - liveWindow.start,
+                  Math.max(0, t - start),
+                  end - start,
                 );
               } else {
                 youtubeTimeStore.setTime(t, Number.isFinite(el.duration) ? el.duration : 0);
               }
-              setCurrentTime(t);
-              if (el.buffered.length > 0) {
-                setBufferedEnd(el.buffered.end(el.buffered.length - 1));
+              currentTimeRef.current = t;
+              if (isPageVisible()) {
+                setCurrentTime(t);
+                if (el.buffered.length > 0) {
+                  setBufferedEnd(el.buffered.end(el.buffered.length - 1));
+                }
               }
               if (liveRef.current || !sponsorEnabled || !segments.length) {
                 if (sbAskSeg) setSbAskSeg(null);

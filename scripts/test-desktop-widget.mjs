@@ -64,7 +64,8 @@ try {
       },
     };
   }, fixture);
-  await page.goto("http://127.0.0.1:1420/?widget=1", { waitUntil: "domcontentloaded" });
+  const base = process.env.DMUSIC_BASE_URL || "http://127.0.0.1:1420";
+  await page.goto(`${base}/?widget=1`, { waitUntil: "domcontentloaded" });
   await expect(page.locator("strong")).toHaveText(fixture.title);
   await expect(page.locator(".dw-pill")).toHaveText("Đang phát");
   await expect(page.locator(".dw-spectrum > span")).toHaveCount(22);
