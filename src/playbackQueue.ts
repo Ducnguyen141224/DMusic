@@ -428,6 +428,10 @@ export function diversifyArtists<T extends Track>(tracks: readonly T[], maxItems
   return out;
 }
 
+export function isPersonalMixTrack(track: Track): boolean {
+  return /^(?:ytm:|sc:|audius:|aud:|local:|local-|demo-)/u.test(track.id);
+}
+
 export function buildPersonalMixQueue({
   discover,
   shortcuts,
@@ -462,7 +466,7 @@ export function buildPersonalMixQueue({
     ...newReleases,
     ...favorites,
     ...history,
-  ]);
+  ].filter(isPersonalMixTrack));
   const diversified = diversifyArtists(deduped, Math.max(1, limit));
   if (diversified.length <= 1 || rotation <= 0) return diversified;
   const shift = rotation % diversified.length;

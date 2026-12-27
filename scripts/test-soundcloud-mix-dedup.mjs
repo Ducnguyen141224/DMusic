@@ -111,6 +111,20 @@ test("buildPersonalMixQueue interleaves discover/shortcuts, dedupes remixes, div
   assert.deepEqual(fallback.map((t) => t.id), ["sc:f1", "audius:h1"]);
 });
 
+test("Personal Mix excludes YouTube videos in every candidate list before deduplication", () => {
+  const video = mk("yt:clip1234567", "Bài Quen", "Ca sĩ A", "YouTube");
+  const audio = mk("ytm:song1234567", "Bài Quen", "Ca sĩ A", "YouTube Music");
+  const sc = mk("sc:100000001", "Bài Trên SoundCloud", "Ca sĩ B", "SoundCloud");
+  const mix = buildPersonalMixQueue({
+    discover: [video, sc],
+    shortcuts: [video],
+    newReleases: [video],
+    favorites: [video, audio],
+    history: [video],
+  });
+  assert.deepEqual(mix.map((t) => t.id), [sc.id, audio.id]);
+});
+
 test("buildDynamicMixes includes SoundCloud/Audius familiar tracks and dedupes remixes", () => {
   const scFav = mk("sc:500", "Lạc Trôi", "Sơn Tùng M-TP", "SoundCloud");
   const scRemix = mk("sc:501", "Lạc Trôi (Triple D Remix)", "Triple D", "SoundCloud");
