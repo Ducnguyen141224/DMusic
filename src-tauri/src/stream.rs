@@ -2455,8 +2455,28 @@ fn prefer_aac_lc_hls_variants(lines: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-fn normalize_hls_audio_lines(raw: &str) -> Vec<String> {
-    let lines: Vec<String> = prefer_aac_lc_hls_variants(raw.lines().map(str::to_owned).collect());
+fn normalize_hls_audio_lines(raw: &str, limit_live: bool) -> Vec<String> {
+    // Remove the entire variant before AAC selection and proxy token creation.
+    // Otherwise a 4K AAC-LC variant can displace a playable lower HE-AAC one.
+    let mut skip_uri = false;
+    let lines = raw.lines().filter(|line| {
+        if !limit_live { return true; }
+        let tag = line.trim();
+        if tag.starts_with("#EXT-X-STREAM-INF:") || tag.starts_with("#EXT-X-I-FRAME-STREAM-INF:") {
+            let too_high = extract_m3u8_attr(tag, "RESOLUTION")
+                .and_then(|size| size.split_once(['x', 'X']))
+                .and_then(|(_, h)| h.trim().parse::<u32>().ok())
+                .is_some_and(|height| height > 1440);
+            skip_uri = too_high && tag.starts_with("#EXT-X-STREAM-INF:");
+            return !too_high;
+        }
+        if skip_uri && !tag.is_empty() && !tag.starts_with('#') {
+            skip_uri = false;
+            return false;
+        }
+        true
+    });
+    let lines = prefer_aac_lc_hls_variants(lines.map(str::to_owned).collect());
     let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
@@ -2523,7 +2543,6 @@ async fn rewrite_m3u8(
         }
     };
 
-    let normalized = normalize_hls_audio_lines(raw);
     let mut out = String::with_capacity(raw.len());
     let mut vault = state.tokens.lock().await;
     let media_playlist = raw.lines().any(|line| line.starts_with("#EXTINF:"));
@@ -2531,6 +2550,7 @@ async fn rewrite_m3u8(
         vault.live.mark_live(vid);
     }
     let live = vault.live.is_live(vid);
+    let normalized = normalize_hls_audio_lines(raw, cfg!(target_os = "windows") && live && !media_playlist);
     for line in &normalized {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -3338,7 +3358,7 @@ mod tests {
 #EXT-X-STREAM-INF:BANDWIDTH=1000000,AUDIO="234"
 https://example.com/v.m3u8
 "#;
-        let out = normalize_hls_audio_lines(manifest);
+        let out = normalize_hls_audio_lines(manifest, false);
         assert!(out[1].contains(r#"YT-EXT-AUDIO-CONTENT-ID="vi.4""#));
         assert!(out[1].contains("DEFAULT=YES"));
         assert!(out[1].contains("AUTOSELECT=YES"));
@@ -3410,7 +3430,7 @@ https://example.com/v224_lowaudio.m3u8
 #EXT-X-STREAM-INF:BANDWIDTH=729331,CODECS="avc1.4D401E,mp4a.40.2",RESOLUTION=854x450,AUDIO="234"
 https://example.com/v450_aaclc.m3u8
 "#;
-        let out = normalize_hls_audio_lines(manifest).join("\n");
+        let out = normalize_hls_audio_lines(manifest, false).join("\n");
         assert!(!out.contains(r#"GROUP-ID="233""#));
         assert!(!out.contains("v224_lowaudio.m3u8"));
         assert!(out.contains(r#"GROUP-ID="234""#));
@@ -3502,6 +3522,15 @@ https://example.com/v450_aaclc.m3u8
             .is_none());
         assert_eq!(vault.map.len(), 48_000);
         assert_eq!(vault.reverse.len(), 48_000);
+    }
+
+    #[test]
+    fn live_master_caps_video_before_audio_selection_and_keeps_vod() {
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=3840x2160,CODECS=\"mp4a.40.2\"\n# comment\n\n4k.m3u8\n#EXT-X-STREAM-INF:RESOLUTION=2560x1440,CODECS=\"mp4a.40.5\"\n2k.m3u8\n#EXT-X-STREAM-INF:RESOLUTION=1920x1080\nhd.m3u8";
+        let live = normalize_hls_audio_lines(master, true).join("\n");
+        assert!(!live.contains("2160") && !live.contains("4k.m3u8"));
+        assert!(live.contains("2k.m3u8") && live.contains("hd.m3u8"));
+        assert!(normalize_hls_audio_lines(master, false).join("\n").contains("4k.m3u8"));
     }
 
     #[test]

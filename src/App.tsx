@@ -5112,6 +5112,7 @@ export default function App() {
     >
       <div
         className={`app-shell ${showRightPanel ? "" : "right-hidden"}`}
+        data-windows-video={ytActive && native && !android && /Windows/i.test(navigator.userAgent) || undefined}
         style={
           {
             "--accent": activeTheme.accent,

@@ -24,6 +24,19 @@ test("Windows Auto budgets each presentation mode", () => {
   assert.equal(windowsAutoVideoHeight({ ...largeStage, renderedHeight: 320 }), 480);
 });
 
+test("Only a sufficiently large visible live fullscreen stage raises Auto to 1440p", () => {
+  const live = { ...largeStage, live: true, fullscreen: true };
+  assert.equal(windowsAutoVideoHeight(live), 1440);
+  assert.equal(windowsAutoVideoHeight({ ...live, renderedHeight: 2160 }), 1440);
+  assert.equal(windowsAutoVideoHeight({ ...live, renderedHeight: 720, pixelRatio: 1.5 }), 1080);
+  assert.equal(windowsAutoVideoHeight({ ...live, fullscreen: false }), 720);
+  assert.equal(windowsAutoVideoHeight({ ...live, minimized: true }), 360);
+  assert.equal(windowsAutoVideoHeight({ ...live, windowVisible: false }), 240);
+  const levels = [720, 1080, 1440, 2160].map(height => ({ height }));
+  assert.equal(windowsHlsAutoLevel(levels, windowsAutoVideoHeight(live)), 2);
+  assert.equal(windowsHlsAutoLevel(levels.slice(0, 2), windowsAutoVideoHeight(live)), 1);
+});
+
 test("HLS caps resolution and keeps every available frame rate within that height", () => {
   const levels = [
     { width: 640, height: 360, frameRate: 30 },

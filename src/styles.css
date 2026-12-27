@@ -2456,6 +2456,17 @@ html.desktop-widget-window,
   -webkit-backdrop-filter: blur(var(--dw-blur)) saturate(190%);
   backdrop-filter: blur(var(--dw-blur)) saturate(190%);
 }
+.dw-window-host[data-widget-covered] .dw-spectrum > span,
+.dw-window-host[data-widget-covered] .dw-vinyl-disc img {
+  animation-play-state: paused;
+  transition: none;
+}
+/* A native widget has no content behind its root. The album artwork
+   inside it still provides the tinted blur controlled by the user. */
+.dw-window-host .desktop-widget.is-window {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
 .desktop-widget.is-preview {
   height: auto;
   min-height: 0;

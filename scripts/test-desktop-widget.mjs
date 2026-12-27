@@ -69,6 +69,16 @@ try {
   await expect(page.locator("strong")).toHaveText(fixture.title);
   await expect(page.locator(".dw-pill")).toHaveText("Đang phát");
   await expect(page.locator(".dw-spectrum > span")).toHaveCount(22);
+  const runningBars = () => page.locator(".dw-spectrum").evaluate(el =>
+    el.getAnimations({ subtree: true }).filter(a =>
+      a.animationName === "dw-bar-pulse" && a.playState === "running").length);
+  await expect.poll(runningBars).toBe(22);
+  await page.evaluate(() => window.widgetTestPublish({ covered: true }));
+  await expect.poll(runningBars).toBe(0);
+  await page.evaluate(() => window.widgetTestPublish({ covered: false, playing: false }));
+  await expect.poll(runningBars).toBe(0);
+  await page.evaluate(() => window.widgetTestPublish({ playing: true }));
+  await expect.poll(runningBars).toBe(22);
   await expect(page.locator(".dw-pick-btn")).toHaveCount(5);
   await page.addStyleTag({ content: "html.desktop-widget-window body {background:linear-gradient(135deg,#2a3e60,#48314c 48%,#865345) !important}" });
   await page.evaluate(() => document.fonts.ready);
