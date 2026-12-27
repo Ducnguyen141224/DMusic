@@ -212,6 +212,18 @@ try {
       const miniBox = await page.locator(".yt-player-portal-host").boundingBox();
       const stageBox = await page.locator(".yt-player-stage").boundingBox();
       assert(stageBox.height <= miniBox.height + 1, "Inline Watch stage overflowed its minimized container");
+      const mini = page.locator(".yt-player-portal-host.is-minimized");
+      const ready = (id) => page.evaluate((mediaId) => {
+        window.dispatchEvent(new CustomEvent("dmusic-mini-native-ready", {
+          detail: { visible: true, id: mediaId },
+        }));
+      }, id);
+      await ready("yt:staleVideo1");
+      await expect(mini).not.toHaveClass(/is-native-mini/);
+      await ready("yt:aqz-KE-bpKQ");
+      await expect(mini).toHaveClass(/is-native-mini/);
+      await expect(mini).toHaveAttribute("inert", "");
+      await expect(mini).toBeHidden();
       await nav.getByRole("button", { name: "Trang chủ", exact: true }).click();
       await expect(page.locator(".widget-deck-section")).toContainText("Video kiểm tra 1");
       await expect(footer.locator(".player-track-info strong")).toHaveText("Video kiểm tra 1");
@@ -219,7 +231,11 @@ try {
       await expect(page.locator(".yt-st-watch-layout")).toBeVisible();
       assert.equal(await page.evaluate(() => window.sessionCommands.filter(c => c === "start_native_video").length), 1);
       await page.locator(".yt-player-stage button[aria-label='Quay lại']").click({ force: true });
-      await page.getByRole("button", { name: "Đóng trình phát thu nhỏ", exact: true }).click({ force: true });
+      await page.evaluate(() => {
+        window.dispatchEvent(new CustomEvent("dmusic-mini-action", {
+          detail: { action: "close", id: "yt:aqz-KE-bpKQ", seq: 1 },
+        }));
+      });
       await expect.poll(() => page.evaluate(() => window.surfaceUpdates[window.surfaceUpdates.length - 1]?.visible)).toBe(false);
       await expect(page.locator("html")).not.toHaveClass(/yt-native-hole/);
       assert.deepEqual(errors, []);

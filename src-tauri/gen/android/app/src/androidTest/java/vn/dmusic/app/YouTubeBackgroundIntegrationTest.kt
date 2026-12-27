@@ -11,10 +11,14 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
+import android.view.MotionEvent
+import android.view.InputDevice
 import android.webkit.WebView
 import android.widget.TextView
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -57,6 +61,85 @@ class YouTubeBackgroundIntegrationTest {
     }
     private fun shell(command: String) {
         android.os.ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand(command)).use { it.readBytes() }
+    }
+
+    @Test fun nativeMiniPlayerDragsVideoAndChromeTogether() {
+        val fixture = InstrumentationRegistry.getArguments().getString("miniFixture")
+        org.junit.Assume.assumeTrue("Pass a loopback MP4 test fixture", fixture?.startsWith("http://127.0.0.1:") == true)
+        val id = "yt:fixture0001"
+        val scenario = ActivityScenario.launch<Activity>(Intent().setComponent(ComponentName(context, MainActivity::class.java)))
+        val controller = MediaController.Builder(context, SessionToken(context, ComponentName(context, PlaybackService::class.java)))
+            .buildAsync().get(20, TimeUnit.SECONDS)
+        try {
+            var web: WebView? = null
+            until("WebView did not start") {
+                scenario.onActivity { web = findWeb(it.window.decorView) }
+                web != null && js(web!!, "!!window.__TAURI_INTERNALS__") == "true"
+            }
+            val activeWeb = checkNotNull(web)
+            js(activeWeb, "window.miniReady=null;window.addEventListener('dmusic-mini-native-ready', e=>window.miniReady=e.detail)")
+            instrumentation.runOnMainSync {
+                val player = checkNotNull(PlaybackService.instance?.currentPlayer())
+                player.setMediaItem(MediaItem.Builder().setMediaId(id).setUri(fixture!!)
+                    .setMediaMetadata(MediaMetadata.Builder().setTitle("DMusic mini drag fixture")
+                        .setExtras(Bundle().apply { putBoolean("youtubeVideo", true) }).build())
+                    .build())
+                player.prepare()
+                player.play()
+            }
+            call(activeWeb, "set_video_surface", JSONObject().put("surface", JSONObject()
+                .put("id", id).put("visible", true).put("miniMode", true).put("miniCorner", "br")
+                .put("viewportWidth", 393).put("viewportHeight", 852)))
+            fun metrics(): JSONObject {
+                var snapshot: String? = null
+                scenario.onActivity { snapshot = (it as MainActivity).getMiniMetricsJson().toString() }
+                return JSONObject(checkNotNull(snapshot))
+            }
+            until("Mini popup did not bind the local video") {
+                var playing = false
+                instrumentation.runOnMainSync {
+                    val player = PlaybackService.instance?.currentPlayer()
+                    playing = player?.isPlaying == true && player.videoSize.width > 0
+                }
+                playing && metrics().optBoolean("popupShowing") &&
+                    js(activeWeb, "window.miniReady?.visible===true&&window.miniReady?.id==='$id'") == "true"
+            }
+            val before = metrics()
+            val x = before.getInt("x") + before.getInt("width") / 2f
+            val y = before.getInt("y") + before.getInt("height") / 2f
+            val distance = (before.getInt("width") * 0.65f).coerceAtLeast(80f)
+            val down = SystemClock.uptimeMillis()
+            fun touch(action: Int, targetX: Float, targetY: Float) {
+                val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, targetX, targetY, 0)
+                event.source = InputDevice.SOURCE_TOUCHSCREEN
+                try {
+                    assertTrue(instrumentation.uiAutomation.injectInputEvent(event, true))
+                } finally {
+                    event.recycle()
+                }
+            }
+            touch(MotionEvent.ACTION_DOWN, x, y)
+            for (step in 1..18) {
+                SystemClock.sleep(16)
+                touch(MotionEvent.ACTION_MOVE, x - distance * step / 18, y - distance * 1.3f * step / 18)
+            }
+            val during = metrics()
+            assertTrue("Popup did not follow the finger", during.getInt("x") < before.getInt("x") - 25)
+            assertTrue("Video separated from the popup", during.getInt("surfaceRelativeOffsetPx") <= 2)
+            touch(MotionEvent.ACTION_UP, x - distance, y - distance * 1.3f)
+            until("Popup did not settle into another corner") {
+                val after = metrics()
+                after.getString("corner") != "br" && after.getInt("dragFrames") > 0 &&
+                    after.getInt("surfaceRelativeOffsetPx") <= 2
+            }
+            android.util.Log.i("DMusicMiniTest", "Drag native: before=$before during=$during after=${metrics()}")
+        } finally {
+            instrumentation.runOnMainSync {
+                PlaybackService.instance?.currentPlayer()?.pause()
+                controller.release()
+            }
+            scenario.close()
+        }
     }
 
     @Test fun youtubeTabAndFooterUseTheNativeSession() {
