@@ -4204,6 +4204,7 @@ function ShakaVideoPlayer({
     seq: number;
   } | null>(null);
 
+  const [decodedLiveHeight, setDecodedLiveHeight] = useState(0);
   const [qualities, setQualities] = useState<VideoQualityOption[]>([]);
   const [selectedQuality, setSelectedQuality] = useState<number | "auto">(
     "auto",
@@ -5030,6 +5031,7 @@ function ShakaVideoPlayer({
     setIsLive(video.isLive);
     liveWindowRef.current = { start: 0, end: 0 };
     setLiveWindow(liveWindowRef.current);
+    setDecodedLiveHeight(0);
     setQualities([]);
     setSelectedQuality("auto");
     setAudioTracks([]);
@@ -5728,6 +5730,7 @@ function ShakaVideoPlayer({
             if (cancelled) return;
             if (details.live && !liveRef.current) {
               liveRef.current = true;
+              if (windowsVideo && el.videoHeight <= WINDOWS_LIVE_MAX_HEIGHT) setDecodedLiveHeight(el.videoHeight);
               startWatchdog();
               setIsLive(true);
               Object.assign(hls.config, liveConfig);
@@ -6833,6 +6836,12 @@ function ShakaVideoPlayer({
                     </select>
                   </label>
                 )}
+                {windowsVideo && isLive && qualities.length > 0 && (
+                  <small>
+                    {decodedLiveHeight > 0 && `Đang phát ${decodedLiveHeight}p · `}
+                    {hlsRef.current ? "HLS" : "Nguồn phát"} tối đa {qualities[0].height}p
+                  </small>
+                )}
                 <label>
                   <span>Tốc độ</span>
                   <select
@@ -7049,7 +7058,11 @@ function ShakaVideoPlayer({
             onResize={windowsVideo ? (e) => {
               // Some single-rendition HLS playlists omit RESOLUTION entirely.
               const media = e.currentTarget;
-              if (!liveRef.current || media.videoHeight <= WINDOWS_LIVE_MAX_HEIGHT) return;
+              if (!liveRef.current) return;
+              if (media.videoHeight <= WINDOWS_LIVE_MAX_HEIGHT) {
+                setDecodedLiveHeight(media.videoHeight);
+                return;
+              }
               const hls = hlsRef.current;
               const level = hls?.currentLevel ?? -1;
               if (hls && level >= 0 && hls.levels.some((l, i) =>
