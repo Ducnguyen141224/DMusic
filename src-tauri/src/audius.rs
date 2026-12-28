@@ -39,6 +39,7 @@ struct Artwork {
 
 #[derive(Deserialize)]
 struct PublicTrack {
+    genre: Option<String>,
     id: String,
     title: String,
     user: Artist,
@@ -86,6 +87,7 @@ impl PublicTrack {
             image,
             duration: self.duration,
             album: String::new(),
+            genre: self.genre.filter(|g| !g.trim().is_empty() && g.len() <= 128),
         })
     }
 }

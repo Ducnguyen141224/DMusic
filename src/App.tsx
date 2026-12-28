@@ -108,6 +108,9 @@ import {
   appendManualTrack,
   appendRadioTracks,
   buildPersonalMixQueue,
+  rankMusicContinuation,
+  radioBasis,
+  isPersonalMixTrack,
   initQueue,
   jumpToTrack,
   peekNextTrack,
@@ -633,7 +636,11 @@ export default function App() {
   const recordedTrack = useRef<string | null>(null);
   const recorded30sTrack = useRef<string | null>(null);
   const failedPreloadRef = useRef(new Map<string, number>());
-  const radioFetchingFor = useRef<string | null>(null);
+  const radioAnchor = useRef<Track | null>(null);
+  const radioPrefetchKey = useRef("");
+  const radioRequest = useRef<{ key: string; result: Promise<Track[]> } | null>(null);
+  const radioHistory = useRef(history);
+  radioHistory.current = history;
   const radioModeRef = useRef(false);
   const autoRadioGenRef = useRef(0);
   const personalMixSeqRef = useRef(0);
@@ -1084,11 +1091,7 @@ export default function App() {
       .then((rec) => {
         if (!active || historyRevision.current !== revision) return;
         setHomeRec(rec);
-        const initialPool = [
-          ...rec.shortcuts,
-          ...rec.discover,
-          ...rec.newReleases,
-        ].map(decorate);
+        const initialPool = rec.shortcuts.filter(isPersonalMixTrack).slice(0, 1).map(decorate);
         if (initialPool.length) selectFirstPlayable(initialPool);
       })
       .catch(() => {})
@@ -1782,78 +1785,65 @@ export default function App() {
     };
   }
 
-  function populateRelatedRadio(
-    seed: Track,
-    excludeIds: string[],
-    replaceAfterSeed = false,
-    excludeTitles?: string[],
-  ) {
-    if (!native || !resolvedTrack(seed)) return;
-    if (radioFetchingFor.current === seed.id && !replaceAfterSeed) return;
-    radioFetchingFor.current = seed.id;
-    const requestGeneration = pendingPlayback.current;
-    const mergedTitles = excludeTitles ?? collectExcludeIdsAndTitles(
-      queueStateRef.current.playQueue,
-      history,
-    ).excludeTitles;
-    const mergedIds = [...new Set([...excludeIds, ...history.slice(0, 25)])];
-    void backend
-      .radio(seed.id, {
-        title: seed.title,
-        artist: seed.artist,
-        excludeIds: mergedIds,
-        excludeTitles: mergedTitles,
-      })
-      .then((related) => {
-        if (
-          requestGeneration !== pendingPlayback.current ||
-          playbackSourceRef.current === "youtube" ||
-          (android && nativeReady.current && nativeReady.current !== seed.id)
-        ) {
-          return;
-        }
-        if (!related.length) return;
-        const additions = related.map(decorate);
-        const cur = queueStateRef.current;
-        if (replaceAfterSeed && currentTrackIdRef.current !== seed.id) return;
-        if (!replaceAfterSeed && !cur.playQueue.some((t) => t.id === seed.id)) return;
-        const nextQ = replaceAfterSeed
-          ? appendRadioTracks(
-              initQueue(
-                [
-                  seed,
-                  ...cur.playQueue.filter((t, idx) => idx > 0 && t.id !== seed.id),
-                ],
-                seed.id,
-                {
-                  shuffle: cur.shuffle,
-                  repeatMode: cur.repeatMode,
-                  autoRadio: cur.autoRadio,
-                  discoveryMode: false,
-                },
-              ),
-              additions,
-            )
-          : appendRadioTracks(cur, additions);
-        if (nextQ === cur) return;
-        commitQueueState(nextQ, false);
-        if (android && requestGeneration === pendingPlayback.current) {
-          if (nativeReady.current === seed.id) {
-            void enqueueNativePlaybackWrite(async () => {
-              if (requestGeneration !== pendingPlayback.current || nativeReady.current !== seed.id ||
-                  playbackSourceRef.current !== "music") return;
-              await backend.startPlayer(nextQ.playQueue, seed.id, true);
-            }).catch(() => {});
-          } else if (!nativeReady.current) {
-            pendingNativeRadioSyncRef.current = requestGeneration;
-          }
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (radioFetchingFor.current === seed.id) radioFetchingFor.current = null;
-      });
+  function relatedMusic(seed: Track) {
+    const state = queueStateRef.current;
+    const key = [pendingPlayback.current, autoRadioGenRef.current, seed.id].join("/");
+    if (radioRequest.current?.key === key) return radioRequest.current.result;
+    const { excludeIds, excludeTitles } = collectExcludeIdsAndTitles(state.playQueue, radioHistory.current);
+    const anchor = radioAnchor.current ?? seed;
+    // With sparse metadata, keep asking for the original station instead of
+    // walking indefinitely from one provider recommendation to the next.
+    const basis = radioBasis(anchor, seed);
+    const result = backend.radio(basis.id, {
+      title: basis.title, artist: basis.artist, excludeIds, excludeTitles,
+    }).then(related => rankMusicContinuation(
+      anchor, seed, related.map(decorate),
+      { related: true, limit: 8, familiarIds: favoritesRef.current },
+    ));
+    radioRequest.current = { key, result };
+    void result.catch(() => {
+      if (radioRequest.current?.result === result) radioRequest.current = null;
+    });
+    return result;
   }
+
+  function populateExplicitRadio(seed: Track, request: number) {
+    const generation = autoRadioGenRef.current;
+    void relatedMusic(seed).then(additions => {
+      const cur = queueStateRef.current;
+      if (request !== pendingPlayback.current || generation !== autoRadioGenRef.current ||
+          playbackSourceRef.current !== "music" || cur.playQueue[cur.currentIndex]?.id !== seed.id) return;
+      const next = appendRadioTracks(cur, additions);
+      if (next === cur) return;
+      commitQueueState(next, true);
+      if (android && !nativeReady.current) pendingNativeRadioSyncRef.current = request;
+    }).catch(() => {});
+  }
+
+  // One refill per track across native advances, preloaded decks and crossfades.
+  useEffect(() => {
+    if (!native || !radioModeRef.current || !autoRadio || repeatMode !== "off" ||
+        !playing || ytActive || !resolvedTrack(current) || !isPersonalMixTrack(current)) return;
+    const state = queueStateRef.current;
+    if (state.playQueue[state.currentIndex]?.id !== current.id ||
+        state.currentIndex < state.playQueue.length - 2) return;
+    const request = pendingPlayback.current;
+    const generation = autoRadioGenRef.current;
+    const key = [request, generation, current.id].join("/");
+    if (radioPrefetchKey.current === key) return;
+    radioPrefetchKey.current = key;
+    void relatedMusic(current).then(additions => {
+      const cur = queueStateRef.current;
+      if (pendingPlayback.current !== request || autoRadioGenRef.current !== generation ||
+          !cur.autoRadio || cur.repeatMode !== "off" || playbackSourceRef.current !== "music" ||
+          cur.playQueue[cur.currentIndex]?.id !== current.id ||
+          (android && nativeReady.current && nativeReady.current !== current.id)) return;
+      const next = appendRadioTracks(cur, additions);
+      if (next === cur) return;
+      commitQueueState(next, true);
+      if (android && !nativeReady.current) pendingNativeRadioSyncRef.current = request;
+    }).catch(() => {});
+  }, [current.id, playing, ytActive, autoRadio, repeatMode, queueState]);
 
   function toggleShuffleMode() {
     const prevShuffle = queueStateRef.current.shuffle;
@@ -2043,41 +2033,37 @@ export default function App() {
   }
 
   function playPersonalMix() {
-    if (!native) {
-      const mixQueue = buildPersonalMixQueue({
-        discover: tracks,
-        shortcuts: favoriteTracks,
-        rotation: personalMixSeqRef.current++,
-        limit: 24,
-      });
-      if (mixQueue.length) {
-        choose(mixQueue[0], mixQueue, { keepRadioMode: false });
-        showNotice(`Đang phát Mix của bạn (${mixQueue.length} bài).`);
-      } else {
-        openCollection(collections[0]);
-      }
-      return;
-    }
-    const recentHistoryTracks = history
-      .slice(0, 25)
-      .map((id) => trackById.get(id))
-      .filter((t): t is Track => Boolean(t && resolvedTrack(t)));
+    const known = new Map(trackById);
+    for (const t of queue) if (!known.has(t.id)) known.set(t.id, t);
+    const recent = history.flatMap(id => known.get(id) ?? []);
+    const active = !ytActive && (playing || current.url) && isPersonalMixTrack(current)
+      ? current : undefined;
     const mixQueue = buildPersonalMixQueue({
-      discover: (homeRec?.discover ?? []).map(decorate),
-      shortcuts: (homeRec?.shortcuts ?? []).map(decorate),
-      newReleases: (homeRec?.newReleases ?? []).map(decorate),
-      favorites: favoriteTracks.filter(resolvedTrack),
-      history: recentHistoryTracks,
-      rotation: personalMixSeqRef.current++,
+      current: active,
+      favorites: favoriteTracks,
+      history: native ? recent : [...recent, ...tracks],
+      affinityIds: homeRec?.affinityIds,
+      skippedIds: homeRec?.skippedIds,
+      rotation: active ? 0 : personalMixSeqRef.current,
       limit: 24,
     });
     if (!mixQueue.length) {
-      void refreshHomeRecommendations();
-      showNotice("Đang chuẩn bị Mix của bạn...");
+      showNotice("Hãy nghe hoặc yêu thích một bài để tạo Mix của bạn.");
       return;
     }
-    choose(mixQueue[0], mixQueue, { keepRadioMode: true });
-    showNotice(`Đang phát Mix của bạn (${mixQueue.length} bài).`);
+    personalMixSeqRef.current++;
+    if (active && playing) {
+      // Replace only the upcoming tracks. Keep the active decoder and its position.
+      autoRadioGenRef.current++;
+      radioModeRef.current = true;
+      radioAnchor.current = active;
+      commitQueueState(initQueue(mixQueue, active.id, {
+        shuffle, repeatMode, autoRadio, discoveryMode: false,
+      }), true);
+    } else {
+      choose(mixQueue[0], mixQueue, { keepRadioMode: true, radio: false });
+    }
+    showNotice("Đang phát Mix của bạn.");
   }
 
   function playFavoritesList() {
@@ -2324,7 +2310,7 @@ export default function App() {
   }
 
   function handleEndOfCycleRadio(seed: Track) {
-    if (!native || !resolvedTrack(seed)) {
+    if (!native || !resolvedTrack(seed) || !isPersonalMixTrack(seed)) {
       setPlaying(false);
       return;
     }
@@ -2336,34 +2322,21 @@ export default function App() {
       !queueStateRef.current.autoRadio ||
       queueStateRef.current.repeatMode !== "off" ||
       playbackSourceRef.current === "youtube" ||
-      currentTrackIdRef.current !== seed.id;
-    const { excludeIds, excludeTitles } = collectExcludeIdsAndTitles(
-      queueStateRef.current.playQueue,
-      history,
-    );
-    void backend
-      .radio(seed.id, {
-        title: seed.title,
-        artist: seed.artist,
-        excludeIds,
-        excludeTitles,
-      })
+      (android ? nativeReady.current : currentTrackIdRef.current) !== seed.id;
+    void relatedMusic(seed)
       .then((related) => {
         if (isStale()) return;
-        if (!related.length) {
-          setPlaying(false);
-          return;
-        }
-        const decorated = related.map(decorate);
         const cur = queueStateRef.current;
-        const appended = appendRadioTracks(cur, decorated);
-        const firstNew = appended.playQueue.find(
-          (t) => !cur.playQueue.some((old) => old.id === t.id),
-        );
+        // A manual addition or a prefetch may have completed during the request.
+        const appended = appendRadioTracks(cur, related);
+        const firstNew = appended.playQueue[appended.currentIndex + 1];
         if (!firstNew) {
           setPlaying(false);
+          showNotice("Đã hết bài phù hợp với mạch nhạc hiện tại.");
           return;
         }
+        radioAnchor.current ??= seed;
+        radioModeRef.current = true;
         const newIdx = appended.playQueue.findIndex((t) => t.id === firstNew.id);
         const readyState = jumpToTrack(appended, newIdx);
         commitQueueState(readyState, false);
@@ -2407,6 +2380,10 @@ export default function App() {
     setPlaying(false);
 
     const cur = queueStateRef.current;
+    // A pick outside the queue starts a fresh session, never the old queue's tail.
+    if (!list && !options?.preserveQueueOrder && !cur.playQueue.some(t => t.id === track.id)) {
+      list = [track];
+    }
     const shouldStartRadio = Boolean(
       native &&
         resolvedTrack(track) &&
@@ -2418,6 +2395,7 @@ export default function App() {
     let nextQueueState: PlaybackQueueState = cur;
     if (shouldStartRadio) {
       radioModeRef.current = true;
+      radioAnchor.current = track;
       nextQueueState = initQueue([track], track.id, {
         shuffle: cur.shuffle,
         repeatMode: cur.repeatMode,
@@ -2425,9 +2403,10 @@ export default function App() {
         discoveryMode: false,
       });
       commitQueueState(nextQueueState, false);
-      populateRelatedRadio(track, [track.id], true);
+      if (!cur.autoRadio) populateExplicitRadio(track, request);
     } else if (list) {
       radioModeRef.current = Boolean(options?.keepRadioMode);
+      radioAnchor.current = radioModeRef.current ? track : null;
       nextQueueState = initQueue(list, track.id, {
         shuffle: cur.shuffle,
         repeatMode: cur.repeatMode,
@@ -2437,16 +2416,7 @@ export default function App() {
       commitQueueState(nextQueueState, false);
     } else if (!options?.preserveQueueOrder) {
       const idxInPlay = cur.playQueue.findIndex((t) => t.id === track.id);
-      if (idxInPlay >= 0) {
-        nextQueueState = jumpToTrack(cur, idxInPlay);
-      } else {
-        nextQueueState = initQueue([track, ...cur.baseQueue], track.id, {
-          shuffle: cur.shuffle,
-          repeatMode: cur.repeatMode,
-          autoRadio: cur.autoRadio,
-          discoveryMode: false,
-        });
-      }
+      nextQueueState = jumpToTrack(cur, idxInPlay);
       commitQueueState(nextQueueState, false);
     }
 
@@ -2550,20 +2520,6 @@ export default function App() {
         void prepareStandbyDeck(nextPeek);
       }
 
-      if (native && radioModeRef.current) {
-        const idxInQueue = queueStateRef.current.playQueue.findIndex((x) => x.id === track.id);
-        if (
-          resolvedTrack(track) &&
-          (queueStateRef.current.playQueue.length <= 2 ||
-            (idxInQueue >= 0 && idxInQueue >= queueStateRef.current.playQueue.length - 2))
-        ) {
-          const { excludeIds, excludeTitles } = collectExcludeIdsAndTitles(
-            queueStateRef.current.playQueue,
-            history,
-          );
-          populateRelatedRadio(track, excludeIds, false, excludeTitles);
-        }
-      }
     } catch (error) {
       if (request === pendingPlayback.current) {
         setCurrent((current) =>
@@ -3181,6 +3137,7 @@ export default function App() {
         __dmusicPendingWidgetPlaylistId?: string;
         __dmusicWidgetPlayReady?: boolean;
       };
+      if (win.__dmusicPendingWidgetMix && !discoverReady) return;
       if (win.__dmusicPendingWidgetMix === "mix") {
         win.__dmusicPendingWidgetMix = undefined;
         nativeActions.current.playMix();
@@ -3214,8 +3171,11 @@ export default function App() {
     };
     const onWidgetMix = (e: Event) => {
       const detail = (e as CustomEvent<string>).detail;
-      if (detail === "mix") nativeActions.current.playMix();
-      else if (detail === "favorites") nativeActions.current.playFavorites();
+      if (detail !== "mix" && detail !== "favorites") return;
+      // Android sets the pending flag before dispatch. Consume it once after
+      // the library and history are ready, including on a cold widget launch.
+      (window as Window & { __dmusicPendingWidgetMix?: string }).__dmusicPendingWidgetMix = detail;
+      consumePending();
     };
     const onWidgetPlaylist = (e: Event) => {
       const detail = (e as CustomEvent<string>).detail;
@@ -3233,7 +3193,7 @@ export default function App() {
       window.removeEventListener("dmusic-widget-play-mix", onWidgetMix);
       window.removeEventListener("dmusic-widget-play-playlist", onWidgetPlaylist);
     };
-  }, [homeRec, allTracks]);
+  }, [homeRec, allTracks, discoverReady]);
   useEffect(() => {
     if (!native || android) return;
     let disposed = false;
@@ -3509,19 +3469,6 @@ export default function App() {
           }
         } else if (!state.cycleEnded) {
           lastAndroidCycleEndId.current = null;
-          if (
-            radioModeRef.current &&
-            idxInPlay >= 0 &&
-            idxInPlay >= queueStateRef.current.playQueue.length - 2
-          ) {
-            const activeTrack = queueStateRef.current.playQueue[idxInPlay];
-            if (activeTrack && resolvedTrack(activeTrack)) {
-              populateRelatedRadio(
-                activeTrack,
-                queueStateRef.current.playQueue.map((x) => x.id),
-              );
-            }
-          }
         }
         if (state.eqPreset && EQ_PRESETS.some((p) => p.id === state.eqPreset)) {
           const pId = state.eqPreset;
@@ -3693,7 +3640,7 @@ export default function App() {
               type="button"
               className="row-index"
               aria-label={`${resolvedTrack(track) ? "Phát" : "Chọn"} ${track.title}`}
-              onClick={() => choose(track, startRadio ? undefined : list, startRadio ? { radio: true } : undefined)}
+              onClick={() => choose(track, startRadio ? [track] : list)}
             >
               {track.id === current.id ? (
                 <AudioLines size={17} />
@@ -3707,7 +3654,7 @@ export default function App() {
             <button
               type="button"
               className="track-title"
-              onClick={() => choose(track, startRadio ? undefined : list, startRadio ? { radio: true } : undefined)}
+              onClick={() => choose(track, startRadio ? [track] : list)}
             >
               <Artwork src={track.image} loading="lazy" />
               <span>
@@ -3955,7 +3902,7 @@ export default function App() {
               {savedMatches.length > 0 && (
                 <section className="catalog-section">
                   <div className="section-heading"><h2>Trong thư viện của bạn</h2></div>
-                  {trackRows(savedMatches)}
+                  {trackRows(savedMatches, { radioOnSelect: true })}
                 </section>
               )}
             </>
@@ -3974,7 +3921,7 @@ export default function App() {
               {savedMatches.length > 0 && (
                 <section className="catalog-section">
                   <div className="section-heading"><h2>Trong thư viện của bạn</h2></div>
-                  {trackRows(savedMatches)}
+                  {trackRows(savedMatches, { radioOnSelect: true })}
                 </section>
               )}
             </>
@@ -4176,7 +4123,7 @@ export default function App() {
               <span>
                 <strong>Auto Radio cuối danh sách</strong>
                 <small>
-                  Hết vòng danh sách (khi không lặp lại toàn bộ) sẽ tự nối nhạc liên quan hợp gu.
+                  Khi hết danh sách, tự phát bài tương tự với bài đang nghe.
                 </small>
               </span>
               <GlassSwitch
@@ -4448,7 +4395,7 @@ export default function App() {
             history.flatMap((id) => {
               const found = trackById.get(id);
               return found ? [found] : [];
-            }),
+            }), { radioOnSelect: true },
           )}
         </>
       );
@@ -4770,7 +4717,7 @@ export default function App() {
                     key={`hero-pick-${t.id}`}
                     className={`hero-pick-tile ${isActive ? "is-active" : ""}`}
                     onClick={() =>
-                      choose(t, native ? undefined : tracks, { radio: native })
+                      choose(t, native ? [t] : tracks)
                     }
                   >
                     <Artwork src={t.image} loading="lazy" />
@@ -4809,7 +4756,7 @@ export default function App() {
                   type="button"
                   key={`sc-${t.id}`}
                   className="recent-item"
-                  onClick={() => choose(decorate(t), undefined, { radio: true })}
+                  onClick={() => choose(decorate(t), [decorate(t)])}
                 >
                   <Artwork src={t.image} loading="lazy" />
                   <span className="recent-copy">
@@ -4861,7 +4808,7 @@ export default function App() {
                   type="button"
                   className="album-card"
                   key={`disc-${t.id}`}
-                  onClick={() => choose(decorate(t), undefined, { radio: true })}
+                  onClick={() => choose(decorate(t), [decorate(t)])}
                 >
                   <div className="album-art">
                     <Artwork src={t.image} loading="lazy" />

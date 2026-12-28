@@ -99,6 +99,7 @@ impl Backup {
                 || track.title.len() > 512
                 || track.artist.len() > 512
                 || track.album.len() > 512
+                || track.genre.as_ref().is_some_and(|g| g.len() > 128)
                 || track.image.len() > 2048
                 || (!track.image.is_empty() && !safe_artwork(&track.image))
             {
@@ -152,21 +153,24 @@ fn track_row(row: &Row<'_>) -> rusqlite::Result<Track> {
         image: row.get(3)?,
         duration: row.get(4)?,
         album: row.get(5)?,
+        genre: row.get(6)?,
     })
 }
 
 fn save_track(db: &Connection, track: &Track) -> Result<()> {
     db.execute(
-        "INSERT INTO tracks(id,title,artist,image,duration,album) VALUES(?1,?2,?3,?4,?5,?6)
+        "INSERT INTO tracks(id,title,artist,image,duration,album,genre) VALUES(?1,?2,?3,?4,?5,?6,?7)
       ON CONFLICT(id) DO UPDATE SET title=excluded.title, artist=excluded.artist,
-      image=excluded.image,duration=excluded.duration,album=excluded.album",
+      image=excluded.image,duration=excluded.duration,album=excluded.album,
+      genre=COALESCE(excluded.genre,tracks.genre)",
         params![
             track.id,
             track.title,
             track.artist,
             track.image,
             track.duration,
-            track.album
+            track.album,
+            track.genre.as_deref().map(str::trim).filter(|g| !g.is_empty() && g.len() <= 128)
         ],
     )?;
     Ok(())
@@ -191,7 +195,7 @@ fn snapshot(db: &Connection) -> Result<Library> {
             .collect::<rusqlite::Result<_>>()?;
         playlists.push(Playlist { id, name, ids });
     }
-    let mut tracks = db.prepare("SELECT id,title,artist,image,duration,album FROM tracks WHERE local_path IS NOT NULL OR id IN (SELECT track_id FROM favorites UNION SELECT track_id FROM playlist_tracks UNION SELECT track_id FROM history) ORDER BY rowid")?;
+    let mut tracks = db.prepare("SELECT id,title,artist,image,duration,album,genre FROM tracks WHERE local_path IS NOT NULL OR id IN (SELECT track_id FROM favorites UNION SELECT track_id FROM playlist_tracks UNION SELECT track_id FROM history) ORDER BY rowid")?;
     let tracks = tracks
         .query_map([], track_row)?
         .collect::<rusqlite::Result<_>>()?;
@@ -252,35 +256,20 @@ impl Store {
         db.busy_timeout(std::time::Duration::from_secs(3))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         let version: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        match version {
-            0 => {
-                let tx = db.transaction()?;
-                tx.execute_batch(include_str!("../migrations/001.sql"))?;
-                tx.execute_batch(include_str!("../migrations/002.sql"))?;
-                tx.execute_batch(include_str!("../migrations/003.sql"))?;
-                tx.execute_batch(include_str!("../migrations/004.sql"))?;
-                tx.commit()?;
+        const MIGRATIONS: &[&str] = &[
+            include_str!("../migrations/001.sql"),
+            include_str!("../migrations/002.sql"),
+            include_str!("../migrations/003.sql"),
+            include_str!("../migrations/004.sql"),
+            include_str!("../migrations/005.sql"),
+        ];
+        let pending = MIGRATIONS.get(version as usize..).ok_or(AppError::Storage)?;
+        if !pending.is_empty() {
+            let tx = db.transaction()?;
+            for migration in pending {
+                tx.execute_batch(migration)?;
             }
-            1 => {
-                let tx = db.transaction()?;
-                tx.execute_batch(include_str!("../migrations/002.sql"))?;
-                tx.execute_batch(include_str!("../migrations/003.sql"))?;
-                tx.execute_batch(include_str!("../migrations/004.sql"))?;
-                tx.commit()?;
-            }
-            2 => {
-                let tx = db.transaction()?;
-                tx.execute_batch(include_str!("../migrations/003.sql"))?;
-                tx.execute_batch(include_str!("../migrations/004.sql"))?;
-                tx.commit()?;
-            }
-            3 => {
-                let tx = db.transaction()?;
-                tx.execute_batch(include_str!("../migrations/004.sql"))?;
-                tx.commit()?;
-            }
-            4 => {}
-            _ => return Err(AppError::Storage),
+            tx.commit()?;
         }
         Ok(Self(Mutex::new(db)))
     }
@@ -826,9 +815,9 @@ impl Store {
     pub fn register_local(&self, path: &str, title: &str) -> Result<Track> {
         let db = self.db()?;
         let id = format!("local:{}", uuid::Uuid::new_v4());
-        db.execute("INSERT INTO tracks VALUES(?1,?2,'Nhạc trên thiết bị','',0,'Tệp cục bộ',?3) ON CONFLICT(local_path) DO NOTHING",params![id,title,path])?;
+        db.execute("INSERT INTO tracks(id,title,artist,image,duration,album,local_path) VALUES(?1,?2,'Nhạc trên thiết bị','',0,'Tệp cục bộ',?3) ON CONFLICT(local_path) DO NOTHING",params![id,title,path])?;
         Ok(db.query_row(
-            "SELECT id,title,artist,image,duration,album FROM tracks WHERE local_path=?1",
+            "SELECT id,title,artist,image,duration,album,genre FROM tracks WHERE local_path=?1",
             [path],
             track_row,
         )?)
@@ -867,7 +856,7 @@ impl Store {
         Ok(self
             .db()?
             .query_row(
-                "SELECT id,title,artist,image,duration,album FROM tracks WHERE id=?1",
+                "SELECT id,title,artist,image,duration,album,genre FROM tracks WHERE id=?1",
                 [id],
                 track_row,
             )
@@ -1079,7 +1068,7 @@ impl Store {
             }
             if let Some(track) = db
                 .query_row(
-                    "SELECT id,title,artist,image,duration,album FROM tracks WHERE id=?1",
+                    "SELECT id,title,artist,image,duration,album,genre FROM tracks WHERE id=?1",
                     [&id],
                     track_row,
                 )
@@ -1224,6 +1213,7 @@ mod play_count_tests {
             image: String::new(),
             duration: 210,
             album: "Album".to_owned(),
+            genre: None,
         };
         store.upsert_tracks(std::slice::from_ref(&track)).unwrap();
         // 5s milestone calls record_play -> play_count = 1

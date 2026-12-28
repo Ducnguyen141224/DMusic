@@ -541,7 +541,7 @@ impl SoundCloud {
         if sc_id.is_empty() || sc_id.len() > 20 || !sc_id.bytes().all(|b| b.is_ascii_digit()) {
             return Err(AppError::InvalidInput);
         }
-        let key = format!("sc:related:v2:{sc_id}");
+        let key = format!("sc:related:v3:{sc_id}");
         if let Some((raw, true)) = store.cache_get(&key)? {
             if let Ok(tracks) = serde_json::from_str::<Vec<Track>>(&raw) {
                 return Ok(tracks);
@@ -832,6 +832,8 @@ pub fn normalize_track(raw: &Value) -> Option<Track> {
         image,
         duration: ((duration_ms + 500) / 1000) as u32,
         album: "SoundCloud".to_owned(),
+        genre: raw.get("genre").and_then(Value::as_str).map(str::trim)
+            .filter(|g| !g.is_empty() && g.len() <= 128).map(str::to_owned),
     })
 }
 
@@ -949,6 +951,7 @@ mod tests {
     fn normalize_track_filters_go_plus_previews_and_upgrades_art() {
         let full = json!({
             "id": 341606513,
+            "genre": "Dance & EDM",
             "title": "Lạc Trôi (Triple D Remix)",
             "user": { "username": "Triple D" },
             "duration": 261000,
@@ -969,6 +972,7 @@ mod tests {
         let track = normalize_track(&full).expect("should parse full track");
         assert_eq!(track.id, "sc:341606513");
         assert_eq!(track.duration, 261);
+        assert_eq!(track.genre.as_deref(), Some("Dance & EDM"));
         assert_eq!(track.album, "SoundCloud");
         assert_eq!(track.image, "https://i1.sndcdn.com/artworks-abc-t500x500.jpg");
 
@@ -1004,6 +1008,7 @@ mod tests {
             image: "https://i1.sndcdn.com/artworks-abc-t500x500.jpg".to_owned(),
             duration: 261,
             album: "SoundCloud".to_owned(),
+            genre: None,
         };
         persist_resolved_tracks(&store, std::slice::from_ref(&track)).unwrap();
         let lib = store

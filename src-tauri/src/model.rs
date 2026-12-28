@@ -9,6 +9,8 @@ pub struct Track {
     pub image: String,
     pub duration: u32,
     pub album: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

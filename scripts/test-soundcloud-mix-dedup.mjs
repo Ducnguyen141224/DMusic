@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   appendRadioTracks,
+  advanceNext,
+  rankMusicContinuation,
+  radioBasis,
   buildPersonalMixQueue,
   canonicalSongKey,
   initQueue,
@@ -80,49 +83,58 @@ test("appendRadioTracks drops SoundCloud duplicate titles across different uploa
   );
 });
 
-test("buildPersonalMixQueue interleaves discover/shortcuts, dedupes remixes, diversifies artists, and rotates", () => {
-  const discover = [
-    mk("ytm:d1", "Bài Mới A", "Ca sĩ A", "YTM"),
-    mk("ytm:d2", "Bài Mới A (Remix)", "DJ X", "YTM"),
-    mk("ytm:d3", "Bài Mới B", "Ca sĩ A", "YTM"),
-    mk("sc:d4", "Bài Mới C", "Ca sĩ B", "SoundCloud"),
-    mk("ytm:d5", "Bài Mới D", "Ca sĩ C", "YTM"),
-  ];
-  const shortcuts = [
-    mk("sc:s1", "Quen Thuộc 1", "Ca sĩ A", "SoundCloud"),
-    mk("ytm:s2", "Quen Thuộc 2", "Ca sĩ D", "YTM"),
-  ];
-  const favorites = [mk("sc:f1", "Yêu Thích SC", "Ca sĩ E", "SoundCloud")];
+const ballad = (id, title, artist = "Ca sĩ A") => ({ ...mk(id, title, artist), genre: "Pop Ballad" });
+const seed = ballad("ytm:seed", "Mưa đêm");
+const bolero = mk("sc:11", "Chiều bên sông", "Như Quỳnh");
+const sameStyle = ballad("sc:12", "Cơn gió xa", "Ca sĩ B");
+const remix = ballad("sc:13", "Cơn gió xa (Remix)", "DJ C");
+const video = ballad("yt:clip1234567", "Bài quen", "Ca sĩ D");
 
-  const mix0 = buildPersonalMixQueue({ discover, shortcuts, favorites, rotation: 0, limit: 12 });
-  assert.equal(mix0.length, 7, "remix duplicate d2 must be removed (4 discover + 2 shortcuts + 1 favorite)");
-  assert.equal(mix0.some((t) => t.id === "ytm:d2"), false);
-  // No consecutive tracks by the same artist while other artists are available.
-  for (let i = 1; i < mix0.length; i++) {
-    assert.notEqual(mix0[i].artist, mix0[i - 1].artist);
-  }
-
-  const mix1 = buildPersonalMixQueue({ discover, shortcuts, favorites, rotation: 1, limit: 12 });
-  assert.equal(mix1.length, mix0.length);
-  assert.equal(mix1[0].id, mix0[1].id, "rotation shifts starting track");
-
-  // Fallback when homeRec is empty still builds mix from favorites/history.
-  const fallback = buildPersonalMixQueue({ discover: [], shortcuts: [], favorites, history: [mk("audius:h1", "Audius Chill", "Indie", "Audius")] });
-  assert.deepEqual(fallback.map((t) => t.id), ["sc:f1", "audius:h1"]);
+test("Personal Mix only uses familiar music, ranks affinity, filters styles before dedup and rotates", () => {
+  const skipped = ballad("sc:14", "Phố vắng");
+  const favorite = ballad("sc:15", "Lời chưa nói");
+  const input = {
+    discover: [ballad("sc:16", "Khám phá")], shortcuts: [ballad("sc:17", "Phát nhanh")],
+    newReleases: [ballad("sc:18", "Mới ra mắt")],
+    history: [video, bolero, skipped, seed, remix, sameStyle],
+    favorites: [favorite, video], affinityIds: [skipped.id, seed.id], skippedIds: [skipped.id],
+  };
+  const mix = buildPersonalMixQueue(input);
+  assert.deepEqual(mix.map(t => t.id), [seed.id, sameStyle.id, favorite.id]);
+  assert.equal(buildPersonalMixQueue({ ...input, rotation: 1 })[0].id, sameStyle.id);
+  assert.deepEqual(buildPersonalMixQueue({ ...input, current: bolero }), [bolero]);
+  assert.deepEqual(buildPersonalMixQueue({ discover: [seed], history: [video] }), []);
+  assert.deepEqual(buildPersonalMixQueue({ favorites: [video, seed], limit: 1 }), [seed]);
 });
 
-test("Personal Mix excludes YouTube videos in every candidate list before deduplication", () => {
-  const video = mk("yt:clip1234567", "Bài Quen", "Ca sĩ A", "YouTube");
-  const audio = mk("ytm:song1234567", "Bài Quen", "Ca sĩ A", "YouTube Music");
-  const sc = mk("sc:100000001", "Bài Trên SoundCloud", "Ca sĩ B", "SoundCloud");
-  const mix = buildPersonalMixQueue({
-    discover: [video, sc],
-    shortcuts: [video],
-    newReleases: [video],
-    favorites: [video, audio],
-    history: [video],
-  });
-  assert.deepEqual(mix.map((t) => t.id), [sc.id, audio.id]);
+test("Radio keeps the original style through a missing genre and rejects different versions or extreme tempo", () => {
+  const root = { ...seed, bpm: 72 };
+  const bridge = mk("sc:20", "Một ngày", root.artist);
+  const input = [
+    bolero, remix, video, { ...sameStyle, id: "sc:21", bpm: 144 },
+    mk("sc:22", "Nhạc Vàng", root.artist), mk("sc:23", "Bô Lê Rô", "Mới"),
+    mk("sc:24", "Bản lạ", "Không có thể loại"), sameStyle,
+    mk("sc:25", "Lá thu", "Phan Mạnh Quỳnh"),
+  ];
+  assert.equal(radioBasis(root, bridge), root);
+  assert.equal(radioBasis(root, sameStyle), sameStyle);
+  assert.equal(radioBasis(root, bolero), root);
+  const ranked = rankMusicContinuation(root, bridge, input, { related: true, limit: 8 });
+  assert.deepEqual(ranked.map(t => t.id), [sameStyle.id, "sc:25"]);
+  assert.deepEqual(rankMusicContinuation(root, root, [bridge], { related: true, limit: 1 }), [bridge]);
+  assert.deepEqual(rankMusicContinuation(bolero, bolero, [seed, sameStyle], { related: true, limit: 8 }), []);
+});
+
+test("Manual Next and ended use the same ranked queue, explicit playlists keep their own order", () => {
+  const options = { shuffle: false, repeatMode: "off", autoRadio: true, discoveryMode: false };
+  const state = initQueue([seed], seed.id, options);
+  const next = appendRadioTracks(state, rankMusicContinuation(seed, seed, [bolero, sameStyle], { related: true, limit: 8 }));
+  const explicit = initQueue([seed, bolero], seed.id, options);
+  for (const reason of ["manual", "ended"]) {
+    assert.equal(advanceNext(next, reason).track.id, sameStyle.id);
+    assert.equal(advanceNext(explicit, reason).track.id, bolero.id);
+    assert.equal(advanceNext({ ...state, autoRadio: false }, reason).action, "stop");
+  }
 });
 
 test("buildDynamicMixes includes SoundCloud/Audius familiar tracks and dedupes remixes", () => {

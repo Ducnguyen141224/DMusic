@@ -1,3 +1,10 @@
+## v0.7.4
+
+- Mix của bạn ưu tiên bài đã nghe và yêu thích, tách khỏi mục Khám phá. Auto Radio bám sát thể loại đang nghe và hạn chế phát lại các bản trùng.
+- Bấm Mix trong lúc nghe sẽ giữ vị trí phát. Widget Android chờ thư viện tải xong trước khi tạo Mix.
+- Trên Windows, menu livestream hiển thị độ phân giải đang phát và mức tối đa của nguồn. Giữ lựa chọn 1440p khi nguồn HLS và thiết bị hỗ trợ. Một số livestream YouTube vẫn chỉ cung cấp HLS tối đa 1080p.
+- Ứng dụng nâng cấp thư viện lên phiên bản dữ liệu 5 để lưu thể loại nhạc. Hãy xuất bản sao lưu trước khi cập nhật nếu bạn cần quay lại phiên bản cũ.
+
 ## v0.7.3
 
 - Giảm tải GPU Windows khi xem YouTube và mini-player, dừng sóng widget khi ẩn hoặc bị che hoàn toàn và khôi phục khi hiện lại.

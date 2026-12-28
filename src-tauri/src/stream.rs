@@ -2399,31 +2399,46 @@ fn set_m3u8_bool_attr(line: &str, key: &str, yes: bool) -> String {
     format!("{line},{key}={val}")
 }
 
-fn prefer_aac_lc_hls_variants(lines: Vec<String>) -> Vec<String> {
-    let has_aac_lc = lines.iter().any(|l| {
-        let t = l.trim();
-        t.starts_with("#EXT-X-STREAM-INF:") && t.contains("mp4a.40.2")
-    });
-    if !has_aac_lc {
+fn prefer_aac_lc_hls_variants(lines: Vec<String>, limit_live: bool) -> Vec<String> {
+    // Prefer AAC-LC, unless that would lose a higher resolution or frame
+    // rate in a live stream. Keep the old audio preference for VOD.
+    let quality = |line: &str| {
+        let height = extract_m3u8_attr(line, "RESOLUTION")
+            .and_then(|size| size.split_once(['x', 'X']))
+            .and_then(|(_, h)| h.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let fps = extract_m3u8_attr(line, "FRAME-RATE")
+            .and_then(|value| value.parse::<f32>().ok())
+            .unwrap_or(0.0)
+            .round() as u32;
+        (height, fps)
+    };
+    let Some(max_lc) = lines
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| s.starts_with("#EXT-X-STREAM-INF:") && s.contains("mp4a.40.2"))
+        .map(quality)
+        .max()
+    else {
         return lines;
-    }
-
+    };
     let mut kept_audio_groups: HashSet<String> = HashSet::new();
     let mut dropped_audio_groups: HashSet<String> = HashSet::new();
     let mut stage1 = Vec::with_capacity(lines.len());
     let mut skip_next_uri = false;
 
     for line in lines {
-        if skip_next_uri {
-            skip_next_uri = false;
-            if !line.trim().starts_with('#') {
-                continue;
-            }
-        }
         let trimmed = line.trim();
+        if skip_next_uri && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            skip_next_uri = false;
+            continue;
+        }
         if trimmed.starts_with("#EXT-X-STREAM-INF:") {
             let audio_group = extract_m3u8_attr(trimmed, "AUDIO").map(str::to_owned);
-            if trimmed.contains("mp4a.40.5") && !trimmed.contains("mp4a.40.2") {
+            if trimmed.contains("mp4a.40.5")
+                && !trimmed.contains("mp4a.40.2")
+                && (!limit_live || quality(trimmed) <= max_lc)
+            {
                 if let Some(g) = audio_group {
                     dropped_audio_groups.insert(g);
                 }
@@ -2476,7 +2491,7 @@ fn normalize_hls_audio_lines(raw: &str, limit_live: bool) -> Vec<String> {
         }
         true
     });
-    let lines = prefer_aac_lc_hls_variants(lines.map(str::to_owned).collect());
+    let lines = prefer_aac_lc_hls_variants(lines.map(str::to_owned).collect(), limit_live);
     let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
@@ -3522,6 +3537,26 @@ https://example.com/v450_aaclc.m3u8
             .is_none());
         assert_eq!(vault.map.len(), 48_000);
         assert_eq!(vault.reverse.len(), 48_000);
+    }
+
+    #[test]
+    fn live_keeps_higher_he_aac_rendition_until_lc_is_available() {
+        let master = r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="he",URI="he.m3u8"
+#EXT-X-STREAM-INF:RESOLUTION=1920x1080,CODECS="avc1,mp4a.40.2"
+hd.m3u8
+#EXT-X-STREAM-INF:RESOLUTION=2560x1440,CODECS="avc1,mp4a.40.5",AUDIO="he"
+# comment
+
+qhd.m3u8"#;
+        let live = normalize_hls_audio_lines(master, true).join("\n");
+        assert!(live.contains("qhd.m3u8") && live.contains("he.m3u8") && live.contains("hd.m3u8"));
+        assert!(!normalize_hls_audio_lines(master, false).join("\n").contains("qhd.m3u8"));
+        let both = format!("{master}\n#EXT-X-STREAM-INF:RESOLUTION=2560x1440,CODECS=\"avc1,mp4a.40.2\"\nlc.m3u8");
+        let high_fps = both.replace("AUDIO=\"he\"", "AUDIO=\"he\",FRAME-RATE=59.94");
+        assert!(normalize_hls_audio_lines(&high_fps, true).join("\n").contains("qhd.m3u8"));
+        let live = normalize_hls_audio_lines(&both, true).join("\n");
+        assert!(live.contains("lc.m3u8") && !live.contains("qhd.m3u8") && !live.contains("he.m3u8"));
     }
 
     #[test]

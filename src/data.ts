@@ -22,6 +22,7 @@ export interface Track {
   album: string;
   url?: string;
   accent?: string;
+  genre?: string;
   mood?: string;
   bpm?: number;
   lyricsHint?: string[];
