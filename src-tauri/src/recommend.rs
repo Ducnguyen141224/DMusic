@@ -16,6 +16,8 @@ pub struct HomeRecommendations {
     pub greeting: String,
     pub subtitle: String,
     pub shortcuts: Vec<Track>,
+    pub affinity_ids: Vec<String>,
+    pub skipped_ids: Vec<String>,
     pub discover: Vec<Track>,
     pub new_releases: Vec<Track>,
     pub source: CacheSource,
@@ -851,6 +853,17 @@ pub fn greeting_for_hour(hour: u8) -> (&'static str, &'static str) {
     }
 }
 
+fn same_recording(candidate: &Track, title: &str, artist: &str) -> bool {
+    let primary = primary_artist(artist);
+    !primary.is_empty()
+        && is_derivative_title(&candidate.title) == is_derivative_title(title)
+        && fold_diacritics(&primary_artist(&candidate.artist)) == fold_diacritics(&primary)
+        && is_same_song_key(
+            &canonical_song_key(&candidate.title, &candidate.artist),
+            &canonical_song_key(title, artist),
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn related_tracks(
     catalog: &Catalog,
@@ -904,33 +917,6 @@ pub async fn related_tracks(
         if let Ok(related) = soundcloud.related(store, sc_id).await {
             pool.extend(related);
         }
-        // Second-hop SoundCloud expansion when aggressive remix/duplicate filtering leaves < 8 distinct songs.
-        let initial_sc = filter_and_diversify_radio_strict(
-            pool.clone(),
-            &exclude_keys,
-            &excluded,
-            20,
-            seed_is_vn,
-            prefer_clean_originals,
-        );
-        if initial_sc.len() < 8 {
-            let mut hop_ids = Vec::new();
-            for t in &initial_sc {
-                if let Some(hop_sc_id) = soundcloud_id(&t.id) {
-                    if hop_sc_id != sc_id {
-                        hop_ids.push(hop_sc_id.to_owned());
-                        if hop_ids.len() >= 2 {
-                            break;
-                        }
-                    }
-                }
-            }
-            for hop_sc_id in hop_ids {
-                if let Ok(more_sc) = soundcloud.related(store, &hop_sc_id).await {
-                    pool.extend(more_sc);
-                }
-            }
-        }
     }
     let mut diversified = filter_and_diversify_radio_strict(
         pool.clone(),
@@ -949,7 +935,9 @@ pub async fn related_tracks(
         } else if !title.trim().is_empty() {
             let query = format!("{title} {artist}").trim().to_owned();
             if let Ok(found) = catalog.search(store, query, Kind::Tracks, false).await {
-                if let Some(match_vid) = found.tracks.iter().find_map(|t| video_id(&t.id)) {
+                if let Some(match_vid) = found.tracks.iter()
+                    .find(|t| same_recording(t, &title, &artist))
+                    .and_then(|t| video_id(&t.id)) {
                     if let Ok(radio) = catalog.radio(store, match_vid).await {
                         pool.extend(radio);
                     }
@@ -966,75 +954,24 @@ pub async fn related_tracks(
         );
     }
 
-    if diversified.len() < 8 {
-        let mut fallback = Vec::new();
-        let primary = artist.split([',', '&', '×']).next().unwrap_or("").trim().to_owned();
+    // Playback can extend only from the seed's own radio or its artist.
+    // Trending and discovery feeds belong to the home shelves.
+    if diversified.len() < 8 && !primary_artist(&artist).is_empty() {
+        let primary = artist.split([',', '&', '×']).next().unwrap_or("").trim();
+        let same_artist = |t: &Track| primary_artist(&t.artist) == primary_artist(primary);
         if provider_enabled {
-            if !primary.is_empty() {
-                let q = if seed_is_vn {
-                    format!("{primary} nhạc Việt")
-                } else {
-                    primary.clone()
-                };
-                if let Ok(found) = catalog.search(store, q, Kind::Tracks, false).await {
-                    fallback.extend(found.tracks);
-                }
-            }
-            if diversified.len() + fallback.len() < 12 {
-                if let Ok(charts) = catalog.charts(store, false).await {
-                    fallback.extend(charts.tracks);
-                }
-            }
-            if seed_is_vn {
-                let vn_count = diversified
-                    .iter()
-                    .chain(fallback.iter())
-                    .filter(|t| is_vietnamese_track(&t.title, &t.artist, &t.id))
-                    .count();
-                if vn_count < 8 {
-                    if let Ok(vpop) = catalog
-                        .search(store, "V-Pop thịnh hành".into(), Kind::Tracks, false)
-                        .await
-                    {
-                        fallback.extend(vpop.tracks);
-                    }
-                }
+            if let Ok(found) = catalog.search(store, primary.to_owned(), Kind::Tracks, false).await {
+                pool.extend(found.tracks.into_iter().filter(same_artist));
             }
         }
-
-        if !provider_enabled || diversified.len() + fallback.len() < 4 {
-            if !primary.is_empty() {
-                if let Ok(audius_res) = audius.list(store, primary, false).await {
-                    fallback.extend(audius_res.tracks);
-                }
-            }
-            if !(seed_is_vn && provider_enabled) && diversified.len() + fallback.len() < 8 {
-                if let Ok(audius_trend) = audius.list(store, String::new(), false).await {
-                    fallback.extend(audius_trend.tracks);
-                }
+        if !provider_enabled || pool.len() < 4 {
+            if let Ok(found) = audius.list(store, primary.to_owned(), false).await {
+                pool.extend(found.tracks.into_iter().filter(same_artist));
             }
         }
-
-        let mut combined_raw = pool;
-        combined_raw.extend(fallback);
         diversified = filter_and_diversify_radio_strict(
-            combined_raw.clone(),
-            &exclude_keys,
-            &excluded,
-            20,
-            seed_is_vn,
-            prefer_clean_originals,
+            pool, &exclude_keys, &excluded, 20, seed_is_vn, prefer_clean_originals,
         );
-        if diversified.is_empty() && !combined_raw.is_empty() {
-            diversified = filter_and_diversify_radio_strict(
-                combined_raw,
-                &exclude_keys,
-                &excluded,
-                20,
-                false,
-                prefer_clean_originals,
-            );
-        }
     }
 
     diversified.retain(is_remote_music);
@@ -1053,8 +990,8 @@ pub async fn home_recommendations(
 ) -> Result<HomeRecommendations> {
     let hour = local_hour.min(23);
     let revision = store.history_revision()?;
-    // Retire cached recommendations seeded by videos from YouTube watch history.
-    let cache_key = format!("home_rec:v5:{revision}:{hour}:{}", if provider_enabled { 1 } else { 0 });
+    // Keep personal ranking separate from shortcuts padded with charts.
+    let cache_key = format!("home_rec:v6:{revision}:{hour}:{}", if provider_enabled { 1 } else { 0 });
     if !refresh {
         if let Ok(Some((json, true))) = store.cache_get(&cache_key) {
             if let Ok(mut cached) = serde_json::from_str::<HomeRecommendations>(&json) {
@@ -1070,6 +1007,7 @@ pub async fn home_recommendations(
     let skipped = store.early_skipped_ids(200).unwrap_or_default();
     let mut affinity = store.ranked_affinity_tracks(hour, 60).unwrap_or_default();
     affinity.retain(|(track, _)| is_remote_music(track) && !skipped.contains(&track.id));
+    let affinity_ids = affinity.iter().map(|(track, _)| track.id.clone()).collect();
     affinity.truncate(24);
 
     let mut charts_tracks = Vec::new();
@@ -1286,6 +1224,8 @@ pub async fn home_recommendations(
         greeting: greeting.into(),
         subtitle: subtitle.into(),
         shortcuts,
+        affinity_ids,
+        skipped_ids: skipped.into_iter().collect(),
         discover,
         new_releases,
         source: CacheSource::Live,
@@ -1306,6 +1246,8 @@ pub async fn home_recommendations(
     };
     if !current {
         result.shortcuts.clear();
+        result.affinity_ids.clear();
+        result.skipped_ids.clear();
         result.discover.clear();
         result.new_releases.clear();
     }
@@ -1316,6 +1258,14 @@ pub async fn home_recommendations(
 mod tests {
     use super::*;
 
+    #[test]
+    fn cross_provider_radio_requires_matching_song_and_artist() {
+        let song = mk("ytm:12345678901", "Sau cơn mưa", "Ca sĩ A");
+        assert!(same_recording(&song, "Sau con mua", "Ca si A"));
+        assert!(!same_recording(&song, "Sau cơn mưa", "Ca sĩ B"));
+        assert!(!same_recording(&song, "Bình minh", "Ca sĩ A"));
+    }
+
     fn mk(id: &str, title: &str, artist: &str) -> Track {
         Track {
             id: id.into(),
@@ -1324,6 +1274,7 @@ mod tests {
             image: String::new(),
             duration: 200,
             album: String::new(),
+            genre: None,
         }
     }
 

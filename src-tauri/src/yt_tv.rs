@@ -2666,6 +2666,7 @@ mod tests {
             image: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".to_owned(),
             duration: 212,
             album: "YouTube".to_owned(),
+            genre: None,
         };
         store.upsert_tracks(std::slice::from_ref(&track)).unwrap();
         let liked = store

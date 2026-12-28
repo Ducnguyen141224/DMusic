@@ -117,6 +117,7 @@ fn track(item: TrackItem) -> Option<Track> {
         image: artwork(&item.cover),
         duration: item.duration.unwrap_or(0),
         album: item.album.map(|a| a.name).unwrap_or_default(),
+        genre: None,
     })
 }
 
@@ -145,6 +146,7 @@ fn video_track(item: VideoItem) -> Option<Track> {
         image: artwork(&item.thumbnail),
         duration: item.duration.unwrap_or(0),
         album: "YouTube".into(),
+        genre: None,
     })
 }
 
@@ -968,6 +970,7 @@ mod tests {
                     image: String::new(),
                     duration,
                     album: String::new(),
+                    genre: None,
                 })
                 .collect(),
             source: CacheSource::Live,
@@ -1015,6 +1018,7 @@ mod tests {
                 image: String::new(),
                 duration: 180,
                 album: String::new(),
+                genre: None,
             }],
             entries: vec![Entry {
                 id: "VLPL123".into(),
@@ -1032,6 +1036,7 @@ mod tests {
             image: String::new(),
             duration: 200,
             album: String::new(),
+            genre: None,
         }];
         let merged = merge_charts_with_cache(fresh_tracks.clone(), Vec::new(), Some(&cached));
         assert!(matches!(merged.source, CacheSource::StaleCache));

@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn migrate_v4_and_preserve_genre_on_partial_metadata_updates() {
+    let path = std::env::temp_dir().join(format!("dmusic-{}.db", uuid::Uuid::new_v4()));
+    {
+        let db = Connection::open(&path).unwrap();
+        for sql in [
+            include_str!("../../migrations/001.sql"),
+            include_str!("../../migrations/002.sql"),
+            include_str!("../../migrations/003.sql"),
+            include_str!("../../migrations/004.sql"),
+        ] {
+            db.execute_batch(sql).unwrap();
+        }
+        db.execute("INSERT INTO tracks(id,title,artist,image,duration,album) VALUES('sc:42','Rain','Artist','',100,'Album')", []).unwrap();
+    }
+    {
+        let store = Store::open(&path).unwrap();
+        let mut track = store.track_by_id("sc:42").unwrap().unwrap();
+        assert_eq!(track.genre, None);
+        track.genre = Some("Ballad".into());
+        store.upsert_tracks(std::slice::from_ref(&track)).unwrap();
+        track.genre = None;
+        store.upsert_tracks(&[track]).unwrap();
+        assert!(store.register_local("sample.wav", "Sample").unwrap().genre.is_none());
+    }
+    let track = Store::open(&path).unwrap().track_by_id("sc:42").unwrap().unwrap();
+    assert_eq!(track.genre.as_deref(), Some("Ballad"));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn google_sync_replaces_owned_channels_keeps_manual_channels_and_rolls_back_invalid_input() {
     let store = Store::open(Path::new(":memory:")).unwrap();
     let sub = |id: &str| Subscription { channel_id: id.into(), name: "Channel".into(), avatar: "".into(), handle: "".into(), subscribed_at: 0 };
@@ -93,6 +123,7 @@ fn playlist_order_and_saved_tracks_survive_reopen() {
         image: "".into(),
         duration: 120,
         album: "Album".into(),
+        genre: None,
     };
     store
         .cache_put("test", "{}", std::slice::from_ref(&track))
@@ -186,6 +217,7 @@ fn play_events_rank_affinity_and_suppress_early_skips() {
         image: "".into(),
         duration: 210,
         album: "".into(),
+        genre: None,
     };
     let skipped_track = Track {
         id: "ytm:skippedtrck".into(),
@@ -194,6 +226,7 @@ fn play_events_rank_affinity_and_suppress_early_skips() {
         image: "".into(),
         duration: 200,
         album: "".into(),
+        genre: None,
     };
     db.record_play_event(Some(&liked_track), &liked_track.id, 200, 210, true, false, 20, true)
         .unwrap();
@@ -240,6 +273,7 @@ fn ranked_affinity_orders_recent_history_beyond_100_and_wraps_midnight_hour() {
                 image: String::new(),
                 duration: 180,
                 album: "SoundCloud".into(),
+                genre: None,
             };
             save_track(&tx, &t).unwrap();
             // Old entries have smaller last_played; newest entry (124) is most recent.
@@ -257,6 +291,7 @@ fn ranked_affinity_orders_recent_history_beyond_100_and_wraps_midnight_hour() {
             image: String::new(),
             duration: 200,
             album: String::new(),
+            genre: None,
         };
         let noon_b = Track {
             id: "ytm:noon0000002".into(),
@@ -265,6 +300,7 @@ fn ranked_affinity_orders_recent_history_beyond_100_and_wraps_midnight_hour() {
             image: String::new(),
             duration: 200,
             album: String::new(),
+            genre: None,
         };
         save_track(&tx, &midnight_a).unwrap();
         save_track(&tx, &noon_b).unwrap();
@@ -314,7 +350,7 @@ fn backup_over_two_mb_roundtrips_in_new_database_without_reversing_favorites() {
         for i in 0..6500 {
             let track = Track {
                 id: format!("ytm:{i:011}"), title: format!("Nhạc lưu trữ số {i} — {}", "ấ".repeat(32)),
-                artist: "Nghệ sĩ".repeat(7), album: "Bộ sưu tập".repeat(4),
+                artist: "Nghệ sĩ".repeat(7), album: "Bộ sưu tập".repeat(4), genre: None,
                 image: format!("https://i.ytimg.com/vi/{i:011}/hqdefault.jpg"), duration: 180,
             };
             save_track(&tx, &track).unwrap();
@@ -338,7 +374,7 @@ fn backup_oversized_or_nonportable_export_fails_before_opening_picker() {
     let title = "a".repeat(512);
     for i in 0..10_000 {
         backup.library.tracks.push(Track {
-            id: format!("ytm:{i:011}"), title: title.clone(), artist: title.clone(), album: title.clone(),
+            id: format!("ytm:{i:011}"), title: title.clone(), artist: title.clone(), album: title.clone(), genre: None,
             image: format!("https://i.ytimg.com/{}", "a".repeat(256)), duration: 1,
         });
     }

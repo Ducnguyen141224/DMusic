@@ -432,45 +432,131 @@ export function isPersonalMixTrack(track: Track): boolean {
   return /^(?:ytm:|sc:|audius:|aud:|local:|local-|demo-)/u.test(track.id);
 }
 
+function styleText(value = "") {
+  return foldDiacritics(value).replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+}
+
+// Provider metadata is often missing on YouTube Music. Explicit version tags
+// take precedence over artist hints, especially for covers and dance edits.
+const styleTags: [string, RegExp][] = [
+  ["dance", /\b(remix|rmx|vinahouse|vietmix|nonstop|edm|techno|house|trance|dubstep|nightcore|sped up|speed up|hardstyle|dance)\b/],
+  ["bolero", /\b(bo le ro|bolero|nhac vang|nhac linh|tru tinh que huong|nhac sen|rumba|nhac tru tinh|tru tinh bolero|nhac que huong)\b/],
+  ["rap", /\b(rap|hip hop|hiphop|drill|trap)\b/],
+  ["rock", /\b(rock|metal|punk)\b/],
+  ["country", /\bcountry\b/],
+  ["reggae", /\b(reggae|dancehall)\b/],
+  ["lofi", /\b(lo fi|lofi|slowed|chillhop)\b/],
+  ["ballad", /\b(ballads?|balad|nhac tre buon|piano ballad)\b/],
+  ["acoustic", /\b(acoustic|unplugged)\b/],
+  ["folk", /\b(dan ca|cai luong|vong co|folk)\b/],
+  ["jazz", /\bjazz\b/],
+  ["classical", /\b(classical|giao huong|symphony)\b/],
+  ["rnb", /\b(r b|rnb|soul)\b/],
+  ["indie", /\bindie\b/],
+  ["pop", /\b(vpop|v pop|pop|nhac tre)\b/],
+];
+
+function musicProfile(track: Track) {
+  const artist = primaryArtistKey(track.artist);
+  const album = styleText(track.album);
+  const tags = styleText([track.genre, track.mood, track.title, track.album].join(" "));
+  let style = styleTags.find(([, pattern]) => pattern.test(tags))?.[0];
+  if (!style && track.genre) {
+    const genre = styleText(track.genre);
+    if (genre && !/^(music|all music|other|all|unknown|nhac|audio)$/.test(genre)) style = genre;
+  }
+  if (!style) {
+    const credits = styleText(track.artist);
+    if (artist === "manh quynh" || /\b(bolero|nhac vang|dan nguyen|tuan vu|nhu quynh|quang le|truong vu|che linh|giao linh|phi nhung|duong hong loan)\b/.test(credits)) style = "bolero";
+    else if (/\b(mr siro|phan manh quynh|trung quan idol|trung quan|huong tram|bui anh tuan|duc phuc|le bao binh|quan a p|tang phuc|vuong anh tu|khac viet|hoai lam)\b/.test(credits)) style = "ballad";
+    else if (/\b(hieuthuhai|low g|binz|karik|b ray|den vau|mck|obito)\b/.test(credits)) style = "rap";
+  }
+  return { track, style, artist, album, tempo: track.bpm || 0 };
+}
+
+type MusicProfile = ReturnType<typeof musicProfile>;
+
+function similarity(anchor: MusicProfile, item: MusicProfile, related: boolean) {
+  const sameArtist = anchor.artist && anchor.artist === item.artist &&
+    !/^(unknown|various artists|nhac tren thiet bi|soundcloud)$/.test(anchor.artist);
+  const sameAlbum = anchor.album && anchor.album === item.album &&
+    !/^(soundcloud|audius|youtube music|ytm|unknown|single|local|tep cuc bo|nhac tren thiet bi)$/.test(anchor.album);
+  const a = anchor.style;
+  const b = item.style;
+  if (a && b && a !== b) return -1;
+  // Require positive evidence before moving into or out of a distinct style.
+  if (a !== b && (b || (!sameArtist && !sameAlbum))) return -1;
+  if (!related && !sameArtist && !sameAlbum && !(a && a === b)) return -1;
+  let score = (a && a === b ? 50 : 0) + (sameArtist ? 18 : 0) + (sameAlbum ? 16 : 0);
+  if (anchor.tempo && item.tempo) {
+    const gap = Math.abs(anchor.tempo - item.tempo);
+    if (gap > 35) return -1;
+    score += Math.max(0, 16 - gap);
+  }
+  return score;
+}
+
+export function radioBasis(anchor: Track, seed: Track): Track {
+  if (anchor.id === seed.id) return seed;
+  const style = musicProfile(anchor).style;
+  return style && style === musicProfile(seed).style ? seed : anchor;
+}
+
+export function rankMusicContinuation(
+  anchor: Track,
+  seed: Track,
+  tracks: readonly Track[],
+  options: { related: boolean; limit: number; familiarIds?: readonly string[] },
+): Track[] {
+  const root = musicProfile(anchor);
+  const active = musicProfile(seed);
+  const familiar = new Set(options.familiarIds);
+  const scored = tracks.filter(isPersonalMixTrack).map(musicProfile).flatMap((item, index) => {
+    if (item.track.id === seed.id || item.track.id === anchor.id) return [];
+    const match = similarity(root, item, options.related);
+    if (match < 0 || (active.style && item.style && active.style !== item.style)) return [];
+    return [{ ...item, score: match + (familiar.has(item.track.id) ? 12 : 0) - Math.min(index, 60) * 0.5 }];
+  });
+  scored.sort((a, b) => b.score - a.score);
+  const candidates = dedupeSongTracks([anchor, seed, ...scored.slice(0, Math.max(80, options.limit * 4)).map(item => item.track)])
+    .filter(t => t.id !== anchor.id && t.id !== seed.id);
+  const ordered: Track[] = [];
+  let lastArtist = active.artist;
+  while (ordered.length < options.limit && candidates.length) {
+    const different = candidates.findIndex(t => primaryArtistKey(t.artist) !== lastArtist);
+    const [next] = candidates.splice(Math.max(0, different), 1);
+    ordered.push(next);
+    lastArtist = primaryArtistKey(next.artist);
+  }
+  return ordered;
+}
+
 export function buildPersonalMixQueue({
-  discover,
-  shortcuts,
-  newReleases = [],
-  favorites = [],
-  history = [],
-  rotation = 0,
-  limit = 24,
+  current, favorites = [], history = [], affinityIds = [], skippedIds = [], rotation = 0, limit = 24,
 }: {
-  discover: readonly Track[];
-  shortcuts: readonly Track[];
-  newReleases?: readonly Track[];
+  current?: Track;
   favorites?: readonly Track[];
   history?: readonly Track[];
+  affinityIds?: readonly string[];
+  skippedIds?: readonly string[];
   rotation?: number;
   limit?: number;
 }): Track[] {
-  // Interleave ~2 discover : 1 shortcut/familiar, then new releases, then favorites/history fallback.
-  const interleaved: Track[] = [];
-  let di = 0;
-  let si = 0;
-  while (di < discover.length || si < shortcuts.length) {
-    for (let k = 0; k < 2 && di < discover.length; k++) {
-      interleaved.push(discover[di++]);
-    }
-    if (si < shortcuts.length) {
-      interleaved.push(shortcuts[si++]);
-    }
-  }
-  const deduped = dedupeSongTracks([
-    ...interleaved,
-    ...newReleases,
-    ...favorites,
-    ...history,
-  ].filter(isPersonalMixTrack));
-  const diversified = diversifyArtists(deduped, Math.max(1, limit));
-  if (diversified.length <= 1 || rotation <= 0) return diversified;
-  const shift = rotation % diversified.length;
-  return [...diversified.slice(shift), ...diversified.slice(0, shift)];
+  if (limit <= 0) return [];
+  const skipped = new Set(skippedIds);
+  const familiar = [...history, ...favorites].filter(t => isPersonalMixTrack(t) && !skipped.has(t.id));
+  const byId = new Map(familiar.map(t => [t.id, t]));
+  const ranked = affinityIds.flatMap(id => byId.get(id) ?? []);
+  // Filter styles before collapsing titles, so an excluded remix cannot hide its original.
+  const pool = dedupeTracks([...ranked, ...familiar]);
+  const anchor = current && isPersonalMixTrack(current) ? current : pool[0];
+  if (!anchor) return [];
+  const matches = rankMusicContinuation(anchor, anchor, pool, {
+    related: false, limit: limit - 1, familiarIds: favorites.map(t => t.id),
+  });
+  const mix = [anchor, ...matches];
+  const shift = rotation % mix.length;
+  return [...mix.slice(shift), ...mix.slice(0, shift)];
 }
 
 export function fisherYates<T>(

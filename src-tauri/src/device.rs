@@ -1434,6 +1434,7 @@ mod tests {
                 image: String::new(),
                 duration: 180,
                 album: String::new(),
+                genre: None,
             })
             .collect();
         let target = "ytm:00000000750";

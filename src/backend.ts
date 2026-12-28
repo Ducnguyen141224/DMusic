@@ -16,6 +16,8 @@ export type HomeRecommendations = {
   greeting: string;
   subtitle: string;
   shortcuts: Track[];
+  affinityIds?: string[];
+  skippedIds?: string[];
   discover: Track[];
   newReleases: Track[];
   source: CatalogSource;
