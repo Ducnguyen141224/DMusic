@@ -1,3 +1,8 @@
+## DMusic v0.7.5
+
+- Hiển thị gợi ý tìm kiếm YouTube phía trên video trên Android. Người dùng có thể cuộn danh sách và chọn cả những gợi ý đầu tiên khi bàn phím đang mở.
+- Giữ cửa sổ video thu nhỏ phía sau bàn phím và tạm ẩn cửa sổ khi danh sách gợi ý đang mở. Video tiếp tục phát.
+
 ## v0.7.4
 
 - Mix của bạn ưu tiên bài đã nghe và yêu thích, tách khỏi mục Khám phá. Auto Radio bám sát thể loại đang nghe và hạn chế phát lại các bản trùng.
