@@ -11,8 +11,9 @@ import {
   UserCircle2,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import type { YtTvStatus } from "../../backend";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { android, type YtTvStatus } from "../../backend";
 import { useBackHandler } from "../../backNavigation";
 
 export function YouTubeHeader({
@@ -83,6 +84,40 @@ export function YouTubeHeader({
   const [avatarFailed, setAvatarFailed] = useState<string>();
   const [accountOpen, setAccountOpen] = useState(false);
   const accountRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLFormElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const showSuggestions = suggestOpen && suggestions.length > 0;
+
+  useLayoutEffect(() => {
+    const form = searchRef.current;
+    const menu = menuRef.current;
+    if (!android || !showSuggestions || !form || !menu) return;
+
+    // The inline SurfaceView cuts a hole through .content-glass. Anchor the
+    // menu outside it, within the part of the WebView above the keyboard.
+    const viewport = window.visualViewport;
+    const positionMenu = () => {
+      const rect = form.getBoundingClientRect();
+      const top = rect.bottom + 8;
+      const bottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
+      menu.style.left = `${rect.left}px`;
+      menu.style.top = `${top}px`;
+      menu.style.width = `${rect.width}px`;
+      menu.style.maxHeight = `${Math.max(0, bottom - top - 8)}px`;
+    };
+    positionMenu();
+    const observer = new ResizeObserver(positionMenu);
+    observer.observe(form);
+    window.addEventListener("resize", positionMenu);
+    viewport?.addEventListener("resize", positionMenu);
+    viewport?.addEventListener("scroll", positionMenu);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", positionMenu);
+      viewport?.removeEventListener("resize", positionMenu);
+      viewport?.removeEventListener("scroll", positionMenu);
+    };
+  }, [showSuggestions, isMobile]);
   const account = tvStatus?.account ?? null;
   const avatarSrc =
     account?.avatar && account.avatar !== avatarFailed ? account.avatar : "";
@@ -236,11 +271,34 @@ export function YouTubeHeader({
     );
   };
 
+  const suggestionMenu = showSuggestions && (
+    <div
+      ref={menuRef}
+      className={android ? "yt-st-suggest-menu is-android" : "yt-st-suggest-menu"}
+      role="listbox"
+      aria-label="Gợi ý tìm kiếm"
+    >
+      {suggestions.map((s) => (
+        <button
+          key={s}
+          type="button"
+          role="option"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => onPickSuggestion(s)}
+        >
+          <Search size={14} />
+          <span>{s}</span>
+        </button>
+      ))}
+    </div>
+  );
+
   const renderSearchBar = () => (
     <form
+      ref={searchRef}
       className="yt-st-search-form"
       onBlur={(e) => {
-        if (!e.currentTarget.contains(e.relatedTarget)) {
+        if (!e.currentTarget.contains(e.relatedTarget) && !menuRef.current?.contains(e.relatedTarget)) {
           onSuggestOpenChange(false);
         }
       }}
@@ -283,26 +341,7 @@ export function YouTubeHeader({
         </button>
       </div>
 
-      {suggestOpen && suggestions.length > 0 && (
-        <div
-          className="yt-st-suggest-menu"
-          role="listbox"
-          aria-label="Gợi ý tìm kiếm"
-        >
-          {suggestions.map((s) => (
-            <button
-              key={s}
-              type="button"
-              role="option"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => onPickSuggestion(s)}
-            >
-              <Search size={14} />
-              <span>{s}</span>
-            </button>
-          ))}
-        </div>
-      )}
+      {android && suggestionMenu ? createPortal(suggestionMenu, document.body) : suggestionMenu}
     </form>
   );
 
