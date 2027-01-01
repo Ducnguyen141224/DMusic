@@ -21,6 +21,7 @@
 }
 
 .yt-st-root,
+.yt-st-suggest-menu.is-android,
 .yt-st-sidebar-drawer-backdrop,
 .yt-st-ctx-menu,
 .yt-st-tv-backdrop {
@@ -265,6 +266,19 @@
   flex-direction: column;
   gap: 2px;
   box-shadow: 0 20px 52px rgba(0, 0, 0, 0.56), var(--st-specular);
+}
+.yt-st-suggest-menu.is-android {
+  position: fixed;
+  right: auto;
+  z-index: 90;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: #10111e;
+}
+.yt-st-suggest-menu.is-android button {
+  flex-shrink: 0;
+  font-family: inherit;
+  overflow-wrap: anywhere;
 }
 .yt-st-suggest-menu button {
   display: flex;

@@ -1168,6 +1168,8 @@ class MainActivity : TauriActivity() {
 
     val popup = PopupWindow(container, miniWidthPx.coerceAtLeast(2), miniHeightPx.coerceAtLeast(2), false).apply {
       isFocusable = false
+      // Keep this non-focusable window behind the IME while the WebView is editing.
+      inputMethodMode = PopupWindow.INPUT_METHOD_NEEDED
       isOutsideTouchable = false
       isClippingEnabled = false
       animationStyle = 0

@@ -2413,6 +2413,14 @@ export const YouTubeView = memo(function YouTubeView({
     };
   }, [watching?.id, watchingOnActiveTab, minimized, activeTab, playerFullscreen, theaterMode, isMobile, mobileTabsOpen, tvLoginCode]);
 
+  // A native mini PopupWindow sits above every WebView layer, including portals.
+  const hideMiniForSuggestions = android && activeTab && minimized && suggestOpen && suggestions.length > 0;
+  useLayoutEffect(() => {
+    if (!hideMiniForSuggestions) return;
+    document.documentElement.classList.add("yt-suppress-mini-suggestions");
+    return () => document.documentElement.classList.remove("yt-suppress-mini-suggestions");
+  }, [hideMiniForSuggestions]);
+
   useEffect(() => {
     document.documentElement.classList.toggle("yt-suppress-tv-modal", Boolean(tvLoginCode));
     if (!tvLoginCode) return;
@@ -3254,7 +3262,7 @@ export const YouTubeView = memo(function YouTubeView({
   };
 
   const nativeMiniOwnsControls =
-    minimized && android && watching !== null && nativeMiniReadyId === `yt:${watching.id}`;
+    minimized && android && watching !== null && (hideMiniForSuggestions || nativeMiniReadyId === `yt:${watching.id}`);
   const portalStyle: React.CSSProperties = playerFullscreen
     ? {}
     : minimized
@@ -5342,6 +5350,7 @@ function ShakaVideoPlayer({
     const stageEl = stageRef.current;
     const suppressed =
       document.documentElement.classList.contains("yt-suppress-native-surface") ||
+      (minimized && document.documentElement.classList.contains("yt-suppress-mini-suggestions")) ||
       document.documentElement.classList.contains("yt-suppress-tv-modal");
     if (!stageEl || suppressed) {
       clearHoleCutouts();
